@@ -21,6 +21,13 @@ priv fn mcp_token() -> str needs { std.sys.Env } {
     std.sys.Env.var("WINCONTAINERS_SERVICE_TOKEN") ?? ""
 }
 
+priv fn forward_host_header() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("WINCONTAINER_HOST_HEADER") {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+        .None => .None,
+    }
+}
+
 priv fn mcp_tool_name(tool: str) -> str {
     let prefix: str = "wincontainer_"
     if tool.starts_with(prefix) {
@@ -55,12 +62,16 @@ priv fn mcp_bearer(move req: http.ClientRequest, token: str) -> Option<http.Clie
     }
 }
 
-priv fn mcp_post(args: McpPostArgs) -> Option<McpPostResult> needs { http.Client } {
+priv fn mcp_post(args: McpPostArgs) -> Option<McpPostResult> needs { http.Client, std.sys.Env } {
     let req = http.ClientRequest.post(args.endpoint).with_json_body(args.body)
     let req = mcp_header(move req, "Content-Type", "application/json")?
     let req = mcp_header(move req, "Accept", "application/json, text/event-stream")?
     let req = if args.session.is_empty() { req } else { mcp_header(move req, "Mcp-Session-Id", args.session)? }
     let req = if args.token.is_empty() { req } else { mcp_bearer(move req, args.token)? }
+    let req = match forward_host_header() {
+        .Some(host) => mcp_header(move req, "Host", host)?,
+        .None => req,
+    }
     let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
     if resp.status >= 300 { return .None }
     let new_session = resp.header("Mcp-Session-Id") ?? ""
@@ -68,7 +79,7 @@ priv fn mcp_post(args: McpPostArgs) -> Option<McpPostResult> needs { http.Client
     .Some(McpPostResult { body: text, session: new_session })
 }
 
-priv fn mcp_initialize(endpoint: str, token: str) -> Option<McpPostResult> needs { http.Client } {
+priv fn mcp_initialize(endpoint: str, token: str) -> Option<McpPostResult> needs { http.Client, std.sys.Env } {
     let payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"wincontainer-console","version":"0.1.0"}}}"#
     mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), session: "", body: payload })
 }
@@ -99,7 +110,7 @@ priv fn decode_tool_text(text: str) -> std.json.Value {
     parsed
 }
 
-priv fn mcp_tools_call(endpoint: str, token: str, session: str, id: u64, tool: str, args: std.json.Value) -> Option<std.json.Value> needs { http.Client } {
+priv fn mcp_tools_call(endpoint: str, token: str, session: str, id: u64, tool: str, args: std.json.Value) -> Option<std.json.Value> needs { http.Client, std.sys.Env } {
     let params: std.json.ObjectBuilder = std.json.object()
     params.push("name", jstr(mcp_tool_name(tool)))
     params.push("arguments", args)

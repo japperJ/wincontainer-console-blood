@@ -39,3 +39,31 @@ $env:WINCONTAINERS_SERVICE_TOKEN = "..." # optional, only when the service requi
 ```
 
 Without `WINCONTAINER_MCP_URL`, the server uses seeded fixture data and does not modify a runtime. `PORT` overrides the default `8080`; `WINCONTAINER_CONSOLE_WEB` overrides the `web` asset directory.
+
+## Run in Wincontainer
+
+Build the Linux image (multi-stage: Ubuntu 24.04 + clang/lld + Blood v0.0.25 builds the binary, then a slim Ubuntu runtime copies it and `web/`):
+
+```powershell
+# Through the Wincontainer MCP server
+build_image(tag="wincontainer-console-blood:latest", contextPath="C:\\Users\\jptrs\\wincontainer-console\\blood")
+```
+
+Wincontainer's service listens on `127.0.0.1:5123` only, so a container cannot reach it directly. `tools/relay.py` is a small TCP relay on the Windows host that forwards a LAN-facing port to loopback and rewrites the `Host` header to the loopback authority so Wincontainer's authority check accepts it:
+
+```powershell
+python tools\relay.py   # listens on 0.0.0.0:15123 -> 127.0.0.1:5123
+```
+
+Run the container with the reachable Windows LAN address (example `192.168.50.159`):
+
+```powershell
+run_container(
+  image="wincontainer-console-blood:latest",
+  name="wincontainer-console-blood",
+  ports="8096:8080",
+  env="PORT=8080,WINCONTAINER_MCP_URL=http://192.168.50.159:15123/mcp,WINCONTAINER_API_URL=http://192.168.50.159:15123"
+)
+```
+
+Open `http://localhost:8096` for the live console. The relay must stay running while the container is in live mode; without the env vars the container falls back to fixture mode.

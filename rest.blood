@@ -30,6 +30,10 @@ priv fn rest_request(move req0: http.ClientRequest) -> Option<RestResponse> need
     let req = mcp_header(move req0, "Accept", "application/json")?
     let token = mcp_token()
     let req = if token.is_empty() { req } else { mcp_bearer(move req, token)? }
+    let req = match forward_host_header() {
+        .Some(host) => mcp_header(move req, "Host", host)?,
+        .None => req,
+    }
     let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
     let text = try { resp.text()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
     .Some(RestResponse { status: resp.status, body: text })
