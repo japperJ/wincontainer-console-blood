@@ -30,6 +30,16 @@ $env:WINCONTAINER_CONSOLE_WEB = "web"
 
 Open `http://127.0.0.1:8080`.
 
+### Native Windows (recommended)
+
+Wincontainer's service listens on Windows loopback only, so running the console natively on Windows gives a direct connection with no relay or container networking:
+
+```powershell
+.\run-native.ps1
+```
+
+The helper defaults to `PORT=8096` and `WINCONTAINER_MCP_URL=http://127.0.0.1:5123/mcp`, then opens `http://localhost:8096`.
+
 Connect to Wincontainer MCP:
 
 ```powershell
