@@ -1,0 +1,369 @@
+namespace wincontainer_console
+
+pub struct McpState {
+    pub session: str,
+    pub next_id: u64,
+}
+
+priv struct McpPostResult {
+    priv body: str,
+    priv session: str,
+}
+
+priv fn mcp_endpoint() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("WINCONTAINER_MCP_URL") {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+        .None => .None,
+    }
+}
+
+priv fn mcp_token() -> str needs { std.sys.Env } {
+    std.sys.Env.var("WINCONTAINERS_SERVICE_TOKEN") ?? ""
+}
+
+priv fn mcp_tool_name(tool: str) -> str {
+    let prefix: str = "wincontainer_"
+    if tool.starts_with(prefix) {
+        tool[prefix.len()..tool.len()].clone()
+    } else {
+        tool.clone()
+    }
+}
+
+priv struct McpPostArgs {
+    priv endpoint: str,
+    priv token: str,
+    priv session: str,
+    priv body: str,
+}
+
+priv fn mcp_header(move req: http.ClientRequest, name: str, value: str) -> Option<http.ClientRequest> {
+    try { .Some(req.with_header(name, value)?) } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => .None,
+    }
+}
+
+priv fn mcp_bearer(move req: http.ClientRequest, token: str) -> Option<http.ClientRequest> {
+    try { .Some(req.with_bearer(token)?) } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => .None,
+    }
+}
+
+priv fn mcp_post(args: McpPostArgs) -> Option<McpPostResult> needs { http.Client } {
+    let req = http.ClientRequest.post(args.endpoint).with_json_body(args.body)
+    let req = mcp_header(move req, "Content-Type", "application/json")?
+    let req = mcp_header(move req, "Accept", "application/json, text/event-stream")?
+    let req = if args.session.is_empty() { req } else { mcp_header(move req, "Mcp-Session-Id", args.session)? }
+    let req = if args.token.is_empty() { req } else { mcp_bearer(move req, args.token)? }
+    let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
+    if resp.status >= 300 { return .None }
+    let new_session = resp.header("Mcp-Session-Id") ?? ""
+    let text = try { resp.text()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
+    .Some(McpPostResult { body: text, session: new_session })
+}
+
+priv fn mcp_initialize(endpoint: str, token: str) -> Option<McpPostResult> needs { http.Client } {
+    let payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"wincontainer-console","version":"0.1.0"}}}"#
+    mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), session: "", body: payload })
+}
+
+priv fn parse_sse_payload(text: str) -> Option<std.json.Value> {
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("data: ") {
+            let payload = trimmed["data: ".len()..trimmed.len()]
+            let parsed = try { std.json.Value.parse(payload)? } catch { std.json.Bad { .. } => .Null }
+            if !parsed.is_null() { return .Some(parsed) }
+        }
+    }
+    .None
+}
+
+priv fn mcp_result_text(envelope: std.json.Value) -> Option<str> {
+    if envelope.get_view("error") is .Some(_) { return .None }
+    let result = envelope.get("result") ?? .Null
+    let content = result.get("content") ?? .Null
+    let first = content.at(0) ?? .Null
+    let text = first.get("text") ?? .Null
+    text.as_str()
+}
+
+priv fn decode_tool_text(text: str) -> std.json.Value {
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Str { value: text.clone() } }
+    parsed
+}
+
+priv fn mcp_tools_call(endpoint: str, token: str, session: str, id: u64, tool: str, args: std.json.Value) -> Option<std.json.Value> needs { http.Client } {
+    let params: std.json.ObjectBuilder = std.json.object()
+    params.push("name", jstr(mcp_tool_name(tool)))
+    params.push("arguments", args)
+    let req: std.json.ObjectBuilder = std.json.object()
+    req.push("jsonrpc", jstr("2.0"))
+    req.push("id", std.json.Value.from_u64(id))
+    req.push("method", jstr("tools/call"))
+    req.push("params", params.finish())
+    let posted = mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), session: session.clone(), body: req.finish().encode() })?
+    let envelope = parse_sse_payload(posted.body)?
+    let text = mcp_result_text(envelope)?
+    .Some(decode_tool_text(text))
+}
+
+// Calls one Wincontainer MCP tool, keeping the MCP session in the shared server state.
+priv fn mcp_call(state: std.sync.Shared<std.sync.Mutex<McpState>>, tool: str, args: std.json.Value) -> Option<std.json.Value> needs { http.Client, std.sys.Env } {
+    let endpoint = match mcp_endpoint() {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let token = mcp_token()
+    std.sync.Shared.with_mutex<McpState, Option<std.json.Value>>(state, |mut st: McpState| -> Option<std.json.Value> {
+        let have_session: bool = if st.session.is_empty() {
+            match mcp_initialize(endpoint, token) {
+                .Some(resp) => {
+                    if resp.session.is_empty() {
+                        false
+                    } else {
+                        st.session = resp.session
+                        true
+                    }
+                },
+                .None => false,
+            }
+        } else {
+            true
+        }
+        if have_session {
+            st.next_id += 1
+            mcp_tools_call(endpoint, token, st.session, st.next_id, tool, args)
+        } else {
+            .None
+        }
+    })
+}
+
+// Converts the MCP text result into an array, including wslc's newline-delimited JSON rows.
+priv fn mcp_call_array(state: std.sync.Shared<std.sync.Mutex<McpState>>, tool: str, args: std.json.Value) -> Option<std.json.Value> needs { http.Client, std.sys.Env } {
+    let value = mcp_call(state, tool, args)?
+    if value is .List { return .Some(value) }
+    let text = match value {
+        .Str { value } => value,
+        _ => return .None,
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parsed = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => .Null }
+        if !parsed.is_null() { items.push(parsed) }
+    }
+    .Some(std.json.Value.List { items })
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.Value.parse("{}") ?? .Null
+}
+
+priv fn empty_list() -> std.json.Value {
+    std.json.Value.parse("[]") ?? .Null
+}
+
+priv fn args_id(id: str) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", jstr(id))
+    ob.finish()
+}
+
+priv fn args_id_tail(id: str, tail: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", jstr(id))
+    ob.push("tail", std.json.Value.from_u64(tail))
+    ob.finish()
+}
+
+priv fn args_exec(id: str, command: str) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", jstr(id))
+    ob.push("command", jstr(command))
+    ob.push("useShell", jbool(true))
+    ob.finish()
+}
+
+priv fn value_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => v.encode(),
+    }
+}
+
+priv fn handle_live_inspect(state: std.sync.Shared<std.sync.Mutex<McpState>>, kind: str, id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    let tool: str = if kind == "container" {
+        "wincontainer_inspect_container"
+    } else if kind == "image" {
+        "wincontainer_inspect_image"
+    } else if kind == "volume" {
+        "wincontainer_inspect_volume"
+    } else {
+        return with_cors(json_error(400, "tool unknown inspection type is not supported by the configured adapter"))
+    }
+    let value = mcp_call(state, tool, args_id(id)) ?? .Null
+    if value.is_null() { return with_cors(json_error(502, "Unable to inspect ${kind}")) }
+    with_cors(http.Response.json(200, value))
+}
+
+priv fn handle_live_logs(state: std.sync.Shared<std.sync.Mutex<McpState>>, id: str, tail: u64) -> http.Response needs { http.Client, std.sys.Env } {
+    let value = mcp_call(state, "wincontainer_get_container_logs", args_id_tail(id, tail)) ?? .Null
+    if value.is_null() { return with_cors(json_error(502, "Unable to read container logs")) }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("logs", jstr(value_text(value)))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_live_exec(state: std.sync.Shared<std.sync.Mutex<McpState>>, id: str, command: str) -> http.Response needs { http.Client, std.sys.Env } {
+    let value = mcp_call(state, "wincontainer_exec_command", args_exec(id, command)) ?? .Null
+    if value.is_null() { return with_cors(json_error(502, "Unable to execute command")) }
+    if value is .Str {
+        let text = value_text(value)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("stdout", jstr(text))
+        ob.push("exitCode", jint(0))
+        return with_cors(http.Response.json(200, ob.finish()))
+    }
+    with_cors(http.Response.json(200, value))
+}
+
+priv fn handle_live_action(state: std.sync.Shared<std.sync.Mutex<McpState>>, tool: str, args: std.json.Value) -> http.Response needs { http.Client, std.sys.Env } {
+    let value = mcp_call(state, tool, args) ?? .Null
+    if value.is_null() { return with_cors(json_error(502, "Operation failed")) }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("tool", jstr(tool))
+    ob.push("ok", jbool(true))
+    ob.push("message", jstr("Operation completed"))
+    ob.push("data", value)
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn field_str_alts(value: std.json.Value, first: str, second: str) -> str {
+    let a = field_str(value, first)
+    if a.is_empty() { field_str(value, second) } else { a }
+}
+
+priv fn parse_size_text(text: str) -> u64 {
+    let t = text.trim()
+    if t.is_empty() { return 0 }
+    let multiplier: f64 = if t.ends_with("GB") {
+        1_000_000_000.0
+    } else if t.ends_with("MB") {
+        1_000_000.0
+    } else if t.ends_with("KB") {
+        1_000.0
+    } else {
+        1.0
+    }
+    let suffix_len: u64 = if multiplier > 1.0 { 2 } else { 0 }
+    let number_text = t[0..t.len() - suffix_len].trim()
+    let number = std.num.parse_f64(number_text) ?? 0.0
+    (number * multiplier).to_u64()
+}
+
+priv fn normalize_containers(raw: std.json.Value) -> std.json.Value {
+    let items = match raw {
+        .List { items } => items,
+        _ => return empty_list(),
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("Id", jstr(field_str_alts(row, "ID", "Id")))
+        ob.push("Name", jstr(field_str_alts(row, "Names", "Name")))
+        ob.push("Image", jstr(field_str(row, "Image")))
+        let state_text = field_str(row, "State")
+        let state_num: i64 = if state_text == "running" || state_text == "2" { 2 } else { 3 }
+        ob.push("State", jint(state_num))
+        ob.push("Ports", empty_list())
+        ob.push("CreatedAt", jint(0))
+        out.push(ob.finish())
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn normalize_images(raw: std.json.Value) -> std.json.Value {
+    let items = match raw {
+        .List { items } => items,
+        _ => return empty_list(),
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("Id", jstr(field_str_alts(row, "ID", "Id")))
+        ob.push("Repository", jstr(field_str(row, "Repository")))
+        ob.push("Tag", jstr(field_str(row, "Tag")))
+        ob.push("Size", std.json.Value.from_u64(parse_size_text(field_str(row, "Size"))))
+        ob.push("CreatedAt", jint(0))
+        out.push(ob.finish())
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn normalize_networks(raw: std.json.Value) -> std.json.Value {
+    let items = match raw {
+        .List { items } => items,
+        _ => return empty_list(),
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("Id", jstr(field_str_alts(row, "ID", "Id")))
+        ob.push("Name", jstr(field_str(row, "Name")))
+        ob.push("Driver", jstr(field_str(row, "Driver")))
+        out.push(ob.finish())
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn normalize_volumes(raw: std.json.Value) -> std.json.Value {
+    let items = match raw {
+        .List { items } => items,
+        _ => return empty_list(),
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("Name", jstr(field_str(row, "Name")))
+        ob.push("Driver", jstr(field_str(row, "Driver")))
+        out.push(ob.finish())
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn handle_live_snapshot(state: std.sync.Shared<std.sync.Mutex<McpState>>) -> http.Response needs { http.Client, std.sys.Env, std.sys.Clock } {
+    let health = mcp_call(state, "wincontainer_health_check", empty_object()) ?? .Null
+    let healthy = (health.get("ok") ?? .Null).as_bool() ?? false
+    let version_value = mcp_call(state, "wincontainer_get_version", empty_object()) ?? .Null
+    let version = match version_value {
+        .Str { value } => value,
+        _ => version_value.encode(),
+    }
+    let containers = normalize_containers(mcp_call_array(state, "wincontainer_list_containers", empty_object()) ?? empty_list())
+    let images = normalize_images(mcp_call_array(state, "wincontainer_list_images", empty_object()) ?? empty_list())
+    let networks = normalize_networks(mcp_call_array(state, "wincontainer_list_networks", empty_object()) ?? empty_list())
+    let volumes = normalize_volumes(mcp_call_array(state, "wincontainer_list_volumes", empty_object()) ?? empty_list())
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("healthy", jbool(healthy))
+    ob.push("version", jstr(version))
+    ob.push("containers", containers)
+    ob.push("images", images)
+    ob.push("networks", networks)
+    ob.push("volumes", volumes)
+    ob.push("adapter", jstr("mcp relay"))
+    ob.push("lastActivity", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+    with_cors(http.Response.json(200, ob.finish()))
+}

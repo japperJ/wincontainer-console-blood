@@ -1,0 +1,286 @@
+namespace wincontainer_console
+
+priv const ROUTE_HEALTHZ: u32 = 0
+priv const ROUTE_SNAPSHOT: u32 = 1
+priv const ROUTE_INSPECT: u32 = 2
+priv const ROUTE_LOGS: u32 = 3
+priv const ROUTE_EXEC: u32 = 4
+priv const ROUTE_ACTION: u32 = 5
+priv const ROUTE_TEMPLATES: u32 = 6
+priv const ROUTE_DIAGNOSTICS: u32 = 7
+priv const ROUTE_INDEX: u32 = 8
+priv const ROUTE_CSS: u32 = 9
+priv const ROUTE_WORKSPACE_CSS: u32 = 10
+priv const ROUTE_JS: u32 = 11
+priv const ROUTE_INDEX_HTML: u32 = 12
+
+priv const FIXTURE_CONTAINERS: str = r#"[{"Id":"demo-7f3a","Name":"wincontainer-console","Image":"nginx:latest","State":2,"Ports":[{"BindingAddress":"127.0.0.1","ContainerPort":80,"HostPort":8096,"Protocol":6}],"CreatedAt":1766825000},{"Id":"demo-44c1","Name":"worker-preview","Image":"alpine:latest","State":3,"Ports":[],"CreatedAt":1766821400}]"#
+priv const FIXTURE_IMAGES: str = r#"[{"Id":"sha256:nginx","Repository":"nginx","Tag":"latest","Size":161344530,"CreatedAt":1766740000},{"Id":"sha256:alpine","Repository":"alpine","Tag":"latest","Size":7800000,"CreatedAt":1766650000}]"#
+priv const FIXTURE_NETWORKS: str = r#"[{"Id":"net-bridge","Name":"bridge","Driver":"bridge"},{"Id":"net-dev","Name":"devnet","Driver":"bridge"}]"#
+priv const FIXTURE_VOLUMES: str = r#"[{"Name":"console-data","Driver":"guest"},{"Name":"cache-volume","Driver":"guest"}]"#
+
+priv const SUPPORTED_TOOLS: str = "|wincontainer_health_check|wincontainer_get_version|wincontainer_list_containers|wincontainer_list_images|wincontainer_list_networks|wincontainer_list_volumes|wincontainer_inspect_container|wincontainer_inspect_image|wincontainer_inspect_volume|wincontainer_get_container_logs|wincontainer_exec_command|wincontainer_pull_image|wincontainer_load_image|wincontainer_remove_image|wincontainer_create_network|wincontainer_remove_network|wincontainer_create_volume|wincontainer_remove_volume|wincontainer_run_container|wincontainer_start_container|wincontainer_stop_container|wincontainer_restart_container|wincontainer_remove_container|wincontainer_rename_container|wincontainer_start_image_upload|wincontainer_upload_image_chunk|wincontainer_finish_image_upload|wincontainer_redeploy_web_only|"
+
+priv fn jstr(value: str) -> std.json.Value { std.json.Value.Str { value: value.clone() } }
+priv fn jbool(value: bool) -> std.json.Value { std.json.Value.Bool { value } }
+priv fn jint(value: i64) -> std.json.Value { std.json.Value.from_i64(value) }
+priv fn jnull() -> std.json.Value { std.json.Value.Null }
+
+priv fn json_error(status: u16, message: str) -> http.Response {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("error", jstr(message))
+    http.Response.json(status, ob.finish())
+}
+
+priv fn with_cors(move res: http.Response) -> http.Response {
+    res
+        .with_added_header("Access-Control-Allow-Origin", "*")
+        .with_added_header("Access-Control-Allow-Headers", "Content-Type")
+        .with_added_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+}
+
+priv fn query_pairs(req: http.Request) -> Vec<(str, str)> {
+    let raw = std.bytes.to_str(req.query()) ?? ""
+    if raw.is_empty() { return [] }
+    http.parse_query_pairs(raw) ?? []
+}
+
+priv fn query_str(pairs: [(str, str)], key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in pairs {
+        if pair.0 == key { found = .Some(pair.1.clone()) }
+    }
+    found
+}
+
+priv fn json_body(req: http.Request) -> Option<std.json.Value> {
+    let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch { std.json.Bad { .. } => return .None }
+    .Some(move value)
+}
+
+priv fn field_str(body: std.json.Value, key: str) -> str {
+    let value = body.get(key) ?? .Null
+    match value.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn field_value(body: std.json.Value, key: str) -> std.json.Value {
+    body.get(key) ?? .Null
+}
+
+priv fn is_supported_tool(tool: str) -> bool {
+    !tool.is_empty() && SUPPORTED_TOOLS.contains("|${tool}|")
+}
+
+priv fn fixture_inspect(kind: str, id: str) -> http.Response {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    if kind == "container" {
+        ob.push("id", jstr(id))
+        ob.push("adapter", jstr("fixture"))
+        ob.push("status", jstr("available"))
+    } else if kind == "image" {
+        ob.push("id", jstr(id))
+        ob.push("adapter", jstr("fixture"))
+    } else if kind == "volume" {
+        ob.push("name", jstr(id))
+        ob.push("adapter", jstr("fixture"))
+    } else {
+        return with_cors(json_error(400, "tool unknown inspection type is not supported by the configured adapter"))
+    }
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_snapshot() -> http.Response needs { std.sys.Clock } {
+    let containers = std.json.Value.parse(FIXTURE_CONTAINERS) ?? .Null
+    let images = std.json.Value.parse(FIXTURE_IMAGES) ?? .Null
+    let networks = std.json.Value.parse(FIXTURE_NETWORKS) ?? .Null
+    let volumes = std.json.Value.parse(FIXTURE_VOLUMES) ?? .Null
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("healthy", jbool(true))
+    ob.push("version", jstr("wslc 2.9.4.0 (fixture)"))
+    ob.push("containers", containers)
+    ob.push("images", images)
+    ob.push("networks", networks)
+    ob.push("volumes", volumes)
+    ob.push("adapter", jstr("fixture"))
+    ob.push("lastActivity", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_exec(req: http.Request) -> http.Response {
+    let body = match json_body(req) {
+        .Some(v) => v,
+        .None => return with_cors(json_error(400, "tool  is not supported by the configured adapter")),
+    }
+    let id = field_str(body, "id")
+    let command = field_str(body, "command")
+    if id.is_empty() || command.is_empty() {
+        return with_cors(json_error(400, "tool  is not supported by the configured adapter"))
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", jstr(id))
+    ob.push("command", jstr(command))
+    ob.push("stdout", jstr("fixture execution complete\n"))
+    ob.push("exitCode", jint(0))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_action(req: http.Request) -> http.Response {
+    let body = match json_body(req) {
+        .Some(v) => v,
+        .None => return with_cors(json_error(400, "tool  is not supported by the configured adapter")),
+    }
+    let tool = field_str(body, "tool")
+    if !is_supported_tool(tool) {
+        return with_cors(json_error(400, "tool ${tool} is not supported by the configured adapter"))
+    }
+    let args: std.json.Value = field_value(body, "arguments")
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("tool", jstr(tool))
+    ob.push("ok", jbool(true))
+    ob.push("message", jstr("Fixture operation completed"))
+    ob.push("data", args)
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn serve_asset(path: str, content_type: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let root = std.sys.Env.var("WINCONTAINER_CONSOLE_WEB") ?? "web"
+    let full = std.path.join(root, path)
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { .. } => return with_cors(json_error(404, "not found")),
+        std.Malformed { .. } => return with_cors(json_error(404, "not found")),
+    }
+    with_cors(http.Response.text(200, move text).with_added_header("Content-Type", content_type))
+}
+
+layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let mcp_state: std.sync.Shared<std.sync.Mutex<McpState>> = std.sync.Shared.new_mutex<McpState>(McpState { session: "", next_id: 0 })
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
+        b.add(.Get, "/api/snapshot", ROUTE_SNAPSHOT)?
+        b.add(.Get, "/api/inspect", ROUTE_INSPECT)?
+        b.add(.Get, "/api/logs", ROUTE_LOGS)?
+        b.add(.Post, "/api/exec", ROUTE_EXEC)?
+        b.add(.Post, "/api/action", ROUTE_ACTION)?
+        b.add(.Get, "/api/templates", ROUTE_TEMPLATES)?
+        b.add(.Get, "/api/diagnostics", ROUTE_DIAGNOSTICS)?
+        b.add(.Get, "/", ROUTE_INDEX)?
+        b.add(.Get, "/index.html", ROUTE_INDEX_HTML)?
+        b.add(.Get, "/app.css", ROUTE_CSS)?
+        b.add(.Get, "/workspace.css", ROUTE_WORKSPACE_CSS)?
+        b.add(.Get, "/app.js", ROUTE_JS)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let rid = req.route_id()
+        if rid == ROUTE_HEALTHZ {
+            if mcp_endpoint() is .Some(_) {
+                let value = mcp_call(mcp_state, "wincontainer_health_check", empty_object()) ?? .Null
+                let ok = (value.get("ok") ?? .Null).as_bool() ?? false
+                let ob: std.json.ObjectBuilder = std.json.object()
+                ob.push("ok", jbool(true))
+                ob.push("runtimeHealthy", jbool(ok))
+                ob.push("adapter", jstr("mcp relay"))
+                return with_cors(http.Response.json(200, ob.finish()))
+            }
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("ok", jbool(true))
+            ob.push("runtimeHealthy", jbool(true))
+            ob.push("adapter", jstr("fixture"))
+            return with_cors(http.Response.json(200, ob.finish()))
+        }
+        if rid == ROUTE_SNAPSHOT {
+            if mcp_endpoint() is .Some(_) { return handle_live_snapshot(mcp_state) }
+            return handle_snapshot()
+        }
+        if rid == ROUTE_INSPECT {
+            let pairs = query_pairs(req)
+            let id = query_str(pairs, "id") ?? ""
+            let kind = query_str(pairs, "type") ?? ""
+            if id.is_empty() {
+                return with_cors(json_error(400, "tool missing id is not supported by the configured adapter"))
+            }
+            if mcp_endpoint() is .Some(_) { return handle_live_inspect(mcp_state, kind, id) }
+            return fixture_inspect(kind, id)
+        }
+        if rid == ROUTE_LOGS {
+            let pairs = query_pairs(req)
+            let id = query_str(pairs, "id") ?? ""
+            let tail_text = query_str(pairs, "tail") ?? ""
+            let parsed_tail = std.num.parse_u64(tail_text) ?? 0
+            let tail: u64 = if parsed_tail == 0 { 100 } else { std.num.clamp<u64>(parsed_tail, 1, 5000) }
+            if mcp_endpoint() is .Some(_) { return handle_live_logs(mcp_state, id, tail) }
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+            ob.push("logs", jstr("[${stamp}] fixture log stream ready\n[${stamp}] no recent errors"))
+            return with_cors(http.Response.json(200, ob.finish()))
+        }
+        if rid == ROUTE_EXEC {
+            if mcp_endpoint() is .Some(_) {
+                let body = match json_body(req) {
+                    .Some(v) => v,
+                    .None => return with_cors(json_error(400, "tool  is not supported by the configured adapter")),
+                }
+                let id = field_str(body, "id")
+                let command = field_str(body, "command")
+                if id.is_empty() || command.is_empty() {
+                    return with_cors(json_error(400, "tool  is not supported by the configured adapter"))
+                }
+                return handle_live_exec(mcp_state, id, command)
+            }
+            return handle_exec(req)
+        }
+        if rid == ROUTE_ACTION {
+            if mcp_endpoint() is .Some(_) {
+                let body = match json_body(req) {
+                    .Some(v) => v,
+                    .None => return with_cors(json_error(400, "tool  is not supported by the configured adapter")),
+                }
+                let tool = field_str(body, "tool")
+                if !is_supported_tool(tool) {
+                    return with_cors(json_error(400, "tool ${tool} is not supported by the configured adapter"))
+                }
+                let args = field_value(body, "arguments")
+                let effective_args: std.json.Value = if args.is_null() { empty_object() } else { args }
+                return handle_live_action(mcp_state, tool, effective_args)
+            }
+            return handle_action(req)
+        }
+        if rid == ROUTE_TEMPLATES {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("templates", std.json.Value.parse("[]") ?? .Null)
+            ob.push("source", jstr("fixture"))
+            ob.push("fetchedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+            return with_cors(http.Response.json(200, ob.finish()))
+        }
+        if rid == ROUTE_DIAGNOSTICS {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("adapter", jstr("fixture"))
+            ob.push("mcpEndpoint", jstr(""))
+            ob.push("restBaseUrl", jstr("http://127.0.0.1:5123"))
+            ob.push("toolCount", jint(28))
+            ob.push("rest", std.json.Value.parse(r#"{"health":{"status":"fixture"},"info":{},"version":{},"status":{"health":0,"info":0,"version":0}}"#) ?? .Null)
+            ob.push("checkedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+            return with_cors(http.Response.json(200, ob.finish()))
+        }
+        if rid == ROUTE_INDEX || rid == ROUTE_INDEX_HTML { return serve_asset("index.html", "text/html; charset=utf-8") }
+        if rid == ROUTE_CSS { return serve_asset("app.css", "text/css; charset=utf-8") }
+        if rid == ROUTE_WORKSPACE_CSS { return serve_asset("workspace.css", "text/css; charset=utf-8") }
+        if rid == ROUTE_JS { return serve_asset("app.js", "text/javascript; charset=utf-8") }
+        with_cors(json_error(404, "not found"))
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), ConsoleApp } {
+        let port_text = std.sys.Env.var("PORT") ?? "8080"
+        let port = std.num.parse_u64(port_text) ?? 8080
+        let port16 = std.num.clamp<u64>(port, 1, 65535).to_u16()
+        std.sys.Stdio.eprintln("wincontainer console listening on :${port16}")
+        http.serve_with(port16, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+    }
+}

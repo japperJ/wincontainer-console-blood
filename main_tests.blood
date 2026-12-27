@@ -1,0 +1,50 @@
+namespace wincontainer_console
+
+test "supported tool names are accepted" {
+    assert is_supported_tool("wincontainer_list_containers")
+    assert is_supported_tool("wincontainer_redeploy_web_only")
+    assert !is_supported_tool("")
+    assert !is_supported_tool("wincontainer_unknown")
+    assert !is_supported_tool("list_containers")
+}
+
+test "json fields are read as owned strings" {
+    let value = std.json.Value.parse(r#"{"id":"demo-7f3a","command":"echo hi","count":3}"#) ?? .Null
+    assert field_str(value, "id") == "demo-7f3a"
+    assert field_str(value, "command") == "echo hi"
+    assert field_str(value, "missing") == ""
+    assert field_value(value, "count").as_u64() == .Some(3)
+}
+
+test "size text from wslc is converted to bytes" {
+    assert parse_size_text("706MB") == 706000000
+    assert parse_size_text("1.5GB") == 1500000000
+    assert parse_size_text("") == 0
+}
+
+test "live container rows are normalized for the console UI" {
+    let raw = std.json.Value.parse(r#"[{"ID":"abc123","Names":"web","Image":"nginx:latest","State":"running"},{"ID":"def456","Names":"worker","Image":"alpine:latest","State":"exited"}]"#) ?? .Null
+    let normalized = std.json.Value.parse((normalize_containers(raw)).encode()) ?? .Null
+    assert normalized.len() == 2
+    let first = normalized.at(0) ?? .Null
+    assert (first.get("Id") ?? .Null).as_str() == .Some("abc123")
+    assert (first.get("Name") ?? .Null).as_str() == .Some("web")
+    assert (first.get("State") ?? .Null).as_u64() == .Some(2)
+    let second = normalized.at(1) ?? .Null
+    assert (second.get("State") ?? .Null).as_u64() == .Some(3)
+}
+
+test "fixture snapshot returns the expected inventory" {
+    provide { std.sys.Clock.Fixed } {
+        let res = handle_snapshot()
+        assert res.status == 200
+        assert res.content_type == "application/json"
+        let body = match res.body {
+            http.Body.Text(text) => text,
+            _ => "",
+        }
+        let parsed = std.json.Value.parse(body) ?? .Null
+        assert (parsed.get("healthy") ?? .Null).as_bool() == .Some(true)
+        assert (parsed.get("adapter") ?? .Null).as_str() == .Some("fixture")
+    }
+}
