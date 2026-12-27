@@ -1,6 +1,6 @@
 const state={snapshot:null,activity:[],workspace:{type:'container',id:'',mode:'inspect',value:null},templates:{items:[],search:'',category:'All',selectedName:null,loading:false}};
 let refreshAttempts=0;
-const API_BASE=window.WINCONTAINER_API_BASE||(['8096','8097'].includes(location.port)?'http://127.0.0.1:18083':'');
+const API_BASE=window.WINCONTAINER_API_BASE||'';
 const toolDescriptions={
  wincontainer_pull_image:'Pull an OCI image into the local cache.',wincontainer_load_image:'Load an image archive with chunked upload support.',wincontainer_remove_image:'Remove an image from local storage.',wincontainer_create_network:'Create a bridge network.',wincontainer_remove_network:'Remove a network.',wincontainer_create_volume:'Create persistent storage.',wincontainer_remove_volume:'Remove a volume.',wincontainer_run_container:'Create and start a container.',wincontainer_start_container:'Start a stopped container.',wincontainer_stop_container:'Stop a running container.',wincontainer_restart_container:'Restart a container.',wincontainer_remove_container:'Delete a container.',wincontainer_rename_container:'Rename a container.',wincontainer_start_image_upload:'Start a chunked image upload.',wincontainer_upload_image_chunk:'Upload one base64-encoded image chunk.',wincontainer_finish_image_upload:'Finish a chunked image upload.',wincontainer_redeploy_web_only:'Replace a web container with a new image.'
 };
