@@ -19,8 +19,21 @@ priv const ROUTE_STACKS_APPLY: u32 = 15
 priv const ROUTE_STACKS_IMPORT: u32 = 16
 priv const ROUTE_STACKS_JS: u32 = 17
 priv const ROUTE_STACKS_CSS: u32 = 18
+priv const ROUTE_CONTAINERS_LIST: u32 = 19
+priv const ROUTE_CONTAINER_START: u32 = 20
+priv const ROUTE_CONTAINER_STOP: u32 = 21
+priv const ROUTE_CONTAINER_REMOVE: u32 = 22
+priv const ROUTE_CONTAINER_EXEC: u32 = 23
+priv const ROUTE_CONTAINER_LOGS: u32 = 24
+priv const ROUTE_CONTAINER_INSPECT: u32 = 25
+priv const ROUTE_CONTAINER_ACCESS: u32 = 26
+priv const ROUTE_CONTAINER_ACCESS_INFO: u32 = 27
+priv const ROUTE_VOLUME_DELETE: u32 = 28
+priv const ROUTE_RUNTIME_STATS: u32 = 29
+priv const ROUTE_CONTAINERS_JS: u32 = 30
+priv const ROUTE_CONTAINERS_CSS: u32 = 31
 
-priv const FIXTURE_CONTAINERS: str = r#"[{"Id":"demo-7f3a","Name":"wincontainer-console","Image":"nginx:latest","State":2,"Ports":[{"BindingAddress":"127.0.0.1","ContainerPort":80,"HostPort":8096,"Protocol":6}],"CreatedAt":1766825000},{"Id":"demo-44c1","Name":"worker-preview","Image":"alpine:latest","State":3,"Ports":[],"CreatedAt":1766821400}]"#
+priv const FIXTURE_CONTAINERS: str = r#"[{"Id":"demo-7f3a","Name":"wincontainer-console","Image":"nginx:latest","State":2,"Status":"Up 3 hours","Ports":"127.0.0.1:8096->80/tcp","Labels":"","CreatedAt":"2026-12-27 10:00:00 +0000 UTC","Command":""},{"Id":"demo-44c1","Name":"worker-preview","Image":"alpine:latest","State":3,"Status":"Exited (0) 2 hours ago","Ports":"","Labels":"","CreatedAt":"2026-12-27 09:00:00 +0000 UTC","Command":""}]"#
 priv const FIXTURE_IMAGES: str = r#"[{"Id":"sha256:nginx","Repository":"nginx","Tag":"latest","Size":161344530,"CreatedAt":1766740000},{"Id":"sha256:alpine","Repository":"alpine","Tag":"latest","Size":7800000,"CreatedAt":1766650000}]"#
 priv const FIXTURE_NETWORKS: str = r#"[{"Id":"net-bridge","Name":"bridge","Driver":"bridge"},{"Id":"net-dev","Name":"devnet","Driver":"bridge"}]"#
 priv const FIXTURE_VOLUMES: str = r#"[{"Name":"console-data","Driver":"guest"},{"Name":"cache-volume","Driver":"guest"}]"#
@@ -161,7 +174,7 @@ priv fn serve_asset(path: str, content_type: str) -> http.Response needs { std.s
     with_cors(http.Response.text(200, move text).with_added_header("Content-Type", content_type))
 }
 
-layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, http.Client } {
     let mcp_state: std.sync.Shared<std.sync.Mutex<McpState>> = std.sync.Shared.new_mutex<McpState>(McpState { session: "", next_id: 0 })
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -184,6 +197,19 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.
         b.add(.Post, "/api/stacks/import", ROUTE_STACKS_IMPORT)?
         b.add(.Get, "/stacks.js", ROUTE_STACKS_JS)?
         b.add(.Get, "/stacks.css", ROUTE_STACKS_CSS)?
+        b.add(.Get, "/api/containers/list", ROUTE_CONTAINERS_LIST)?
+        b.add(.Post, "/api/containers/{id}/start", ROUTE_CONTAINER_START)?
+        b.add(.Post, "/api/containers/{id}/stop", ROUTE_CONTAINER_STOP)?
+        b.add(.Delete, "/api/containers/{id}", ROUTE_CONTAINER_REMOVE)?
+        b.add(.Post, "/api/containers/{id}/exec", ROUTE_CONTAINER_EXEC)?
+        b.add(.Get, "/api/containers/{id}/logs", ROUTE_CONTAINER_LOGS)?
+        b.add(.Get, "/api/containers/{id}/inspect", ROUTE_CONTAINER_INSPECT)?
+        b.add(.Post, "/api/containers/{id}/access", ROUTE_CONTAINER_ACCESS)?
+        b.add(.Get, "/api/containers/{id}/access-info", ROUTE_CONTAINER_ACCESS_INFO)?
+        b.add(.Delete, "/api/volumes/{name}", ROUTE_VOLUME_DELETE)?
+        b.add(.Get, "/api/runtime-stats", ROUTE_RUNTIME_STATS)?
+        b.add(.Get, "/containers.js", ROUTE_CONTAINERS_JS)?
+        b.add(.Get, "/containers.css", ROUTE_CONTAINERS_CSS)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -289,6 +315,19 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.
         if rid == ROUTE_STACKS_IMPORT { return handle_stack_import(req) }
         if rid == ROUTE_STACKS_JS { return serve_asset("stacks.js", "text/javascript; charset=utf-8") }
         if rid == ROUTE_STACKS_CSS { return serve_asset("stacks.css", "text/css; charset=utf-8") }
+        if rid == ROUTE_CONTAINERS_LIST { return handle_containers_list(mcp_state) }
+        if rid == ROUTE_CONTAINER_START { return handle_container_start(container_param(req)) }
+        if rid == ROUTE_CONTAINER_STOP { return handle_container_stop(container_param(req)) }
+        if rid == ROUTE_CONTAINER_REMOVE { return handle_container_remove(container_param(req)) }
+        if rid == ROUTE_CONTAINER_EXEC { return handle_container_exec(req, container_param(req)) }
+        if rid == ROUTE_CONTAINER_LOGS { return handle_container_logs(req, container_param(req)) }
+        if rid == ROUTE_CONTAINER_INSPECT { return handle_container_inspect(container_param(req)) }
+        if rid == ROUTE_CONTAINER_ACCESS { return handle_container_access(req, container_param(req)) }
+        if rid == ROUTE_CONTAINER_ACCESS_INFO { return handle_container_access_info(req, container_param(req)) }
+        if rid == ROUTE_VOLUME_DELETE { return handle_volume_delete(container_param(req)) }
+        if rid == ROUTE_RUNTIME_STATS { return handle_runtime_stats() }
+        if rid == ROUTE_CONTAINERS_JS { return serve_asset("containers.js", "text/javascript; charset=utf-8") }
+        if rid == ROUTE_CONTAINERS_CSS { return serve_asset("containers.css", "text/css; charset=utf-8") }
         with_cors(json_error(404, "not found"))
     }
 }

@@ -1,0 +1,371 @@
+namespace wincontainer_console
+
+// Container-tab parity endpoints: thin same-origin proxies over the Wincontainer REST service
+// plus small helpers for the Wincontainer .exe container detail view.
+
+@derive(std.Eq)
+priv struct PortEndpointSpec {
+    priv host_port: u16,
+    priv protocol: str,
+}
+
+priv fn decode_path_value(raw: str) -> str {
+    if raw.contains("%") {
+        let decoded: str = ""
+        try {
+            std.enc.push_percent_decode(mut decoded, raw)?
+        } catch {
+            std.Malformed { .. } => return raw.clone(),
+        }
+        return decoded
+    }
+    raw.clone()
+}
+
+priv fn container_param(req: http.Request) -> str {
+    decode_path_value(req.param(0) ?? "")
+}
+
+priv fn encode_path_segment(value: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, value, std.enc.PercentSet.Component)
+    out
+}
+
+priv fn request_body_text(req: http.Request) -> str {
+    std.text.from_utf8_lossy(req.body_bytes())
+}
+
+priv fn proxy_upstream(response: RestResponse) -> http.Response {
+    let status = response.status
+    let body = response.body.clone()
+    if body.trim().is_empty() {
+        if status >= 300 {
+            return with_cors(json_error(status, "Wincontainer API returned HTTP ${status}"))
+        }
+        return with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
+    }
+    let parsed = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+    if parsed.is_null() {
+        if status >= 300 {
+            return with_cors(json_error(status, body.trim().clone()))
+        }
+        return with_cors(json_error(502, "Wincontainer returned an invalid response"))
+    }
+    with_cors(http.Response.json(status, parsed))
+}
+
+priv fn upstream_unavailable() -> http.Response {
+    with_cors(json_error(502, "Unable to reach the Wincontainer service"))
+}
+
+priv fn handle_containers_list(state: std.sync.Shared<std.sync.Mutex<McpState>>) -> http.Response needs { http.Client, std.sys.Env } {
+    if mcp_endpoint() is .Some(_) {
+        let raw = mcp_call_array(state, "wincontainer_list_containers", empty_object()) ?? empty_list()
+        let containers = normalize_containers(raw)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("containers", containers)
+        return with_cors(http.Response.json(200, ob.finish()))
+    }
+    let fixture = normalize_containers(std.json.Value.parse(FIXTURE_CONTAINERS) ?? .Null)
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("containers", fixture)
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_container_start(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "A container id is required"))
+    }
+    match rest_post("/api/containers/${encode_path_segment(id)}/start", "{}") {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_container_stop(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "A container id is required"))
+    }
+    match rest_post("/api/containers/${encode_path_segment(id)}/stop", "{}") {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_container_remove(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "A container id is required"))
+    }
+    match rest_delete("/api/containers/${encode_path_segment(id)}") {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_container_exec(req: http.Request, id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "A container id is required"))
+    }
+    let body = request_body_text(req)
+    if body.trim().is_empty() {
+        return with_cors(json_error(400, "The exec request body is required"))
+    }
+    match rest_post("/api/containers/${encode_path_segment(id)}/exec", body) {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_container_logs(req: http.Request, id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "A container id is required"))
+    }
+    let pairs = query_pairs(req)
+    let tail_text = query_str(pairs, "tail") ?? ""
+    let parsed_tail = std.num.parse_u64(tail_text) ?? 500
+    let tail_requested: u64 = if parsed_tail == 0 { 500 } else { parsed_tail }
+    let tail: u64 = std.num.clamp<u64>(tail_requested, 1, 5000)
+    match rest_get("/api/containers/${encode_path_segment(id)}/logs?tail=${tail}") {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_container_inspect(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "A container id is required"))
+    }
+    match rest_get("/api/containers/${encode_path_segment(id)}/inspect") {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_container_access(req: http.Request, id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "A container id is required"))
+    }
+    let body = request_body_text(req)
+    if body.trim().is_empty() {
+        return with_cors(json_error(400, "The access request body is required"))
+    }
+    match rest_post("/api/containers/${encode_path_segment(id)}/access", body) {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_volume_delete(name: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if name.is_empty() {
+        return with_cors(json_error(400, "A volume name is required"))
+    }
+    match rest_delete("/api/volumes/${encode_path_segment(name)}") {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn safe_config_filename(name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len)
+    for i in 0..name.len {
+        let c = name.byte(i)
+        let invalid: bool = c < 32u8
+            || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8
+            || c == 47u8 || c == 92u8 || c == 58u8 || c == 42u8 || c == 63u8
+        if invalid { out.push_byte(95u8) } else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn access_info_unavailable() -> http.Response {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("available", jbool(false))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn read_container_config(base: str, key: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if key.is_empty() {
+        return .None
+    }
+    let safe = safe_config_filename(key)
+    if safe.is_empty() {
+        return .None
+    }
+    let dir = std.path.join(std.path.join(base, "WinContainers"), "container-configs")
+    let path = std.path.join(dir, "${safe}.json")
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if parsed.is_null() { return .None }
+    if parsed is .Object { return .Some(parsed) }
+    .None
+}
+
+
+
+priv fn parse_binding_endpoint(raw: str) -> Option<PortEndpointSpec> {
+    let value = raw.trim()
+    if value.is_empty() {
+        return .None
+    }
+    let arrow = value.split("->")
+    if arrow.len() > 2 {
+        return .None
+    }
+    let host_part: str = ""
+    let container_part: str = ""
+    if arrow.len() == 2 {
+        host_part = arrow[0].trim().clone()
+        container_part = arrow[1].trim().clone()
+    } else {
+        let parts = value.split(":")
+        if parts.len() == 2 {
+            host_part = parts[0].trim().clone()
+            container_part = parts[1].trim().clone()
+        } else if parts.len() == 3 {
+            host_part = parts[1].trim().clone()
+            container_part = parts[2].trim().clone()
+        } else {
+            return .None
+        }
+    }
+    let host_port_text: str = try {
+        let idx = std.text.rfind(host_part, ":")?
+        host_part[(idx + 1)..host_part.len].trim().clone()
+    } catch {
+        std.NotFound { .. } => host_part.trim().clone(),
+    }
+    let container_parts = container_part.split("/")
+    let port_part = container_parts[0].trim()
+    let protocol: str = if container_parts.len() >= 2 {
+        container_parts[1].trim().clone()
+    } else {
+        ""
+    }
+    let host_port_n = std.num.parse_u64(host_port_text) ?? 0
+    let container_port_n = std.num.parse_u64(port_part) ?? 0
+    if host_port_n < 1 || host_port_n > 65535 || container_port_n < 1 || container_port_n > 65535 {
+        return .None
+    }
+    .Some(PortEndpointSpec { host_port: host_port_n.to_u16(), protocol })
+}
+
+priv fn usable_local_addresses() -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = Vec.new()
+    let addrs: Vec<std.sys.Ipv4Addr> = try {
+        std.sys.Net.local_addrs()?
+    } catch {
+        std.sys.IoError { .. } => Vec.new(),
+    }
+    for addr in addrs {
+        let o = std.sys.Ipv4Addr.octets(addr)
+        let loopback = o[0] == 127u8
+        let link_local = o[0] == 169u8 && o[1] == 254u8
+        let unspecified = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        if loopback || link_local || unspecified {
+            continue
+        }
+        out.push(std.sys.Ipv4Addr.text(addr))
+    }
+    out
+}
+
+priv fn handle_container_access_info(req: http.Request, id: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Net } {
+    let pairs = query_pairs(req)
+    let name = query_str(pairs, "name") ?? ""
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if base.is_empty() {
+        return access_info_unavailable()
+    }
+    let config = match read_container_config(base, name) {
+        .Some(value) => value,
+        .None => match read_container_config(base, id) {
+            .Some(value) => value,
+            .None => return access_info_unavailable(),
+        },
+    }
+    let ports_value = field_value(config, "Ports")
+    let ports: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let ports_text: Vec<str> = Vec.new()
+    for i in 0..ports_value.len() {
+        let item = ports_value.at(i) ?? .Null
+        if item is .Str {
+            ports.push(item.clone())
+            match item.as_str() {
+                .Some(text) => ports_text.push(text.clone()),
+                .None => (),
+            }
+        }
+    }
+    let allow_value = field_value(config, "AllowLocalNetworkAccess")
+    let allow = allow_value.as_bool() ?? false
+    let addresses = usable_local_addresses()
+    let endpoints: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for binding in ports_text {
+        if parse_binding_endpoint(binding) is .Some(spec) {
+            for address in addresses {
+                let prefix = if std.text.eq_ignore_ascii_case(spec.protocol, "http") { "http://" } else { "" }
+                let endpoint = "${prefix}${address}:${spec.host_port}"
+                let duplicate = false
+                for j in 0..endpoints.len() {
+                    let existing = endpoints.get(j)
+                    if (existing.as_str() ?? "") == endpoint {
+                        duplicate = true
+                    }
+                }
+                if !duplicate {
+                    endpoints.push(jstr(endpoint))
+                }
+            }
+        }
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("available", jbool(true))
+    ob.push("allowLocalNetworkAccess", jbool(allow))
+    ob.push("ports", std.json.Value.List { items: ports })
+    ob.push("endpoints", std.json.Value.List { items: endpoints })
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn runtime_stats_script() -> str {
+    r#"$c1=@(Get-Process -Name 'wslc*' -ErrorAction SilentlyContinue); if($c1.Count -eq 0){'Stats unavailable: no running wslc process was found.'; exit}; $m1=($c1|Measure-Object -Property CPU -Sum).Sum; Start-Sleep -Milliseconds 500; $c2=@(Get-Process -Name 'wslc*' -ErrorAction SilentlyContinue); if($c2.Count -eq 0){'Stats unavailable: no running wslc process was found.'; exit}; $m2=($c2|Measure-Object -Property CPU -Sum).Sum; $d=[Math]::Max(($m2-$m1)*1000,0); $cap=500*[Environment]::ProcessorCount; $p=[Math]::Round($d/$cap*100,1); $cpu=('{0:0.0}%' -f $p); function F($b){$u=@('B','KB','MB','GB','TB','PB');$v=[double]$b;$i=0;while([Math]::Abs($v) -ge 1024 -and $i -lt 5){$v/=1024;$i++};if($i -eq 0){"$([long]$b) B"}else{('{0:0.0} {1}' -f $v,$u[$i])}}; $ws=F (($c2|Measure-Object -Property WorkingSet64 -Sum).Sum); $pm=F (($c2|Measure-Object -Property PrivateMemorySize64 -Sum).Sum); $sep='|'; 'WSLC runtime-wide (not per container): CPU ' + $cpu + ' ' + $sep + ' working set ' + $ws + ' ' + $sep + ' private ' + $pm + ' ' + $sep + ' ' + $c2.Count + ' wslc process(es) measured'"#
+}
+
+priv fn runtime_stats_response(text: str) -> http.Response {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    let ok = !text.starts_with("Stats unavailable")
+    ob.push("ok", jbool(ok))
+    ob.push("stats", jstr(text))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_runtime_stats() -> http.Response needs { std.sys.Process } {
+    let cmd = std.sys.command("powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, runtime_stats_script())
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return runtime_stats_response("Stats unavailable: no running wslc process was found."),
+    }
+    let text = out.stdout.trim()
+    if text.is_empty() {
+        return runtime_stats_response("Stats unavailable: no running wslc process was found.")
+    }
+    runtime_stats_response(text)
+}

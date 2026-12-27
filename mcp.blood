@@ -281,6 +281,15 @@ priv fn parse_size_text(text: str) -> u64 {
     (number * multiplier).to_u64()
 }
 
+priv fn field_text(entry: std.json.Value, key: str) -> str {
+    let field = field_value(entry, key)
+    match field {
+        .Str { value } => value.clone(),
+        .Null => "",
+        _ => field.encode(),
+    }
+}
+
 priv fn normalize_containers(raw: std.json.Value) -> std.json.Value {
     let items = match raw {
         .List { items } => items,
@@ -293,11 +302,25 @@ priv fn normalize_containers(raw: std.json.Value) -> std.json.Value {
         ob.push("Id", jstr(field_str_alts(row, "ID", "Id")))
         ob.push("Name", jstr(field_str_alts(row, "Names", "Name")))
         ob.push("Image", jstr(field_str(row, "Image")))
-        let state_text = field_str(row, "State")
-        let state_num: i64 = if state_text == "running" || state_text == "2" { 2 } else { 3 }
+        let state_value = field_value(row, "State")
+        let state_running = match state_value {
+            .Str { value } => value == "running" || value == "2",
+            _ => (state_value.as_u64() ?? 0) == 2,
+        }
+        let state_num: i64 = if state_running { 2 } else { 3 }
         ob.push("State", jint(state_num))
-        ob.push("Ports", empty_list())
-        ob.push("CreatedAt", jint(0))
+        let status_text = field_str(row, "Status")
+        let status = if status_text.is_empty() {
+            if state_running { "Up" } else { "Stopped" }
+        } else {
+            status_text
+        }
+        ob.push("Status", jstr(status))
+        ob.push("Ports", jstr(field_text(row, "Ports")))
+        ob.push("Labels", jstr(field_text(row, "Labels")))
+        ob.push("CreatedAt", jstr(field_text(row, "CreatedAt")))
+        ob.push("Command", jstr(field_text(row, "Command")))
+        ob.push("Mounts", jstr(field_text(row, "Mounts")))
         out.push(ob.finish())
     }
     std.json.Value.List { items: out }

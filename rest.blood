@@ -57,6 +57,12 @@ priv fn rest_post_value(path: str, body: std.json.Value) -> Option<RestResponse>
     rest_post(path, body.encode())
 }
 
+priv fn rest_delete(path: str) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
+    let base = rest_base()
+    let url = "${base}${path}"
+    rest_request(http.ClientRequest.delete(url))
+}
+
 priv fn rest_json(response: RestResponse) -> Option<std.json.Value> {
     let parsed = try { std.json.Value.parse(response.body)? } catch { std.json.Bad { .. } => .Null }
     if parsed.is_null() { .None } else { .Some(parsed) }

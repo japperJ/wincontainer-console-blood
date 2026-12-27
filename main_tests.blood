@@ -34,6 +34,31 @@ test "live container rows are normalized for the console UI" {
     assert (second.get("State") ?? .Null).as_u64() == .Some(3)
 }
 
+test "normalized containers keep the detail fields the container tab renders" {
+    let raw = std.json.Value.parse(r#"[{"ID":"abc123","Names":"web","Image":"nginx:latest","State":"running","Status":"Up 2 hours","Ports":"127.0.0.1:8096->80/tcp","Labels":"wincontainer.compose.project=demo","CreatedAt":"2026-12-27 10:00:00 +0000 UTC"}]"#) ?? .Null
+    let normalized = std.json.Value.parse((normalize_containers(raw)).encode()) ?? .Null
+    let first = normalized.at(0) ?? .Null
+    assert (first.get("Status") ?? .Null).as_str() == .Some("Up 2 hours")
+    assert (first.get("Ports") ?? .Null).as_str() == .Some("127.0.0.1:8096->80/tcp")
+    assert (first.get("Labels") ?? .Null).as_str() == .Some("wincontainer.compose.project=demo")
+    assert (first.get("CreatedAt") ?? .Null).as_str() == .Some("2026-12-27 10:00:00 +0000 UTC")
+}
+
+test "container config filenames are sanitized like the Wincontainer app" {
+    assert safe_config_filename("normal-name_1.0") == "normal-name_1.0"
+    assert safe_config_filename("a/b:c*?") == "a_b_c__"
+}
+
+test "published binding endpoints are parsed for LAN access" {
+    let arrow = parse_binding_endpoint("127.0.0.1:8096->80/tcp") ?? PortEndpointSpec { host_port: 0u16, protocol: "" }
+    assert arrow.host_port == 8096u16
+    assert arrow.protocol == "tcp"
+    let three = parse_binding_endpoint("0.0.0.0:8443:443/http") ?? PortEndpointSpec { host_port: 0u16, protocol: "" }
+    assert three.host_port == 8443u16
+    assert three.protocol == "http"
+    assert parse_binding_endpoint("bad") == .None
+}
+
 test "compose REST base URL is derived from the MCP endpoint" {
     assert base_url("http://127.0.0.1:5123/mcp") == "http://127.0.0.1:5123"
     assert base_url("http://127.0.0.1:5123/mcp/") == "http://127.0.0.1:5123"
