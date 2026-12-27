@@ -53,6 +53,15 @@ priv fn rest_post(path: str, body: str) -> Option<RestResponse> needs { http.Cli
     rest_request(move req)
 }
 
+priv fn rest_post_timed(path: str, body: str, timeout_ms: u64) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
+    let base = rest_base()
+    let url = "${base}${path}"
+    let req = http.ClientRequest.post(url).with_json_body(body)
+    let req = mcp_header(move req, "Content-Type", "application/json")?
+    let req = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: timeout_ms, idle_ms: 30_000 })
+    rest_request(move req)
+}
+
 priv fn rest_post_value(path: str, body: std.json.Value) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
     rest_post(path, body.encode())
 }

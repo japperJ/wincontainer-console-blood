@@ -1,0 +1,941 @@
+namespace wincontainer_console
+
+// Image-tab parity endpoints: image list with in-use flags, inspect, delete, pull, Dockerfile
+// builds (with cancel), container recreation after an image update, and a folder chooser for
+// the Build Context.
+
+priv const IMAGE_BUILD_TIMEOUT_MS: u64 = 1_800_000
+priv const IMAGE_BUILD_WORKER_SCRIPT: str = r#"param([string]$BaseUrl,[string]$RequestPath,[string]$ResponsePath,[string]$StatusPath)
+$ErrorActionPreference='Stop'
+$code='0'
+$text=''
+try {
+  $body=[System.IO.File]::ReadAllText($RequestPath,[System.Text.Encoding]::UTF8)
+  $req=[System.Net.HttpWebRequest]::Create($BaseUrl.TrimEnd('/') + '/api/images/build')
+  $req.Method='POST'
+  $req.ContentType='application/json'
+  $req.Accept='application/json'
+  $req.Timeout=1830000
+  $req.ReadWriteTimeout=1830000
+  $req.KeepAlive=$false
+  $bytes=[System.Text.Encoding]::UTF8.GetBytes($body)
+  $req.ContentLength=$bytes.Length
+  $s=$req.GetRequestStream()
+  $s.Write($bytes,0,$bytes.Length)
+  $s.Close()
+  try { $resp=$req.GetResponse() } catch [System.Net.WebException] {
+    if ($_.Exception.Response -ne $null) { $resp=$_.Exception.Response } else { throw }
+  }
+  $code=[string]([int]$resp.StatusCode)
+  $reader=[System.IO.StreamReader]::new($resp.GetResponseStream(),[System.Text.Encoding]::UTF8)
+  $text=$reader.ReadToEnd()
+  $reader.Close()
+  $resp.Close()
+} catch {
+  $text=$_.Exception.Message
+  $code='0'
+}
+try { [System.IO.File]::WriteAllText($ResponsePath,$text,[System.Text.UTF8Encoding]::new($false)) } catch {}
+try { [System.IO.File]::WriteAllText($StatusPath,$code,[System.Text.UTF8Encoding]::new($false)) } catch {}
+"#
+
+priv struct ImageBuildJob {
+    priv active: bool,
+    priv cancelled: bool,
+    priv pid: u32,
+    priv tag: str,
+    priv dir: str,
+    priv request_path: str,
+    priv response_path: str,
+    priv status_path: str,
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(text, needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn starts_with_ci(text: str, prefix: str) -> bool {
+    let lower = std.text.lower(text)
+    let lower_prefix = std.text.lower(prefix)
+    lower.starts_with(lower_prefix)
+}
+
+priv fn contains_ci(text: str, needle: str) -> bool {
+    let lower = std.text.lower(text)
+    let lower_needle = std.text.lower(needle)
+    lower.contains(lower_needle)
+}
+
+priv fn parse_ndjson_rows(text: str) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = Vec.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parsed = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => .Null }
+        if parsed is .Object { rows.push(parsed) }
+    }
+    rows
+}
+
+priv fn json_string_list(input: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !input.is_array() { return out }
+    for i in 0..input.len() {
+        let item = input.at(i) ?? .Null
+        match item {
+            .Str { value } => { if !value.trim().is_empty() { out.push(value.clone()) } },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn json_str_list(items: Vec<str>) -> std.json.Value {
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items { list.push(jstr(item)) }
+    std.json.Value.List { items: list }
+}
+
+priv fn is_up_or_running(status: str) -> bool {
+    let lower = std.text.lower(status)
+    lower.starts_with("up") || lower.starts_with("running")
+}
+
+priv fn is_paused_status(status: str) -> bool {
+    std.text.lower(status).starts_with("paused")
+}
+
+priv fn is_image_in_use_status(status: str) -> bool {
+    is_up_or_running(status) || is_paused_status(status)
+}
+
+priv fn normalized_container_image_name(image: str) -> str {
+    let img = image.trim().clone()
+    let slash = find_opt(img, "/")
+    match slash {
+        .Some(idx) => {
+            let dot_before = match find_opt(img, ".") { .Some(d) => d < idx, .None => false }
+            let colon_before = match find_opt(img, ":") { .Some(c) => c < idx, .None => false }
+            if dot_before || colon_before {
+                return normalized_tail(img[(idx + 1)..img.len].clone())
+            }
+        },
+        .None => (),
+    }
+    normalized_tail(img)
+}
+
+priv fn normalized_tail(image: str) -> str {
+    let mut_tail = image.clone()
+    if mut_tail.starts_with("library/") {
+        mut_tail = mut_tail["library/".len..mut_tail.len].clone()
+    }
+    if find_opt(mut_tail, ":").is_none() {
+        mut_tail.push(":latest")
+    }
+    mut_tail
+}
+
+priv fn in_use_image_names(containers_text: str) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    let rows = parse_ndjson_rows(containers_text)
+    for row in rows {
+        let status = field_str(row, "Status")
+        if !is_image_in_use_status(status) { continue }
+        let image = field_str(row, "Image")
+        if image.is_empty() { continue }
+        let normalized = normalized_container_image_name(image)
+        let duplicate = false
+        for existing in names {
+            if std.text.eq_ignore_ascii_case(existing, normalized) { duplicate = true }
+        }
+        if !duplicate { names.push(normalized) }
+    }
+    names
+}
+
+priv fn image_row_object(row: std.json.Value, in_use_names: Vec<str>) -> std.json.Value {
+    let repository = field_str(row, "Repository")
+    let tag = field_str(row, "Tag")
+    let repo_text = if repository.is_empty() { "(none)" } else { repository }
+    let tag_text = if tag.is_empty() { "(none)" } else { tag }
+    let id = field_str_alts(row, "ID", "Id")
+    let created = field_str(row, "CreatedAt")
+    if created.is_empty() { created = field_str(row, "CreatedSince") }
+    if created.is_empty() { created = "(unknown)" }
+    let size_text = field_str(row, "Size")
+    if size_text.is_empty() { size_text = "(unknown)" }
+    let full_tag = "${repo_text}:${tag_text}"
+    let in_use = false
+    for name in in_use_names {
+        if std.text.eq_ignore_ascii_case(name, full_tag) { in_use = true }
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("Repository", jstr(repo_text))
+    ob.push("Tag", jstr(tag_text))
+    ob.push("ID", jstr(id))
+    ob.push("CreatedAt", jstr(created))
+    ob.push("Size", jstr(size_text))
+    ob.push("FullTag", jstr(full_tag))
+    ob.push("InUse", jbool(in_use))
+    ob.finish()
+}
+
+priv fn handle_images_list(state: std.sync.Shared<std.sync.Mutex<McpState>>) -> http.Response needs { http.Client, std.sys.Env } {
+    let source_rows: Vec<std.json.Value> = Vec.new()
+    let in_use: Vec<str> = Vec.new()
+    if mcp_endpoint() is .Some(_) {
+        let images_resp = rest_get("/api/images")
+        match images_resp {
+            .Some(response) => {
+                if response.status < 300 {
+                    match rest_json(response) {
+                        .Some(root) => {
+                            let out = field_str(root, "output")
+                            for row in parse_ndjson_rows(out) { source_rows.push(row.clone()) }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        match rest_get("/api/containers") {
+            .Some(response) => {
+                if response.status < 300 {
+                    match rest_json(response) {
+                        .Some(root) => {
+                            let out = field_str(root, "output")
+                            in_use = in_use_image_names(out)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    } else {
+        let fixture = std.json.Value.parse(FIXTURE_IMAGES) ?? .Null
+        if fixture.is_array() {
+            for i in 0..fixture.len() {
+                source_rows.push(fixture.at(i) ?? .Null)
+            }
+        }
+    }
+    let images: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for row in source_rows {
+        images.push(image_row_object(row, in_use))
+    }
+    let count = images.len()
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("images", std.json.Value.List { items: images })
+    ob.push("count", jint(count.to_i64()))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_image_inspect(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "An image id is required"))
+    }
+    match rest_get("/api/images/${encode_path_segment(id)}/inspect") {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_image_delete(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+    if id.is_empty() {
+        return with_cors(json_error(400, "An image id is required"))
+    }
+    match rest_delete("/api/images/${encode_path_segment(id)}") {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn handle_image_pull(req: http.Request) -> http.Response needs { http.Client, std.sys.Env } {
+    let body_value = match json_body(req) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(400, "The pull request body must be JSON")),
+    }
+    let image = field_str(body_value, "image").trim().clone()
+    if image.is_empty() {
+        return with_cors(json_error(400, "An image name is required"))
+    }
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("image", jstr(image))
+    match rest_post_timed("/api/images/pull", payload.finish().encode(), 1_800_000) {
+        .Some(response) => proxy_upstream(response),
+        .None => upstream_unavailable(),
+    }
+}
+
+priv fn temp_root_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? std.sys.Env.var("LOCALAPPDATA") ?? "C:\\Windows\\Temp"
+    std.path.join(base, "wincontainer-console")
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn write_text_opt(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_file_opt(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ensure_temp_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let root = temp_root_dir()
+    let exists = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        try { std.sys.Fs.create_dir(root)? } catch { std.sys.IoError { .. } => return .None }
+    }
+    .Some(root)
+}
+
+priv fn image_build_job_snapshot(state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>>) -> ImageBuildJob {
+    std.sync.Shared.with_mutex<ImageBuildJob, ImageBuildJob>(state, |mut job: ImageBuildJob| -> ImageBuildJob {
+        ImageBuildJob {
+            active: job.active,
+            cancelled: job.cancelled,
+            pid: job.pid,
+            tag: job.tag.clone(),
+            dir: job.dir.clone(),
+            request_path: job.request_path.clone(),
+            response_path: job.response_path.clone(),
+            status_path: job.status_path.clone(),
+        }
+    })
+}
+
+priv fn cleanup_image_build_files(job: ImageBuildJob) needs { std.sys.Fs } {
+    let _ = remove_file_opt(job.request_path)
+    let _ = remove_file_opt(job.response_path)
+    let _ = remove_file_opt(job.status_path)
+}
+
+priv fn handle_image_build_start(state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if mcp_endpoint() is .None {
+        return with_cors(json_error(400, "Image builds require a live Wincontainer connection"))
+    }
+    let body = match json_body(req) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(400, "The image build request body must be JSON")),
+    }
+    let tag = field_str(body, "tag").trim().clone()
+    if tag.is_empty() {
+        return with_cors(json_error(400, "Enter an image tag."))
+    }
+    let context_path = field_str(body, "contextPath").trim().clone()
+    if context_path.is_empty() {
+        return with_cors(json_error(400, "Choose a Build Context."))
+    }
+    let existing = image_build_job_snapshot(state)
+    if existing.active {
+        return with_cors(json_error(409, "A build is already running."))
+    }
+    let root = match ensure_temp_dir() {
+        .Some(value) => value,
+        .None => return with_cors(json_error(500, "Unable to prepare the image build workspace")),
+    }
+    let worker_script_path = std.path.join(root, "image-build-worker.ps1")
+    if !write_text_opt(worker_script_path, IMAGE_BUILD_WORKER_SCRIPT) {
+        return with_cors(json_error(500, "Unable to write the image build helper"))
+    }
+    let unique = std.sys.Clock.now()
+    let job_dir = std.path.join(root, "build-${unique}")
+    let dir_ok = try {
+        std.sys.Fs.create_dir(job_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return with_cors(json_error(500, "Unable to create the image build workspace"))
+    }
+    let request_path = std.path.join(job_dir, "request.json")
+    let response_path = std.path.join(job_dir, "response.json")
+    let status_path = std.path.join(job_dir, "status.txt")
+    let clean: std.json.ObjectBuilder = std.json.object()
+    clean.push("tag", jstr(tag))
+    clean.push("contextPath", jstr(context_path))
+    let dockerfile = field_str(body, "dockerfile").trim().clone()
+    if dockerfile.is_empty() { clean.push("dockerfile", .Null) } else { clean.push("dockerfile", jstr(dockerfile)) }
+    let build_args = field_value(body, "buildArgs")
+    if build_args.is_object() && build_args.len() > 0 {
+        clean.push("buildArgs", build_args)
+    } else {
+        clean.push("buildArgs", .Null)
+    }
+    let target = field_str(body, "target").trim().clone()
+    if target.is_empty() { clean.push("target", .Null) } else { clean.push("target", jstr(target)) }
+    let labels = field_value(body, "labels")
+    if labels.is_object() && labels.len() > 0 {
+        clean.push("labels", labels)
+    } else {
+        clean.push("labels", .Null)
+    }
+    let no_cache = field_value(body, "noCache").as_bool() ?? false
+    let pull = field_value(body, "pull").as_bool() ?? false
+    clean.push("noCache", jbool(no_cache))
+    clean.push("pull", jbool(pull))
+    if !write_text_opt(request_path, clean.finish().encode()) {
+        return with_cors(json_error(500, "Unable to write the image build request"))
+    }
+    let build_cmd = std.sys.command("powershell.exe")
+    std.sys.arg(mut build_cmd, "-NoProfile")
+    std.sys.arg(mut build_cmd, "-NonInteractive")
+    std.sys.arg(mut build_cmd, "-ExecutionPolicy")
+    std.sys.arg(mut build_cmd, "Bypass")
+    std.sys.arg(mut build_cmd, "-File")
+    std.sys.arg(mut build_cmd, worker_script_path)
+    std.sys.arg(mut build_cmd, "-BaseUrl")
+    std.sys.arg(mut build_cmd, rest_base())
+    std.sys.arg(mut build_cmd, "-RequestPath")
+    std.sys.arg(mut build_cmd, request_path)
+    std.sys.arg(mut build_cmd, "-ResponsePath")
+    std.sys.arg(mut build_cmd, response_path)
+    std.sys.arg(mut build_cmd, "-StatusPath")
+    std.sys.arg(mut build_cmd, status_path)
+    let worker_log = std.path.join(job_dir, "worker.log")
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: worker_log, append: false },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(build_cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => return with_cors(json_error(500, "Unable to start the image build helper")),
+    }
+    let child_pid = std.sys.IoChild.pid(child)
+    let pid: u32 = match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value } => if value > 0u32 { value } else { child_pid },
+        std.Result.Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+            std.sys.IoChild.abort(move leftover)
+            child_pid
+        },
+    }
+    std.sync.Shared.with_mutex<ImageBuildJob, ()>(state, |mut job: ImageBuildJob| -> () {
+        job.active = true
+        job.cancelled = false
+        job.pid = pid
+        job.tag = tag.clone()
+        job.dir = job_dir.clone()
+        job.request_path = request_path.clone()
+        job.response_path = response_path.clone()
+        job.status_path = status_path.clone()
+    })
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("started", jbool(true))
+    ob.push("tag", jstr(tag))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_image_build_status(state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>>) -> http.Response needs { std.sys.Fs } {
+    let job = image_build_job_snapshot(state)
+    if !job.active {
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("running", jbool(false))
+        ob.push("idle", jbool(true))
+        return with_cors(http.Response.json(200, ob.finish()))
+    }
+    match read_text_opt(job.status_path) {
+        .None => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("running", jbool(true))
+            ob.push("tag", jstr(job.tag))
+            ob.push("progress", jstr("Building image ${job.tag}..."))
+            with_cors(http.Response.json(200, ob.finish()))
+        },
+        .Some(status_text) => {
+            let code = std.num.parse_u64(status_text.trim()) ?? 0
+            let body = read_text_opt(job.response_path) ?? ""
+            std.sync.Shared.with_mutex<ImageBuildJob, ()>(state, |mut running: ImageBuildJob| -> () {
+                running.active = false
+                running.cancelled = false
+                running.pid = 0u32
+            })
+            cleanup_image_build_files(job)
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("running", jbool(false))
+            ob.push("statusCode", jint(code.to_i64()))
+            ob.push("body", jstr(body))
+            ob.push("tag", jstr(job.tag))
+            with_cors(http.Response.json(200, ob.finish()))
+        },
+    }
+}
+
+priv fn handle_image_build_cancel(state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>>) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    let job = image_build_job_snapshot(state)
+    if !job.active {
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("cancelled", jbool(false))
+        return with_cors(http.Response.json(200, ob.finish()))
+    }
+    stdout_kill_pid(job.pid)
+    stdout_kill_wslc_builds()
+    std.sync.Shared.with_mutex<ImageBuildJob, ()>(state, |mut running: ImageBuildJob| -> () {
+        running.active = false
+        running.cancelled = true
+        running.pid = 0u32
+    })
+    cleanup_image_build_files(job)
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("cancelled", jbool(true))
+    ob.push("tag", jstr(job.tag))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn stdout_kill_pid(pid: u32) needs { std.sys.Process } {
+    if pid == 0u32 { return }
+    let cmd = std.sys.command("taskkill.exe")
+    std.sys.arg(mut cmd, "/PID")
+    std.sys.arg(mut cmd, "${pid}")
+    std.sys.arg(mut cmd, "/T")
+    std.sys.arg(mut cmd, "/F")
+    let _ = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn stdout_kill_wslc_builds() needs { std.sys.Process } {
+    let script = r#"Get-CimInstance Win32_Process -Filter "Name='wslc.exe'" | Where-Object { $_.CommandLine -like '*image build*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"#
+    let cmd = std.sys.command("powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, script)
+    let _ = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn inspect_root_value(parsed: std.json.Value) -> std.json.Value {
+    if parsed.is_array() {
+        if parsed.len() > 0 { return parsed.at(0) ?? .Null }
+        return .Null
+    }
+    parsed.clone()
+}
+
+priv fn inspect_volume_list(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let mounts = root.get("Mounts") ?? .Null
+    if mounts.is_array() {
+        for i in 0..mounts.len() {
+            let mount = mounts.at(i) ?? .Null
+            if !mount.is_object() { continue }
+            let kind = field_str(mount, "Type")
+            let name = field_str(mount, "Name")
+            let source = field_str(mount, "Source")
+            if source.is_empty() { source = field_str(mount, "SourcePath") }
+            let effective = if std.text.eq_ignore_ascii_case(kind, "volume") && !name.is_empty() { name } else { source }
+            let target = field_str(mount, "Destination")
+            if target.is_empty() { target = field_str(mount, "Target") }
+            if !effective.is_empty() || !target.is_empty() {
+                out.push("${effective}:${target}")
+            }
+        }
+        return out
+    }
+    let host_config = root.get("HostConfig") ?? .Null
+    if host_config.is_object() {
+        let binds = host_config.get("Binds") ?? .Null
+        if binds.is_array() {
+            for i in 0..binds.len() {
+                let bind = binds.at(i) ?? .Null
+                match bind {
+                    .Str { value } => {
+                        let text = value.trim()
+                        match find_opt(text, ":") {
+                            .Some(_) => {
+                                let parts = text.split(":")
+                                if parts.len() >= 2 {
+                                    let source = parts[0].trim()
+                                    let target = parts[1].trim()
+                                    out.push("${source}:${target}")
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn inspect_env_list(root: std.json.Value) -> Vec<str> {
+    let config = root.get("Config") ?? .Null
+    if config.is_object() {
+        let env = json_string_list(config.get("Env") ?? .Null)
+        if !env.is_empty() { return env }
+    }
+    json_string_list(root.get("Env") ?? .Null)
+}
+
+priv fn inspect_config_string_list(root: std.json.Value, key: str) -> Vec<str> {
+    let config = root.get("Config") ?? .Null
+    if config.is_object() {
+        return json_string_list(config.get(key) ?? .Null)
+    }
+    Vec.new()
+}
+
+priv fn inspect_command_text(root: std.json.Value) -> str {
+    let parts = inspect_config_string_list(root, "Cmd")
+    let out: str = ""
+    for part in parts {
+        if !out.is_empty() { out.push(" ") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn inspect_entrypoint_text(root: std.json.Value) -> str {
+    let parts = inspect_config_string_list(root, "Entrypoint")
+    if parts.len() == 1 { return parts[0].trim().clone() }
+    ""
+}
+
+priv fn rest_output_json(response: RestResponse) -> Option<std.json.Value> {
+    let payload = match rest_json(response) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let output = field_str(payload, "output")
+    let trimmed = output.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = try { std.json.Value.parse(output)? } catch { std.json.Bad { .. } => return .None }
+    if parsed.is_null() { return .None }
+    .Some(parsed)
+}
+
+priv fn config_string_list(config_value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let field = field_value(config_value, key)
+    if field.is_array() {
+        for i in 0..field.len() {
+            let item = field.at(i) ?? .Null
+            match item {
+                .Str { value } => out.push(value.clone()),
+                _ => (),
+            }
+        }
+    }
+    out
+}
+
+priv fn ports_from_display(ports_text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let trimmed = ports_text.trim()
+    if trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "No ports") {
+        return out
+    }
+    for part in trimmed.split(",") {
+        let cleaned = part.trim()
+        if cleaned.is_empty() { continue }
+        out.push(std.text.replace(cleaned, "->", ":"))
+    }
+    out
+}
+
+priv fn convert_port_binding(raw: str, allow_lan: bool) -> Option<str> {
+    let value = raw.trim()
+    if value.is_empty() { return .None }
+    let host_part: str = ""
+    let container_part: str = ""
+    let arrow_parts = value.split("->")
+    if arrow_parts.len() == 2 {
+        host_part = arrow_parts[0].trim().clone()
+        container_part = arrow_parts[1].trim().clone()
+    } else if arrow_parts.len() == 1 {
+        let parts = value.split(":")
+        if parts.len() == 2 {
+            host_part = parts[0].trim().clone()
+            container_part = parts[1].trim().clone()
+        } else if parts.len() == 3 {
+            let address = parts[0].trim()
+            if address != "127.0.0.1" && address != "0.0.0.0" { return .None }
+            host_part = parts[1].trim().clone()
+            container_part = parts[2].trim().clone()
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let host_port_text: str = ""
+    match find_opt(host_part, ":") {
+        .Some(_) => {
+            let idx = try { std.text.rfind(host_part, ":")? } catch { std.NotFound { .. } => return .None }
+            let address = host_part[0..idx].trim()
+            if address != "127.0.0.1" && address != "0.0.0.0" { return .None }
+            host_port_text = host_part[(idx + 1)..host_part.len].trim().clone()
+        },
+        .None => host_port_text = host_part.trim().clone(),
+    }
+    let container_parts = container_part.split("/")
+    let container_port_text = container_parts[0].trim()
+    let protocol = if container_parts.len() >= 2 { container_parts[1].trim().clone() } else { "" }
+    let host_port = std.num.parse_u64(host_port_text) ?? 0
+    let container_port = std.num.parse_u64(container_port_text) ?? 0
+    if host_port < 1 || host_port > 65535 || container_port < 1 || container_port > 65535 {
+        return .None
+    }
+    let host_address = if allow_lan { "0.0.0.0" } else { "127.0.0.1" }
+    let suffix = if protocol.is_empty() { "" } else { "/${protocol}" }
+    .Some("${host_address}:${host_port}:${container_port}${suffix}")
+}
+
+priv fn convert_port_list(raw_ports: Vec<str>, allow_lan: bool) -> Option<Vec<str>> {
+    let converted: Vec<str> = Vec.new()
+    for raw in raw_ports {
+        if raw.trim().is_empty() { continue }
+        match convert_port_binding(raw, allow_lan) {
+            .Some(binding) => converted.push(binding),
+            .None => return .None,
+        }
+    }
+    .Some(converted)
+}
+
+priv fn container_row_image_matches(row: std.json.Value, full_tag: str) -> bool {
+    let image = field_str(row, "Image")
+    if image.is_empty() { return false }
+    let candidate = if find_opt(image, ":").is_none() { "${image}:latest" } else { image }
+    std.text.eq_ignore_ascii_case(candidate, full_tag)
+}
+
+priv fn image_recreate_error_text(output: str) -> bool {
+    let trimmed = output.trim()
+    if trimmed.is_empty() { return false }
+    if starts_with_ci(trimmed, "wslc error") || starts_with_ci(trimmed, "error:") || starts_with_ci(trimmed, "error response") || starts_with_ci(trimmed, "validation error") {
+        return true
+    }
+    false
+}
+
+priv fn recreate_result_entry(name: str, id: str, success: bool, message: str) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("name", jstr(name))
+    ob.push("id", jstr(id))
+    ob.push("success", jbool(success))
+    ob.push("message", jstr(message))
+    ob.finish()
+}
+
+priv fn handle_images_recreate(req: http.Request) -> http.Response needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let body_value = match json_body(req) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(400, "The recreate request body must be JSON")),
+    }
+    let full_tag = field_str(body_value, "fullTag").trim().clone()
+    if full_tag.is_empty() {
+        return with_cors(json_error(400, "An image tag is required"))
+    }
+    let containers_text = match rest_get("/api/containers") {
+        .Some(response) => {
+            if response.status >= 300 {
+                return with_cors(json_error(response.status, compose_error_text(response)))
+            }
+            match rest_json(response) {
+                .Some(root) => field_str(root, "output"),
+                .None => return with_cors(json_error(502, "Wincontainer returned an invalid containers response")),
+            }
+        },
+        .None => return upstream_unavailable(),
+    }
+    let rows = parse_ndjson_rows(containers_text)
+    let base_dir = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let results: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let total = 0u64
+    let recreated = 0u64
+    let failed = 0u64
+    for row in rows {
+        if !container_row_image_matches(row, full_tag) { continue }
+        total += 1
+        let id = field_str_alts(row, "ID", "Id")
+        let name = field_str(row, "Names")
+        if name.is_empty() { name = field_str(row, "Name") }
+        if name.is_empty() { name = id.clone() }
+        let id_seg = encode_path_segment(id)
+        let inspect_volumes: Vec<str> = Vec.new()
+        let inspect_env: Vec<str> = Vec.new()
+        let inspect_command: str = ""
+        let inspect_entrypoint: str = ""
+        match rest_get("/api/containers/${id_seg}/inspect") {
+            .Some(response) => {
+                if response.status < 300 {
+                    match rest_output_json(response) {
+                        .Some(parsed) => {
+                            let root = inspect_root_value(parsed)
+                            if root.is_object() {
+                                inspect_volumes = inspect_volume_list(root)
+                                inspect_env = inspect_env_list(root)
+                                inspect_command = inspect_command_text(root)
+                                inspect_entrypoint = inspect_entrypoint_text(root)
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        let saved_config: Option<std.json.Value> = if base_dir.is_empty() {
+            .None
+        } else {
+            read_container_config(base_dir, name)
+        }
+        let saved_ports: Vec<str> = match saved_config {
+            .Some(config_value) => config_string_list(config_value, "Ports"),
+            .None => Vec.new(),
+        }
+        let saved_volumes: Vec<str> = match saved_config {
+            .Some(config_value) => config_string_list(config_value, "Volumes"),
+            .None => Vec.new(),
+        }
+        let ports: Vec<str> = saved_ports
+        if ports.is_empty() {
+            ports = ports_from_display(field_str(row, "Ports"))
+        }
+        let allow_lan = false
+        let network = ""
+        let entrypoint = ""
+        let command = ""
+        match saved_config {
+            .Some(config_value) => {
+                allow_lan = field_value(config_value, "AllowLocalNetworkAccess").as_bool() ?? false
+                network = field_str(config_value, "Network")
+                entrypoint = field_str(config_value, "Entrypoint")
+                command = field_str(config_value, "Command")
+            },
+            .None => (),
+        }
+        if entrypoint.is_empty() { entrypoint = inspect_entrypoint }
+        if command.is_empty() { command = inspect_command }
+        let converted_ports = match convert_port_list(ports, allow_lan) {
+            .Some(value) => value,
+            .None => {
+                failed += 1
+                results.push(recreate_result_entry(name, id, false, "Published port validation failed."))
+                continue
+            },
+        }
+        if inspect_volumes.is_empty() { inspect_volumes = saved_volumes }
+        if is_up_or_running(field_str(row, "Status")) {
+            let _ = rest_post("/api/containers/${id_seg}/stop", "{}")
+        }
+        let remove_response = rest_delete("/api/containers/${id_seg}")
+        match remove_response {
+            .None => {
+                failed += 1
+                results.push(recreate_result_entry(name, id, false, "Unable to reach the Wincontainer service while removing the container."))
+                continue
+            },
+            .Some(response) => {
+                if response.status >= 300 {
+                    failed += 1
+                    results.push(recreate_result_entry(name, id, false, compose_error_text(response)))
+                    continue
+                }
+            },
+        }
+        let run_payload: std.json.ObjectBuilder = std.json.object()
+        run_payload.push("image", jstr(full_tag))
+        run_payload.push("name", jstr(name))
+        run_payload.push("ports", json_str_list(converted_ports))
+        run_payload.push("volumes", json_str_list(inspect_volumes))
+        run_payload.push("env", json_str_list(inspect_env))
+        run_payload.push("network", if network.is_empty() { .Null } else { jstr(network) })
+        run_payload.push("entrypoint", if entrypoint.is_empty() { .Null } else { jstr(entrypoint) })
+        run_payload.push("command", if command.is_empty() { .Null } else { jstr(command) })
+        run_payload.push("allowLocalNetworkAccess", jbool(allow_lan))
+        match rest_post("/api/containers/run", run_payload.finish().encode()) {
+            .Some(response) => {
+                let output = match rest_json(response) {
+                    .Some(root) => field_str(root, "output"),
+                    .None => response.body.clone(),
+                }
+                if response.status >= 300 {
+                    failed += 1
+                    results.push(recreate_result_entry(name, id, false, compose_error_text(response)))
+                } else if image_recreate_error_text(output) {
+                    failed += 1
+                    results.push(recreate_result_entry(name, id, false, output.trim()))
+                } else {
+                    recreated += 1
+                    results.push(recreate_result_entry(name, id, true, "Recreated container '${name}' with updated image ${full_tag}"))
+                }
+            },
+            .None => {
+                failed += 1
+                results.push(recreate_result_entry(name, id, false, "Unable to reach the Wincontainer service while recreating the container."))
+            },
+        }
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("total", jint(total.to_i64()))
+    ob.push("recreated", jint(recreated.to_i64()))
+    ob.push("failed", jint(failed.to_i64()))
+    ob.push("fullTag", jstr(full_tag))
+    ob.push("results", std.json.Value.List { items: results })
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv const FS_DIRS_SCRIPT: str = r#"$ErrorActionPreference='SilentlyContinue'; $p='__CONSOLE_PATH__'; if([string]::IsNullOrWhiteSpace($p)){ $d=@([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady } | ForEach-Object { $_.RootDirectory.FullName }); @{ path=''; parent=$null; dirs=$d } | ConvertTo-Json -Compress -Depth 4; exit }; try { $full=[System.IO.Path]::GetFullPath($p); if(-not [System.IO.Directory]::Exists($full)){ @{ error='Directory not found.' } | ConvertTo-Json -Compress; exit }; $par=[System.IO.Directory]::GetParent($full); $parent=$null; if($par -ne $null){ $parent=$par.FullName }; $dirs=@([System.IO.Directory]::GetDirectories($full) | Sort-Object); @{ path=$full; parent=$parent; dirs=$dirs } | ConvertTo-Json -Compress -Depth 4 } catch { @{ error=$_.Exception.Message } | ConvertTo-Json -Compress }"#
+
+priv fn ps_single_quote(text: str) -> str {
+    std.text.replace(text, "'", "''")
+}
+
+priv fn handle_fs_dirs(req: http.Request) -> http.Response needs { std.sys.Process } {
+    let pairs = query_pairs(req)
+    let path = query_str(pairs, "path") ?? ""
+    let escaped = ps_single_quote(path)
+    let script = std.text.replace(FS_DIRS_SCRIPT, "__CONSOLE_PATH__", escaped)
+    let cmd = std.sys.command("powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, script)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return with_cors(json_error(500, "Unable to list folders")),
+    }
+    let text = out.stdout.trim()
+    if text.is_empty() {
+        return with_cors(json_error(500, "Unable to list folders"))
+    }
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return with_cors(json_error(502, "The folder listing response was invalid")),
+    }
+    with_cors(http.Response.json(200, parsed))
+}

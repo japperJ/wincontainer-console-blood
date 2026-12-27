@@ -49,6 +49,27 @@ test "container config filenames are sanitized like the Wincontainer app" {
     assert safe_config_filename("a/b:c*?") == "a_b_c__"
 }
 
+test "in-use image names mirror the Wincontainer container scan" {
+    let text = "{\"Status\":\"Up 2 hours\",\"Image\":\"n8nio/n8n:latest\"}\n{\"Status\":\"Exited (0)\",\"Image\":\"nginx:latest\"}\n{\"Status\":\"Up 1 minute\",\"Image\":\"ghcr.io/immich-app/immich-server:release\"}\n{\"Status\":\"Paused\",\"Image\":\"alpine\"}"
+    let names = in_use_image_names(text)
+    assert names.len() == 3
+    assert names[0] == "n8nio/n8n:latest"
+    assert names[1] == "immich-app/immich-server:release"
+    assert names[2] == "alpine:latest"
+    assert normalized_container_image_name("library/nginx:latest") == "nginx:latest"
+}
+
+test "image display ports convert to run bindings" {
+    let shown = ports_from_display("127.0.0.1:5678->5678/tcp, 0.0.0.0:8080->80/tcp")
+    assert shown.len() == 2
+    assert shown[0] == "127.0.0.1:5678:5678/tcp"
+    assert shown[1] == "0.0.0.0:8080:80/tcp"
+    assert convert_port_binding("127.0.0.1:8096:8080", false) == .Some("127.0.0.1:8096:8080")
+    assert convert_port_binding("127.0.0.1:8096:8080", true) == .Some("0.0.0.0:8096:8080")
+    assert convert_port_binding("127.0.0.1:8096->80/tcp", false) == .Some("127.0.0.1:8096:80/tcp")
+    assert convert_port_binding("bad", false) == .None
+}
+
 test "published binding endpoints are parsed for LAN access" {
     let arrow = parse_binding_endpoint("127.0.0.1:8096->80/tcp") ?? PortEndpointSpec { host_port: 0u16, protocol: "" }
     assert arrow.host_port == 8096u16
