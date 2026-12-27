@@ -13,6 +13,12 @@ priv const ROUTE_CSS: u32 = 9
 priv const ROUTE_WORKSPACE_CSS: u32 = 10
 priv const ROUTE_JS: u32 = 11
 priv const ROUTE_INDEX_HTML: u32 = 12
+priv const ROUTE_STACKS: u32 = 13
+priv const ROUTE_STACKS_REVIEW: u32 = 14
+priv const ROUTE_STACKS_APPLY: u32 = 15
+priv const ROUTE_STACKS_IMPORT: u32 = 16
+priv const ROUTE_STACKS_JS: u32 = 17
+priv const ROUTE_STACKS_CSS: u32 = 18
 
 priv const FIXTURE_CONTAINERS: str = r#"[{"Id":"demo-7f3a","Name":"wincontainer-console","Image":"nginx:latest","State":2,"Ports":[{"BindingAddress":"127.0.0.1","ContainerPort":80,"HostPort":8096,"Protocol":6}],"CreatedAt":1766825000},{"Id":"demo-44c1","Name":"worker-preview","Image":"alpine:latest","State":3,"Ports":[],"CreatedAt":1766821400}]"#
 priv const FIXTURE_IMAGES: str = r#"[{"Id":"sha256:nginx","Repository":"nginx","Tag":"latest","Size":161344530,"CreatedAt":1766740000},{"Id":"sha256:alpine","Repository":"alpine","Tag":"latest","Size":7800000,"CreatedAt":1766650000}]"#
@@ -172,6 +178,12 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.
         b.add(.Get, "/app.css", ROUTE_CSS)?
         b.add(.Get, "/workspace.css", ROUTE_WORKSPACE_CSS)?
         b.add(.Get, "/app.js", ROUTE_JS)?
+        b.add(.Get, "/api/stacks", ROUTE_STACKS)?
+        b.add(.Post, "/api/stacks/review", ROUTE_STACKS_REVIEW)?
+        b.add(.Post, "/api/stacks/apply", ROUTE_STACKS_APPLY)?
+        b.add(.Post, "/api/stacks/import", ROUTE_STACKS_IMPORT)?
+        b.add(.Get, "/stacks.js", ROUTE_STACKS_JS)?
+        b.add(.Get, "/stacks.css", ROUTE_STACKS_CSS)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -271,6 +283,12 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.
         if rid == ROUTE_CSS { return serve_asset("app.css", "text/css; charset=utf-8") }
         if rid == ROUTE_WORKSPACE_CSS { return serve_asset("workspace.css", "text/css; charset=utf-8") }
         if rid == ROUTE_JS { return serve_asset("app.js", "text/javascript; charset=utf-8") }
+        if rid == ROUTE_STACKS { return handle_stacks() }
+        if rid == ROUTE_STACKS_REVIEW { return handle_stack_review(req) }
+        if rid == ROUTE_STACKS_APPLY { return handle_stack_apply(req) }
+        if rid == ROUTE_STACKS_IMPORT { return handle_stack_import(req) }
+        if rid == ROUTE_STACKS_JS { return serve_asset("stacks.js", "text/javascript; charset=utf-8") }
+        if rid == ROUTE_STACKS_CSS { return serve_asset("stacks.css", "text/css; charset=utf-8") }
         with_cors(json_error(404, "not found"))
     }
 }

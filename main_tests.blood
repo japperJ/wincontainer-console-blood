@@ -34,6 +34,19 @@ test "live container rows are normalized for the console UI" {
     assert (second.get("State") ?? .Null).as_u64() == .Some(3)
 }
 
+test "compose REST base URL is derived from the MCP endpoint" {
+    assert base_url("http://127.0.0.1:5123/mcp") == "http://127.0.0.1:5123"
+    assert base_url("http://127.0.0.1:5123/mcp/") == "http://127.0.0.1:5123"
+    assert base_url("http://example.test:9000/") == "http://example.test:9000"
+}
+
+test "compose operations map to REST paths" {
+    assert compose_operation_path("Up") == .Some("up")
+    assert compose_operation_path("RESTART") == .Some("restart")
+    assert compose_operation_path("Remove") == .Some("remove")
+    assert compose_operation_path("bogus") == .None
+}
+
 test "fixture snapshot returns the expected inventory" {
     provide { std.sys.Clock.Fixed } {
         let res = handle_snapshot()

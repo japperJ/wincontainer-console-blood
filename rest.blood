@@ -1,0 +1,200 @@
+namespace wincontainer_console
+
+priv struct RestResponse {
+    priv status: u16,
+    priv body: str,
+}
+
+priv fn base_url(value: str) -> str {
+    let trimmed = if value.ends_with("/") { value[0..value.len() - 1].clone() } else { value.clone() }
+    if trimmed.ends_with("/mcp") {
+        trimmed[0..trimmed.len() - "/mcp".len()].clone()
+    } else if trimmed.is_empty() {
+        "http://127.0.0.1:5123"
+    } else {
+        trimmed
+    }
+}
+
+priv fn rest_base() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("WINCONTAINER_API_URL") {
+        .Some(value) => base_url(value),
+        .None => match std.sys.Env.var("WINCONTAINER_MCP_URL") {
+            .Some(value) => base_url(value),
+            .None => "http://127.0.0.1:5123",
+        },
+    }
+}
+
+priv fn rest_request(move req0: http.ClientRequest) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
+    let req = mcp_header(move req0, "Accept", "application/json")?
+    let token = mcp_token()
+    let req = if token.is_empty() { req } else { mcp_bearer(move req, token)? }
+    let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
+    let text = try { resp.text()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
+    .Some(RestResponse { status: resp.status, body: text })
+}
+
+priv fn rest_get(path: str) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
+    let base = rest_base()
+    let url = "${base}${path}"
+    rest_request(http.ClientRequest.get(url))
+}
+
+priv fn rest_post(path: str, body: str) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
+    let base = rest_base()
+    let url = "${base}${path}"
+    let req = http.ClientRequest.post(url).with_json_body(body)
+    let req = mcp_header(move req, "Content-Type", "application/json")?
+    rest_request(move req)
+}
+
+priv fn rest_post_value(path: str, body: std.json.Value) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
+    rest_post(path, body.encode())
+}
+
+priv fn rest_json(response: RestResponse) -> Option<std.json.Value> {
+    let parsed = try { std.json.Value.parse(response.body)? } catch { std.json.Bad { .. } => .Null }
+    if parsed.is_null() { .None } else { .Some(parsed) }
+}
+
+priv fn empty_profiles() -> std.json.Value {
+    std.json.Value.parse("[]") ?? .Null
+}
+
+priv fn value_to_profiles(value: std.json.Value) -> std.json.Value {
+    if value is .List { value } else { empty_profiles() }
+}
+
+priv fn compose_error_text(response: RestResponse) -> str {
+    let parsed = try { std.json.Value.parse(response.body)? } catch { std.json.Bad { .. } => .Null }
+    if parsed.is_null() { return "Wincontainer API returned HTTP ${response.status}" }
+    let message = field_str(parsed, "error")
+    if message.is_empty() {
+        field_str(parsed, "message")
+    } else {
+        message
+    }
+}
+
+priv fn handle_stacks() -> http.Response needs { http.Client, std.sys.Env } {
+    if mcp_endpoint() is .None {
+        return with_cors(http.Response.json(200, std.json.Value.parse(r#"{"projects":[]}"#) ?? .Null))
+    }
+    let response = match rest_get("/api/compose/projects") {
+        .Some(value) => value,
+        .None => return with_cors(json_error(502, "Unable to read Compose Projects from Wincontainer")),
+    }
+    if response.status >= 300 {
+        return with_cors(json_error(response.status, compose_error_text(response)))
+    }
+    match rest_json(response) {
+        .Some(value) => with_cors(http.Response.json(200, value)),
+        .None => with_cors(json_error(502, "Wincontainer returned an invalid Compose Projects response")),
+    }
+}
+
+priv fn handle_stack_review(req: http.Request) -> http.Response needs { http.Client, std.sys.Env } {
+    if mcp_endpoint() is .None {
+        return with_cors(json_error(400, "Compose review requires WINCONTAINER_MCP_URL or WINCONTAINER_API_URL"))
+    }
+    let body = match json_body(req) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(400, "The Compose review request body is required")),
+    }
+    let name = field_str(body, "name")
+    if name.is_empty() {
+        return with_cors(json_error(400, "A Compose Project name is required"))
+    }
+    let operation = field_str(body, "operation")
+    let operation = if operation.is_empty() { "Up" } else { operation }
+    let profiles = value_to_profiles(field_value(body, "profiles"))
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("operation", jstr(operation))
+    payload.push("profiles", profiles)
+    let path = "/api/compose/projects/${name}/review"
+    let response = match rest_post_value(path, payload.finish()) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(502, "Unable to review the Compose Project")),
+    }
+    if response.status >= 300 {
+        return with_cors(json_error(response.status, compose_error_text(response)))
+    }
+    match rest_json(response) {
+        .Some(value) => with_cors(http.Response.json(200, value)),
+        .None => with_cors(json_error(502, "Wincontainer returned an invalid Compose review response")),
+    }
+}
+
+priv fn compose_operation_path(operation: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(operation)
+    if lower == "up" || lower == "down" || lower == "restart" || lower == "stop" || lower == "remove" {
+        .Some(lower)
+    } else {
+        .None
+    }
+}
+
+priv fn handle_stack_apply(req: http.Request) -> http.Response needs { http.Client, std.sys.Env } {
+    if mcp_endpoint() is .None {
+        return with_cors(json_error(400, "Compose actions require WINCONTAINER_MCP_URL or WINCONTAINER_API_URL"))
+    }
+    let body = match json_body(req) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(400, "The Compose apply request body is required")),
+    }
+    let name = field_str(body, "name")
+    let operation = field_str(body, "operation")
+    let review_token = field_str(body, "reviewToken")
+    if name.is_empty() || operation.is_empty() || review_token.is_empty() {
+        return with_cors(json_error(400, "name, operation, and reviewToken are required"))
+    }
+    let op_path = match compose_operation_path(operation) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(400, "The requested Compose lifecycle operation is not valid")),
+    }
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("reviewToken", jstr(review_token))
+    payload.push("profiles", value_to_profiles(field_value(body, "profiles")))
+    let path = "/api/compose/projects/${name}/${op_path}"
+    let response = match rest_post_value(path, payload.finish()) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(502, "Unable to apply the Compose operation")),
+    }
+    if response.status >= 300 {
+        return with_cors(json_error(response.status, compose_error_text(response)))
+    }
+    match rest_json(response) {
+        .Some(value) => with_cors(http.Response.json(200, value)),
+        .None => with_cors(json_error(502, "Wincontainer returned an invalid Compose outcome response")),
+    }
+}
+
+priv fn handle_stack_import(req: http.Request) -> http.Response needs { http.Client, std.sys.Env } {
+    if mcp_endpoint() is .None {
+        return with_cors(json_error(400, "Compose import requires WINCONTAINER_MCP_URL or WINCONTAINER_API_URL"))
+    }
+    let body = match json_body(req) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(400, "The Compose import request body is required")),
+    }
+    let yaml = field_str(body, "yaml")
+    if yaml.is_empty() {
+        return with_cors(json_error(400, "The Compose YAML is required"))
+    }
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("yaml", jstr(yaml))
+    let name = field_str(body, "name")
+    if !name.is_empty() { payload.push("name", jstr(name)) }
+    let response = match rest_post_value("/api/compose/projects", payload.finish()) {
+        .Some(value) => value,
+        .None => return with_cors(json_error(502, "Unable to import the Compose Project")),
+    }
+    if response.status >= 300 {
+        return with_cors(json_error(response.status, compose_error_text(response)))
+    }
+    match rest_json(response) {
+        .Some(value) => with_cors(http.Response.json(200, value)),
+        .None => with_cors(json_error(502, "Wincontainer returned an invalid Compose import response")),
+    }
+}
