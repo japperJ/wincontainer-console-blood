@@ -49,51 +49,61 @@ internal sealed class AgentHost
 
         var app = builder.Build();
         var authenticator = new AgentTokenAuthenticator(_settings.StateDirectory);
-        app.Use(async (context, next) =>
+        using var proxy = new AgentProxy(_settings.Upstream);
+        app.Run(async context =>
         {
-            if (RequiresAuthentication(context.Request) && !authenticator.IsAuthorized(context.Request))
+            var path = context.Request.Path.Value ?? string.Empty;
+            if (AgentRoutes.IsHealth(context.Request))
             {
-                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                context.Response.Headers["WWW-Authenticate"] = "Bearer";
-                context.Response.ContentType = "application/json";
-                await context.Response.WriteAsync(
-                    JsonSerializer.Serialize(
-                        new AgentError("Authentication is required.", "unauthorized"),
-                        PairJsonOptions),
+                await AgentHttp.WriteJsonAsync(
+                    context,
+                    new AgentHealth(AgentProtocol.ProductName, AgentProtocol.ProtocolVersion),
+                    StatusCodes.Status200OK,
                     context.RequestAborted);
                 return;
             }
 
-            await next(context);
-        });
-
-        app.MapGet(AgentProtocol.HealthPath, () =>
-            Results.Json(new AgentHealth(AgentProtocol.ProductName, AgentProtocol.ProtocolVersion)));
-
-        app.MapPost(AgentProtocol.PairPath, async (HttpContext context) =>
-        {
-            AgentPairRequest? request;
-            try
+            if (AgentRoutes.IsPair(context.Request))
             {
-                request = await JsonSerializer.DeserializeAsync<AgentPairRequest>(
-                    context.Request.Body,
-                    PairJsonOptions,
-                    context.RequestAborted);
-            }
-            catch (JsonException)
-            {
-                return Results.Json(
-                    new AgentError("Invalid pairing request.", "invalid-request"),
-                    statusCode: StatusCodes.Status400BadRequest);
+                await HandlePairAsync(context);
+                return;
             }
 
-            var pairingResult = AgentPairingService.TryPair(_settings.StateDirectory, request?.PairingCode);
-            if (pairingResult.Response is not null)
+            if (AgentRoutes.IsProxyPath(path))
             {
-                return Results.Json(pairingResult.Response, statusCode: pairingResult.StatusCode);
+                if (!proxy.TryGetTargetUri(context, out var targetUri))
+                {
+                    await WriteNotFoundAsync(context);
+                    return;
+                }
+
+                if (!authenticator.IsAuthorized(context.Request))
+                {
+                    await WriteUnauthorizedAsync(context);
+                    return;
+                }
+
+                if (await proxy.ForwardAsync(context, targetUri!))
+                {
+                    return;
+                }
+
+                await AgentHttp.WriteErrorAsync(
+                    context,
+                    StatusCodes.Status502BadGateway,
+                    "Wincontainer upstream is unavailable.",
+                    AgentProtocol.UpstreamUnavailableCode,
+                    cancellationToken: context.RequestAborted);
+                return;
             }
 
-            return Results.Json(pairingResult.Error, statusCode: pairingResult.StatusCode);
+            if (AgentRoutes.IsAgentPath(path) && !authenticator.IsAuthorized(context.Request))
+            {
+                await WriteUnauthorizedAsync(context);
+                return;
+            }
+
+            await WriteNotFoundAsync(context);
         });
 
         try
@@ -121,23 +131,64 @@ internal sealed class AgentHost
         }
     }
 
-    private static readonly JsonSerializerOptions PairJsonOptions = new(JsonSerializerDefaults.Web);
-
-    private static bool RequiresAuthentication(HttpRequest request)
+    private static Task WriteNotFoundAsync(HttpContext context)
     {
-        var path = request.Path;
-        var isHealth = HttpMethods.IsGet(request.Method) &&
-            path.Equals(AgentProtocol.HealthPath, StringComparison.OrdinalIgnoreCase);
-        var isPair = HttpMethods.IsPost(request.Method) &&
-            path.Equals(AgentProtocol.PairPath, StringComparison.OrdinalIgnoreCase);
-        if (isHealth || isPair)
+        return AgentHttp.WriteErrorAsync(
+            context,
+            StatusCodes.Status404NotFound,
+            "Not found.",
+            AgentProtocol.NotFoundCode,
+            cancellationToken: context.RequestAborted);
+    }
+
+    private static Task WriteUnauthorizedAsync(HttpContext context)
+    {
+        return AgentHttp.WriteErrorAsync(
+            context,
+            StatusCodes.Status401Unauthorized,
+            "Authentication is required.",
+            AgentProtocol.UnauthorizedCode,
+            wwwAuthenticate: "Bearer",
+            context.RequestAborted);
+    }
+
+    private async Task HandlePairAsync(HttpContext context)
+    {
+        AgentPairRequest? request;
+        try
         {
-            return false;
+            request = await JsonSerializer.DeserializeAsync<AgentPairRequest>(
+                context.Request.Body,
+                AgentHttp.JsonOptions,
+                context.RequestAborted);
+        }
+        catch (JsonException)
+        {
+            await AgentHttp.WriteErrorAsync(
+                context,
+                StatusCodes.Status400BadRequest,
+                "Invalid pairing request.",
+                AgentProtocol.InvalidRequestCode,
+                cancellationToken: context.RequestAborted);
+            return;
         }
 
-        return path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWithSegments("/mcp", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWithSegments("/agent", StringComparison.OrdinalIgnoreCase);
+        var pairingResult = AgentPairingService.TryPair(_settings.StateDirectory, request?.PairingCode);
+        if (pairingResult.Response is not null)
+        {
+            await AgentHttp.WriteJsonAsync(
+                context,
+                pairingResult.Response,
+                pairingResult.StatusCode,
+                context.RequestAborted);
+            return;
+        }
+
+        await AgentHttp.WriteJsonAsync(
+            context,
+            pairingResult.Error!,
+            pairingResult.StatusCode,
+            context.RequestAborted);
     }
 
     private static bool IsAddressInUse(Exception exception)

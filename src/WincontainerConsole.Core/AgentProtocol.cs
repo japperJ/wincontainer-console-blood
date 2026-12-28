@@ -8,6 +8,12 @@ public static class AgentProtocol
     public const string ProtocolVersion = "1";
     public const string HealthPath = "/agent/health";
     public const string PairPath = "/agent/pair";
+    public const string McpPath = "/mcp";
+    public const string ApiPathPrefix = "/api/";
+    public const string UnauthorizedCode = "unauthorized";
+    public const string InvalidRequestCode = "invalid-request";
+    public const string NotFoundCode = "not-found";
+    public const string UpstreamUnavailableCode = "upstream-unavailable";
 }
 
 public sealed record AgentHealth(
