@@ -473,7 +473,7 @@ test('Fixture Mode presents only the synthetic demo device in the switcher and k
   assert.equal(stack.remoteStub.requests.length, 0, 'Fixture Mode must not call remote Wincontainer');
 });
 
-test('Manage Devices lists the Local Device without actions and Add Windows Device validates, pairs, and probes a new remote', { timeout: 60000 }, async (t) => {
+test('Manage Devices lists the Local Device without actions and Add Windows Device validates, pairs, and shows the probe result for a new remote', { timeout: 60000 }, async (t) => {
   const newId = '22222222-2222-4222-8222-222222222222';
   const stack = await startStack(t, { gatewayOptions: { probes: { [newId]: { wincontainerVersion: '2.4.1', containerCount: 4 } } } });
   const launched = await launchPage(stack.consoleServer.baseUrl);
@@ -546,10 +546,16 @@ test('Manage Devices lists the Local Device without actions and Add Windows Devi
     fingerprint: '00112233445566778899AABBCCDDEEFF'
   });
   const probeRequests = stack.gateway.requests.filter((request) => request.method === 'POST' && request.path === `/api/devices/${newId}/test`);
-  assert.ok(probeRequests.length >= 1, 'newly added inactive remote must be probed');
-  const addIndex = stack.gateway.requests.findIndex((request) => request.method === 'POST' && request.path === '/api/devices' && JSON.parse(request.body).displayName === 'Lab PC');
-  const probeIndex = stack.gateway.requests.findIndex((request) => request.method === 'POST' && request.path === `/api/devices/${newId}/test`);
-  assert.ok(probeIndex > addIndex, 'probe happens after pairing succeeds');
+  assert.equal(probeRequests.length, 0, 'pairing returns the probe result; the browser does not issue a redundant probe');
+
+  await page.keyboard.press('Escape');
+  await manage.waitFor({ state: 'hidden' });
+  await page.locator('#device-switcher-button').click();
+  const addedItem = page.getByRole('menuitemradio', { name: /Lab PC/ });
+  await addedItem.waitFor({ state: 'visible' });
+  await addedItem.getByText('Ready', { exact: true }).waitFor({ state: 'visible' });
+  await addedItem.getByText(/Wincontainer 2\.4\.1/).waitFor({ state: 'visible' });
+  assert.match(await addedItem.innerText(), /4 containers/);
 });
 
 test('Manage Devices tests connections, edits metadata and address, rejects identity changes, and removes a remote without touching it', { timeout: 90000 }, async (t) => {
@@ -593,6 +599,8 @@ test('Manage Devices tests connections, edits metadata and address, rejects iden
   assert.equal(await editDialog.getByLabel('Fingerprint').isVisible(), false, 'editing does not ask for a fingerprint');
   await editDialog.getByLabel('Display name').fill('Office PC Home');
   const probesBeforeRename = testRequests().length;
+  const remoteRequestsBeforeRename = stack.remoteStub.requests.length;
+  const dataPlaneRequestsBeforeRename = stack.gateway.requests.filter((request) => request.path.startsWith('/d/')).length;
   await editDialog.getByRole('button', { name: 'Save Changes' }).click();
   await editDialog.waitFor({ state: 'hidden' });
   await row.getByText('Office PC Home').waitFor({ state: 'visible' });
@@ -601,7 +609,9 @@ test('Manage Devices tests connections, edits metadata and address, rejects iden
   assert.deepEqual(JSON.parse(renamePuts[0].body), { displayName: 'Office PC Home' }, 'display-name-only edit sends no address fields');
   assert.equal(stack.gateway.devices.find((device) => device.id === remoteId).host, '10.0.0.12', 'display-name-only edit does not change the address');
   await row.getByText('Offline').waitFor({ state: 'visible' });
-  assert.equal(testRequests().length, probesBeforeRename + 1, 'edit triggers an inactive probe');
+  assert.equal(testRequests().length, probesBeforeRename, 'display-name-only edit does not probe the offline device');
+  assert.equal(stack.remoteStub.requests.length, remoteRequestsBeforeRename, 'display-name-only edit does not contact the remote device');
+  assert.equal(stack.gateway.requests.filter((request) => request.path.startsWith('/d/')).length, dataPlaneRequestsBeforeRename, 'display-name-only edit makes no data-plane request');
 
   stack.gateway.setProbe(remoteId, { wincontainerVersion: '4.5.6', containerCount: 9 });
   await row.getByRole('button', { name: 'Edit' }).click();
@@ -631,6 +641,24 @@ test('Manage Devices tests connections, edits metadata and address, rejects iden
   await editDialog.getByRole('button', { name: 'Cancel' }).click();
   await editDialog.waitFor({ state: 'hidden' });
   assert.match(await row.innerText(), /10\.0\.0\.55:6443/);
+
+  const pairRequestsBeforeOfflineAddress = stack.gateway.requests.filter((request) => request.method === 'POST' && request.path === '/api/devices').length;
+  const probesBeforeOfflineAddress = testRequests().length;
+  const remoteStubRequestsBeforeOfflineAddress = stack.remoteStub.requests.length;
+  stack.gateway.setProbe(remoteId, { error: { status: 502, body: { error: 'The remote Windows Device could not be reached.', code: 'device-offline' } } });
+  await row.getByRole('button', { name: 'Edit' }).click();
+  await editDialog.waitFor({ state: 'visible' });
+  await editDialog.getByLabel('Host or IP address').fill('10.0.0.77');
+  await editDialog.getByRole('button', { name: 'Save Changes' }).click();
+  await editDialog.waitFor({ state: 'hidden' });
+  await row.getByText('10.0.0.77:6443').waitFor({ state: 'visible' });
+  await row.getByText('Offline').waitFor({ state: 'visible' });
+  assert.match(await row.innerText(), /could not be reached/);
+  assert.equal(stack.gateway.devices.find((device) => device.id === remoteId).host, '10.0.0.77', 'unreachable new address is saved offline');
+  assert.deepEqual(JSON.parse(putRequests().at(-1).body), { host: '10.0.0.77' }, 'address edit sends only host and port, never credentials or a fingerprint');
+  assert.equal(stack.gateway.requests.filter((request) => request.method === 'POST' && request.path === '/api/devices').length, pairRequestsBeforeOfflineAddress, 'address edit never re-pairs or re-pins');
+  assert.equal(testRequests().length, probesBeforeOfflineAddress, 'address edit uses the edit response probe rather than a second Test Connection');
+  assert.equal(stack.remoteStub.requests.length, remoteStubRequestsBeforeOfflineAddress, 'address edit contacts the candidate address through the Gateway only');
 
   const remoteStubRequestsBeforeRemove = stack.remoteStub.requests.length;
   const dataPlaneRequestsBeforeRemove = stack.gateway.requests.filter((request) => request.path.startsWith('/d/')).length;
@@ -971,4 +999,258 @@ test('destructive confirmations and action screens name the Active Device before
   assert.match(removeText, /Active Device:\s*Office PC/, 'device removal confirmation names the Active Device');
   await removeDialog.getByRole('button', { name: 'Cancel' }).click();
   await removeDialog.waitFor({ state: 'hidden' });
+});
+
+test('Add Windows Device validates inputs, surfaces pairing and connection failures without partial saves, and pairs while Wincontainer is not running', { timeout: 60000 }, async (t) => {
+  const newId = '33333333-3333-4333-8333-333333333333';
+  const stack = await startStack(t, { gatewayOptions: { probes: { [newId]: { state: 'wincontainer-not-running', omitVersion: true } } } });
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByText('api-web').first().waitFor({ state: 'visible' });
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitem', { name: 'Manage Devices' }).click();
+  const manage = page.getByRole('dialog', { name: 'Manage Devices' });
+  await manage.waitFor({ state: 'visible' });
+  await manage.getByRole('button', { name: 'Add Windows Device' }).click();
+  const formDialog = page.getByRole('dialog', { name: 'Add Windows Device' });
+  await formDialog.waitFor({ state: 'visible' });
+  const alert = formDialog.getByRole('alert');
+  const addRequests = () => stack.gateway.requests.filter((request) => request.method === 'POST' && request.path === '/api/devices');
+  const testRequests = () => stack.gateway.requests.filter((request) => request.method === 'POST' && request.path === `/api/devices/${newId}/test`);
+
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /Display name is required/ }).waitFor({ state: 'visible' });
+  await formDialog.getByLabel('Display name').fill('Lab PC');
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /Host or IP address is required/ }).waitFor({ state: 'visible' });
+  await formDialog.getByLabel('Host or IP address').fill('10.0.0.25');
+  await formDialog.getByLabel('Port').fill('70000');
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /Port must be between 1 and 65535/ }).waitFor({ state: 'visible' });
+  await formDialog.getByLabel('Port').fill('5443');
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /Pairing code is required/ }).waitFor({ state: 'visible' });
+  await formDialog.getByLabel('Pairing code').fill('ABCD2345');
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /Fingerprint is required/ }).waitFor({ state: 'visible' });
+  await formDialog.getByLabel('Fingerprint').fill('not-a-fingerprint');
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /Fingerprint must be 32 hex characters/ }).waitFor({ state: 'visible' });
+  assert.equal(addRequests().length, 0, 'client-side validation never calls the Gateway');
+
+  await formDialog.getByLabel('Fingerprint').fill('00112233445566778899AABBCCDDEEFF');
+  stack.gateway.failNext('POST', '/api/devices', 400, { error: 'The pairing code is invalid.', code: 'invalid-pairing-code' });
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /pairing code is invalid/ }).waitFor({ state: 'visible' });
+  assert.equal(await formDialog.isVisible(), true, 'invalid pairing code keeps the Add dialog open');
+  assert.equal(stack.gateway.devices.length, 2, 'invalid pairing code leaves no partial device');
+
+  stack.gateway.failNext('POST', '/api/devices', 502, { error: 'The Windows Device could not be reached.', code: 'device-offline' });
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /could not be reached/ }).waitFor({ state: 'visible' });
+  assert.equal(await formDialog.isVisible(), true, 'connection failure keeps the Add dialog open');
+  assert.equal(stack.gateway.devices.length, 2, 'connection failure leaves no partial device');
+
+  stack.gateway.failNext('POST', '/api/devices', 409, { error: 'The pairing code has expired.', code: 'pairing-code-expired' });
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await alert.filter({ hasText: /pairing code has expired/ }).waitFor({ state: 'visible' });
+  assert.equal(await formDialog.isVisible(), true, 'expired pairing code keeps the Add dialog open');
+  assert.equal(stack.gateway.devices.length, 2, 'expired pairing code leaves no partial device');
+  assert.equal(testRequests().length, 0, 'failed adds never probe a new device');
+
+  stack.gateway.setNextPairDeviceId(newId);
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await formDialog.waitFor({ state: 'hidden' });
+  const row = manage.locator(`[data-device-row="${newId}"]`);
+  await row.waitFor({ state: 'visible' });
+  await row.getByText('Wincontainer not running').waitFor({ state: 'visible' });
+  const rowText = await row.innerText();
+  assert.match(rowText, /Lab PC/);
+  assert.match(rowText, /10\.0\.0\.25:5443/);
+  assert.match(rowText, /Remote Device/);
+  assert.doesNotMatch(rowText, /Wincontainer \d+\.\d+/, 'no version is shown when Wincontainer is not running');
+  assert.doesNotMatch(rowText, /\d+ containers?/, 'no container count is shown when Wincontainer is not running');
+  assert.equal(addRequests().length, 4, 'three failed attempts and one successful pair request');
+
+  assert.equal(await page.locator('#device-pairing-code').inputValue(), '', 'pairing code is cleared from the closed form');
+  assert.equal(await page.locator('#device-fingerprint').inputValue(), '', 'fingerprint is cleared from the closed form');
+  const browserState = await page.evaluate(() => ({
+    local: Object.entries({ ...localStorage }),
+    session: Object.entries({ ...sessionStorage }),
+    cookie: document.cookie,
+    pageText: document.body.innerText,
+    html: document.documentElement.innerHTML,
+  }));
+  const storage = JSON.stringify({ local: browserState.local, session: browserState.session, cookie: browserState.cookie });
+  assert.doesNotMatch(storage, /ABCD2345|00112233445566778899AABBCCDDEEFF|deviceToken|device-token|secret/i);
+  assert.doesNotMatch(browserState.pageText, /ABCD2345|00112233445566778899AABBCCDDEEFF/);
+  assert.doesNotMatch(browserState.html, /ABCD2345|00112233445566778899AABBCCDDEEFF/);
+  assert.equal(browserState.cookie, '', 'no secret is stored in cookies');
+});
+
+test('device management actions report Console Gateway unavailability explicitly', { timeout: 60000 }, async (t) => {
+  const stack = await startStack(t);
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+  const gatewayMessage = 'Console Gateway unavailable — remote devices and device management are unavailable. Local Device remains available.';
+  const remoteId = stack.gateway.defaultRemoteId;
+  const gatewayError = { error: 'The Console Gateway is not available', code: 'console-gateway-unavailable' };
+  const openManage = async () => {
+    await page.locator('#device-switcher-button').click();
+    await page.getByRole('menuitem', { name: 'Manage Devices' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Manage Devices' });
+    await dialog.waitFor({ state: 'visible' });
+    await dialog.locator(`[data-device-row="${remoteId}"]`).waitFor({ state: 'visible' });
+    return dialog;
+  };
+  const reloadReady = async () => {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.querySelector('#switcher-menu-state')?.textContent === '2 devices');
+  };
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.querySelector('#switcher-menu-state')?.textContent === '2 devices');
+  let manage = await openManage();
+
+  await manage.getByRole('button', { name: 'Add Windows Device' }).click();
+  const formDialog = page.getByRole('dialog', { name: 'Add Windows Device' });
+  await formDialog.waitFor({ state: 'visible' });
+  await formDialog.getByLabel('Display name').fill('Down PC');
+  await formDialog.getByLabel('Host or IP address').fill('10.0.0.40');
+  await formDialog.getByLabel('Pairing code').fill('PQRS6789');
+  await formDialog.getByLabel('Fingerprint').fill('11112222333344445555666677778888');
+  stack.gateway.failNext('POST', '/api/devices', 503, gatewayError);
+  await formDialog.getByRole('button', { name: 'Add Device' }).click();
+  await formDialog.getByRole('alert').filter({ hasText: gatewayMessage }).waitFor({ state: 'visible' });
+  assert.equal(stack.gateway.devices.length, 2, 'gateway failure does not partially save an added device');
+  await formDialog.getByRole('button', { name: 'Cancel' }).click();
+  await formDialog.waitFor({ state: 'hidden' });
+  await manage.locator('#manage-gateway-note').filter({ hasText: gatewayMessage }).waitFor({ state: 'visible' });
+
+  await reloadReady();
+  manage = await openManage();
+  const remoteRow = manage.locator(`[data-device-row="${remoteId}"]`);
+  stack.gateway.failNext('POST', `/api/devices/${remoteId}/test`, 503, gatewayError);
+  await remoteRow.getByRole('button', { name: 'Test Connection' }).click();
+  await remoteRow.getByText(gatewayMessage).waitFor({ state: 'visible' });
+  assert.match(await remoteRow.innerText(), /Gateway unavailable/);
+  await manage.locator('#manage-gateway-note').filter({ hasText: gatewayMessage }).waitFor({ state: 'visible' });
+
+  await reloadReady();
+  manage = await openManage();
+  await manage.locator(`[data-device-row="${remoteId}"]`).getByRole('button', { name: 'Edit' }).click();
+  const editDialog = page.getByRole('dialog', { name: 'Edit Device' });
+  await editDialog.waitFor({ state: 'visible' });
+  await editDialog.getByLabel('Display name').fill('Renamed while down');
+  stack.gateway.failNext('PUT', `/api/devices/${remoteId}`, 503, gatewayError);
+  await editDialog.getByRole('button', { name: 'Save Changes' }).click();
+  await editDialog.getByRole('alert').filter({ hasText: gatewayMessage }).waitFor({ state: 'visible' });
+  assert.equal(stack.gateway.devices.find((device) => device.id === remoteId).displayName, 'Office PC', 'failed edit keeps the stored device name');
+  await editDialog.getByRole('button', { name: 'Cancel' }).click();
+  await editDialog.waitFor({ state: 'hidden' });
+  await manage.locator('#manage-gateway-note').filter({ hasText: gatewayMessage }).waitFor({ state: 'visible' });
+
+  await reloadReady();
+  manage = await openManage();
+  await manage.locator(`[data-device-row="${remoteId}"]`).getByRole('button', { name: 'Remove' }).click();
+  const removeDialog = page.getByRole('dialog', { name: 'Remove Device' });
+  await removeDialog.waitFor({ state: 'visible' });
+  stack.gateway.failNext('DELETE', `/api/devices/${remoteId}`, 503, gatewayError);
+  await removeDialog.getByRole('button', { name: 'Remove Device' }).click();
+  await removeDialog.locator('#device-remove-error').filter({ hasText: gatewayMessage }).waitFor({ state: 'visible' });
+  assert.equal(stack.gateway.devices.some((device) => device.id === remoteId), true, 'failed removal keeps the device');
+  await removeDialog.getByRole('button', { name: 'Cancel' }).click();
+  await removeDialog.waitFor({ state: 'hidden' });
+});
+
+test('removing the active remote device falls back to the Local Device and forgets only the local record', { timeout: 90000 }, async (t) => {
+  const remoteContainers = [
+    { ID: 'remote-running', Names: 'remote-web', Image: 'nginx:latest', State: 'running', Status: 'Up 1 hour', Ports: '', Labels: '', CreatedAt: '2026-12-27 10:00:00 +0000 UTC', Command: 'nginx' },
+  ];
+  const stack = await startStack(t, { remoteOptions: { containers: remoteContainers } });
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+  const remoteId = stack.gateway.defaultRemoteId;
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: /Active Device.*This PC/ }).waitFor({ state: 'visible' });
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitemradio', { name: /Office PC/ }).click();
+  await page.getByRole('button', { name: /Active Device.*Office PC/ }).waitFor({ state: 'visible' });
+  await page.getByText('remote-web').first().waitFor({ state: 'visible' });
+
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitem', { name: 'Manage Devices' }).click();
+  const manage = page.getByRole('dialog', { name: 'Manage Devices' });
+  await manage.waitFor({ state: 'visible' });
+  const row = manage.locator(`[data-device-row="${remoteId}"]`);
+  const dataPlaneBeforeRemove = stack.gateway.requests.filter((request) => request.path.startsWith('/d/')).length;
+  const remoteStubBeforeRemove = stack.remoteStub.requests.length;
+
+  await row.getByRole('button', { name: 'Remove' }).click();
+  const removeDialog = page.getByRole('dialog', { name: 'Remove Device' });
+  await removeDialog.waitFor({ state: 'visible' });
+  assert.match(await removeDialog.innerText(), /Only the local device record and credentials are removed/i);
+  assert.match(await removeDialog.innerText(), /Windows Device itself is not changed/i);
+  await removeDialog.getByRole('button', { name: 'Remove Device' }).click();
+  await removeDialog.waitFor({ state: 'hidden' });
+
+  await page.getByRole('button', { name: /Active Device.*This PC/ }).waitFor({ state: 'visible' });
+  await page.getByText('api-web').first().waitFor({ state: 'visible' });
+  assert.equal(await page.getByText('remote-web').count(), 0, 'fallback Local Device must not show removed remote data');
+  assert.equal(stack.gateway.activeDeviceId, 'local', 'Gateway active device falls back to local');
+  assert.equal(stack.gateway.devices.some((device) => device.id === remoteId), false, 'remote device is removed from the registry');
+  assert.equal(stack.gateway.requests.filter((request) => request.method === 'DELETE' && request.path === `/api/devices/${remoteId}`).length, 1, 'remove confirms once');
+  assert.equal(stack.gateway.requests.filter((request) => request.path.startsWith('/d/')).length, dataPlaneBeforeRemove, 'remove makes no data-plane request');
+  assert.equal(stack.remoteStub.requests.length, remoteStubBeforeRemove, 'remove does not contact the removed Windows Device');
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: /Active Device.*This PC/ }).waitFor({ state: 'visible' });
+  await page.getByText('api-web').first().waitFor({ state: 'visible' });
+  assert.equal(await page.getByText('remote-web').count(), 0);
+});
+
+test('Manage Devices lists remote states and Test Connection explains each failure state', { timeout: 60000 }, async (t) => {
+  const remoteId = '11111111-1111-4111-8111-111111111111';
+  const stack = await startStack(t, { gatewayOptions: { probes: { [remoteId]: { state: 'pairing-revoked', omitVersion: true } } } });
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+  const testRequests = () => stack.gateway.requests.filter((request) => request.method === 'POST' && request.path === `/api/devices/${remoteId}/test`);
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByText('api-web').first().waitFor({ state: 'visible' });
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitem', { name: 'Manage Devices' }).click();
+  const manage = page.getByRole('dialog', { name: 'Manage Devices' });
+  await manage.waitFor({ state: 'visible' });
+  const localRow = manage.locator('[data-device-row="local"]');
+  assert.match(await localRow.innerText(), /Local Device · Connected · wslc 2\.9\.4\.0 · 2 containers · Active Device/);
+  assert.equal(await localRow.getByRole('button').count(), 0, 'Local Device has no edit, test, or remove actions');
+  const row = manage.locator(`[data-device-row="${remoteId}"]`);
+  await row.getByText('Pairing revoked').waitFor({ state: 'visible' });
+  assert.match(await row.innerText(), /pairing is no longer valid/i);
+
+  const scenarios = [
+    { state: 'wincontainer-not-running', label: 'Wincontainer not running', explanation: /Wincontainer is not running/i },
+    { state: 'identity-changed', label: 'Identity changed', explanation: /certificate key does not match the pinned key/i },
+    { state: 'incompatible-companion', label: 'Incompatible companion', explanation: /Companion Agent version is not compatible/i },
+    { state: 'device-offline', label: 'Offline', explanation: /Remote Device could not be reached/i },
+    { state: 'pairing-revoked', label: 'Pairing revoked', explanation: /pairing is no longer valid/i },
+  ];
+  const before = testRequests().length;
+  for (const scenario of scenarios) {
+    stack.gateway.setProbe(remoteId, { state: scenario.state, omitVersion: true });
+    await row.getByRole('button', { name: 'Test Connection' }).click();
+    await row.getByText(scenario.label).waitFor({ state: 'visible' });
+    const rowText = await row.innerText();
+    assert.match(rowText, scenario.explanation, `Test Connection for ${scenario.state} includes an explanation`);
+    assert.doesNotMatch(rowText, /Wincontainer \d+\.\d+|\d+ containers?/, `failure state ${scenario.state} shows no version or count`);
+  }
+  assert.equal(testRequests().length, before + scenarios.length, 'Test Connection probes once per click');
 });
