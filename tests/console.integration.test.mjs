@@ -164,10 +164,10 @@ test('device-independent routes stay available and device-scoped routes require 
     assert.equal(backToLocal.json?.activeDeviceId, 'local');
 
     const localUpdate = await apiRequest(consoleServer.baseUrl, '/api/devices/local', { method: 'PUT', device: null, body: { displayName: 'Renamed' } });
-    assert.equal(localUpdate.status, 400);
+    assert.equal(localUpdate.status, 403);
     assert.equal(localUpdate.json?.code, 'local-device-immutable');
     const localDelete = await apiRequest(consoleServer.baseUrl, '/api/devices/local', { method: 'DELETE', device: null });
-    assert.equal(localDelete.status, 400);
+    assert.equal(localDelete.status, 403);
     assert.equal(localDelete.json?.code, 'local-device-immutable');
     const localTest = await apiRequest(consoleServer.baseUrl, '/api/devices/local/test', { method: 'POST', device: null, body: {} });
     assert.equal(localTest.status, 400);
@@ -178,7 +178,7 @@ test('device-independent routes stay available and device-scoped routes require 
       device: null,
       body: { displayName: 'New Remote', host: '10.0.0.20', port: 5443, pairingCode: '123456', fingerprint: 'SHA256:abc' },
     });
-    assert.equal(add.status, 200);
+    assert.equal(add.status, 201);
     const addedId = add.json?.device?.id;
     assert.match(addedId ?? '', /^[0-9a-f-]{36}$/i);
     assert.equal(add.json?.device?.kind, 'remote');
@@ -194,7 +194,7 @@ test('device-independent routes stay available and device-scoped routes require 
     const update = await apiRequest(consoleServer.baseUrl, `/api/devices/${addedId}`, { method: 'PUT', device: null, body: { displayName: 'Renamed Remote' } });
     assert.equal(update.status, 200);
     assert.equal(update.json?.device?.displayName, 'Renamed Remote');
-    assert.equal(update.json?.test?.state, 'ready');
+    assert.equal(update.json?.test, undefined, 'display-name-only edit returns no probe result');
 
     gateway.failNext('POST', `/api/devices/${addedId}/test`, 502, { error: 'Remote device offline.', code: 'device-offline' });
     const offlineTest = await apiRequest(consoleServer.baseUrl, `/api/devices/${addedId}/test`, { method: 'POST', device: null, body: {} });
@@ -896,7 +896,7 @@ test('Remote MCP sessions and request ids are isolated per device and evicted wh
     device: null,
     body: { displayName: 'Studio PC', host: '10.0.0.21', port: 5443, pairingCode: '246810', fingerprint: 'SHA256:studio' },
   });
-  assert.equal(reAddA.status, 200, reAddA.text);
+  assert.equal(reAddA.status, 201, reAddA.text);
   assert.equal(reAddA.json?.device?.id, deviceA);
 
   assert.equal((await templatesFor(deviceA)).status, 200);
