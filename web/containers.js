@@ -197,39 +197,14 @@
   }
 
   async function ctApi(url, options) {
-    const opts = options || {};
-    const res = await fetch(ctApiBase() + url, {
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-      ...opts,
-    });
-    let data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
-    if (!res.ok) {
-      const message = (data && (data.error || data.message)) || `Request failed (HTTP ${res.status})`;
-      const err = new Error(message);
-      err.status = res.status;
-      err.data = data;
-      throw err;
-    }
-    return data || {};
+    return fetchJson(ctApiBase() + url, options || {});
   }
 
   async function postContainerAccessRaw(id, allow, name) {
-    let res;
-    try {
-      res = await fetch(ctApiBase() + `/api/containers/${encodeURIComponent(id)}/access`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ containerId: id, allowLocalNetworkAccess: !!allow, containerName: name }),
-      });
-    } catch (e) {
-      throw new Error(e.message || 'Request failed');
-    }
-    let data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
-    if (data) return data;
-    if (!res.ok) throw new Error(`Request failed (HTTP ${res.status})`);
-    return {};
+    return fetchJson(ctApiBase() + `/api/containers/${encodeURIComponent(id)}/access`, {
+      method: 'POST',
+      body: JSON.stringify({ containerId: id, allowLocalNetworkAccess: !!allow, containerName: name }),
+    });
   }
 
   function normalizeAccessResult(data) {
@@ -246,17 +221,15 @@
 
   function mergeContainers(list) {
     const normalized = (Array.isArray(list) ? list : []).map((c) => ({ ...c, ID: c.ID || c.Id || c.Name }));
-    if (!state.snapshot) {
-      state.snapshot = { healthy: true, version: '', adapter: 'live', lastActivity: new Date().toISOString(), containers: [], images: [], networks: [], volumes: [] };
-    }
-    state.snapshot.containers = normalized;
+    if (state.snapshot) state.snapshot.containers = normalized;
+    ct.containers = normalized;
     return normalized;
   }
 
   function syncFromSnapshot() {
     if (state.snapshot && Array.isArray(state.snapshot.containers)) {
       ct.containers = state.snapshot.containers.map((c) => ({ ...c, ID: c.ID || c.Id || c.Name }));
-    } else {
+    } else if (!Array.isArray(ct.containers)) {
       ct.containers = [];
     }
     return ct.containers;
@@ -305,6 +278,12 @@
       const last = document.getElementById('ct-last-refresh');
       if (last) last.textContent = ct.lastRefreshText;
     } catch (e) {
+      if (isOfflineError(e)) {
+        ct.containers = [];
+        renderCtList();
+        updateDetailFromList();
+        updateContainerChrome();
+      }
       if (manual) toast(e.message, 'error');
     } finally {
       ct.refreshInFlight = false;
@@ -437,7 +416,7 @@
     ct.containers = ct.containers || [];
     const items = buildItems();
     if (!items.length) {
-      list.innerHTML = '<div class="ct-empty">No containers found.</div>';
+      list.innerHTML = `<div class="ct-empty">${esc(emptyStateText('No containers found.'))}</div>`;
       return;
     }
     list.innerHTML = items.map((item) => item.kind === 'group' ? renderGroupHeader(item) : renderContainerRow(item)).join('');
@@ -1066,6 +1045,7 @@
     const idJson = JSON.stringify(l.id).replace(/</g, '\\u003c');
     const urlJson = JSON.stringify(url).replace(/</g, '\\u003c');
     const title = `Logs - ${escHtml(name)}`;
+    const deviceIdJson = JSON.stringify(activeDeviceId()).replace(/</g, '\\u003c');
     const script = `
       const id = ${idJson};
       const url = ${urlJson};
@@ -1104,7 +1084,7 @@
       }
       async function poll() {
         try {
-          const res = await fetch(url, { cache: 'no-store' });
+          const res = await fetch(url, { cache: 'no-store', headers: { 'X-Wincontainer-Device': ${deviceIdJson} } });
           const data = await res.json().catch(function () { return {}; });
           if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
           const text = data.output !== undefined ? data.output : (data.Output !== undefined ? data.Output : '');
@@ -1974,6 +1954,7 @@
     window.addEventListener('scroll', hideContextMenu, true);
 
     window.renderContainersTab = () => {
+      if (state.offline) ct.containers = [];
       syncFromSnapshot();
       renderCtList();
       updateDetailFromList();

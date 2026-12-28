@@ -1,0 +1,101 @@
+namespace wincontainer_console
+
+pub const DEVICE_HEADER: str = "X-Wincontainer-Device"
+pub const LOCAL_DEVICE_ID: str = "local"
+pub const LOCAL_DEVICE_NAME: str = "This PC"
+pub const DEFAULT_REST_BASE: str = "http://127.0.0.1:5123"
+
+pub struct DeviceContext {
+    pub id: str,
+    pub display_name: str,
+    pub is_local: bool,
+    pub rest_base_url: str,
+    pub mcp_endpoint: Option<str>,
+    pub token: str,
+    pub host_header: Option<str>,
+}
+
+pub enum DeviceResolutionError {
+    Missing,
+    Unknown { id: str },
+}
+
+fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => if value.trim().is_empty() { .None } else { .Some(value) },
+        .None => .None,
+    }
+}
+
+pub fn normalize_rest_base(value: str) -> str {
+    let trimmed = value.trim().clone()
+    if trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    if trimmed.ends_with("/mcp") {
+        trimmed = trimmed[0..trimmed.len() - "/mcp".len()].clone()
+    }
+    if trimmed.is_empty() {
+        DEFAULT_REST_BASE.clone()
+    } else {
+        trimmed
+    }
+}
+
+pub fn resolve_local_device() -> DeviceContext needs { std.sys.Env } {
+    let api_url = non_empty_env("WINCONTAINER_API_URL")
+    let mcp_url = non_empty_env("WINCONTAINER_MCP_URL")
+    let rest_base = match api_url {
+        .Some(value) => normalize_rest_base(value),
+        .None => match mcp_url {
+            .Some(value) => normalize_rest_base(value),
+            .None => DEFAULT_REST_BASE.clone(),
+        },
+    }
+    DeviceContext {
+        id: LOCAL_DEVICE_ID.clone(),
+        display_name: LOCAL_DEVICE_NAME.clone(),
+        is_local: true,
+        rest_base_url: rest_base,
+        mcp_endpoint: mcp_url,
+        token: std.sys.Env.var("WINCONTAINERS_SERVICE_TOKEN") ?? "",
+        host_header: non_empty_env("WINCONTAINER_HOST_HEADER"),
+    }
+}
+
+pub fn resolve_device_id(header: Option<str>) -> Result<DeviceContext, DeviceResolutionError> needs { std.sys.Env } {
+    match header {
+        .None => .Err(.Missing),
+        .Some(raw) => {
+            let id = raw.trim()
+            if id.is_empty() {
+                .Err(.Missing)
+            } else if id == LOCAL_DEVICE_ID {
+                .Ok(resolve_local_device())
+            } else {
+                .Err(.Unknown { id: id.clone() })
+            }
+        },
+    }
+}
+
+pub fn device_error_code(error: DeviceResolutionError) -> str {
+    match error {
+        .Missing => "device-required",
+        .Unknown { .. } => "device-unknown",
+    }
+}
+
+pub fn device_error_status(error: DeviceResolutionError) -> u16 {
+    match error {
+        .Missing => 400,
+        .Unknown { .. } => 404,
+    }
+}
+
+pub fn device_error_message(error: DeviceResolutionError) -> str {
+    match error {
+        .Missing => "The X-Wincontainer-Device header is required",
+        .Unknown { id } => "Unknown device: ${id}",
+    }
+}

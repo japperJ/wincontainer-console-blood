@@ -7,3 +7,5 @@
 *.o
 *.obj
 /wincontainer_console
+
+node_modules/
