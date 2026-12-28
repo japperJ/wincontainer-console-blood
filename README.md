@@ -5,19 +5,22 @@ A Blood implementation of the Wincontainer Console server, maintained separately
 ## Status
 
 Implemented:
-- **Explicit Local Device**: every device-scoped browser API route requires `X-Wincontainer-Device` and resolves the device per request (missing gives a structured `400 device-required`, unknown gives `404 device-unknown`). The only device is the immutable Local Device `local`, displayed as `This PC`.
-- Device-independent routes work without the header: static assets, `/healthz`, `/api/devices`, `/api/devices/active`, and the device management placeholder routes (`/api/devices/{id}`, `/api/devices/{id}/test`).
-- Stateful Streamable HTTP MCP relay (`WINCONTAINER_MCP_URL`) with server-side per-device, lazily initialized `Mcp-Session-Id` sessions, SSE parsing, NDJSON list normalization, and live inspect/logs/exec/action calls
-- REST base URL precedence: `WINCONTAINER_API_URL`, otherwise derived from `WINCONTAINER_MCP_URL` (with `/mcp` removed), default `http://127.0.0.1:5123`. `WINCONTAINERS_SERVICE_TOKEN` and custom Host forwarding are preserved.
+- **Explicit Device context**: every device-scoped browser API route requires `X-Wincontainer-Device` and resolves the device per request (missing gives structured `400 device-required`). `local` is the immutable Local Device ("This PC"); any other id is routed to the Console Gateway, which owns the Remote Device registry and returns structured errors such as `404 device-not-found`. Remote calls to local-only routes return `403 device-local-only`.
+- Device-independent routes work without the header: static assets, `/healthz`, and device management (`GET /api/devices`, `PUT /api/devices/active`, `POST /api/devices`, `PUT/DELETE /api/devices/{id}`, `POST /api/devices/{id}/test`). Management requests and errors are forwarded to the Console Gateway with their structured bodies preserved.
+- **Local vs Remote routing**: the Local Device talks directly to Wincontainer via existing `WINCONTAINER_MCP_URL` / `WINCONTAINER_API_URL` settings (with `WINCONTAINERS_SERVICE_TOKEN` and custom Host forwarding) and keeps working when the Gateway is down. Remote Devices route REST and MCP through the Gateway at `/d/{deviceId}/api/...` and `/d/{deviceId}/mcp`; the Console stores no remote tokens or TLS material.
+- Console Gateway URL resolution: `WINCONTAINER_GATEWAY_URL` (alias `WINCONTAINER_CONSOLE_GATEWAY_URL`), otherwise derived from the Gateway bind/port settings (`WINCONTAINER_GATEWAY_BIND`/`WINCONTAINER_GATEWAY_PORT`, default `http://127.0.0.1:5444`). When the Gateway is unreachable, remote data calls and device management return structured `503 console-gateway-unavailable`.
+- Stateful Streamable HTTP MCP relay (`WINCONTAINER_MCP_URL` for Local, Gateway `/d/{deviceId}/mcp` for Remote) with lazy per-device `Mcp-Session-Id` sessions and independent JSON-RPC request id sequences. Sessions are never shared across devices and a device's MCP state is evicted when the device is removed through Console management. SSE parsing, NDJSON list normalization, and live inspect/logs/exec/action calls are unchanged.
+- REST base URL precedence for the Local Device: `WINCONTAINER_API_URL`, otherwise derived from `WINCONTAINER_MCP_URL` (with `/mcp` removed), default `http://127.0.0.1:5123`. Remote REST bases are Gateway `/d/{deviceId}` prefixes.
 - Structured connection errors (for example `502 wincontainer-not-running`) with no automatic fixture fallback. The web UI shows an explicit offline alert naming the active device and a Retry action.
 - **Explicit read-only Fixture Mode**: opt-in only with `WINCONTAINER_CONSOLE_FIXTURES=1`. Exposes one synthetic read-only `demo` ("Demo Device") backed by fixture data without contacting the Console Gateway or Wincontainer, marks responses and the UI as fixture-sourced, rejects mutations with `403 fixture-read-only`, and shows a persistent Fixture Mode banner with mutation controls disabled. Real devices never fall back to fixture data.
 - Live container/image/network/volume normalization for the existing frontend
 - **Stacks / Compose Projects**: `/api/stacks`, `/api/stacks/review`, `/api/stacks/apply`, `/api/stacks/import` bridged to Wincontainer's REST API (`/api/compose/projects*`), with a Stacks page in the web UI for listing saved projects, pasting a Compose YAML to import, requesting the redacted Compatibility Review, and applying Up / Restart / Stop / Down / Remove with the single-use review token
 - **Containers and Images tabs** mirror the Wincontainer `.exe`: grouped container list with start/stop/remove actions, LAN access, and Logs/Inspect/Shell/Files detail tabs; image list with in-use indicators, inspect, delete, update/pull with container recreation, and Build from Dockerfile with masked build arguments, output, and cancellation
 
+- **Diagnostics**: `/api/diagnostics` reports the requested device, resolved/active device identity, device kind, and connection state (`ready`, `wincontainer-not-running`, `device-not-found`, `device-offline`, `pairing-revoked`, `console-gateway-unavailable`, etc.) without exposing tokens, credentials, or TLS material.
+
 Still pending:
 - Live template catalog fetch and Compose parsing (`/api/templates`)
-- Remote Device transport, management, and routing (placeholder management routes return structured `503 console-gateway-unavailable`)
 - Embedding the `web/` assets into the compiled binary
 
 ## Run
@@ -53,7 +56,16 @@ $env:WINCONTAINERS_SERVICE_TOKEN = "..." # optional, only when the service requi
 
 Without `WINCONTAINER_MCP_URL`, the server talks directly to Wincontainer's REST API at `WINCONTAINER_API_URL` (default `http://127.0.0.1:5123`). If the Local Device cannot be reached, the API returns a structured connection error and the UI shows an offline banner with Retry; no fixture data is served. `PORT` overrides the default `8080`; `WINCONTAINER_CONSOLE_WEB` overrides the `web` asset directory.
 
-To run the explicit read-only demo without a Wincontainer runtime, set `WINCONTAINER_CONSOLE_FIXTURES=1` before starting the server. Fixture Mode is off unless the variable is exactly `1`, and all live device paths remain disabled while it is on.
+To serve Remote Devices, run the Console Gateway (`wincontainer-console-host gateway run`) and point the Console at it:
+
+```powershell
+$env:WINCONTAINER_GATEWAY_URL = "http://127.0.0.1:5444" # optional if using default bind/port
+.\console.exe
+```
+
+Device management and all Remote Device API/MCP traffic then go through the Gateway. If the Gateway is stopped, Remote Device calls and device management return structured `503 console-gateway-unavailable`, while Local Device REST/MCP stays direct and continues to work.
+
+To run the explicit read-only demo without a Wincontainer runtime, set `WINCONTAINER_CONSOLE_FIXTURES=1` before starting the server. Fixture Mode is off unless the variable is exactly `1`, and all live device paths remain disabled while it is on; Fixture Mode makes no Gateway or Wincontainer calls regardless of configured URLs.
 
 ## Run in Wincontainer
 

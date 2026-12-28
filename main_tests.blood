@@ -105,3 +105,34 @@ test "unavailable Wincontainer errors are structured 502 responses" {
     assert (parsed.get("code") ?? .Null).as_str() == .Some("wincontainer-not-running")
     assert (parsed.get("error") ?? .Null).as_str() == .Some("Wincontainer is not running or could not be reached")
 }
+
+test "unavailable gateway errors are structured 503 responses" {
+    let res = gateway_unavailable()
+    assert res.status == 503
+    let body = match res.body {
+        http.Body.Text(text) => text,
+        _ => "",
+    }
+    let parsed = std.json.Value.parse(body) ?? .Null
+    assert (parsed.get("code") ?? .Null).as_str() == .Some("console-gateway-unavailable")
+}
+
+test "upstream structured responses preserve gateway error codes" {
+    let res = structured_upstream_response(409, r#"{"error":"Not paired","code":"pairing-revoked"}"#, "fallback")
+    assert res.status == 409
+    let body = match res.body {
+        http.Body.Text(text) => text,
+        _ => "",
+    }
+    let parsed = std.json.Value.parse(body) ?? .Null
+    assert (parsed.get("code") ?? .Null).as_str() == .Some("pairing-revoked")
+    assert (parsed.get("error") ?? .Null).as_str() == .Some("Not paired")
+    let plain = structured_upstream_response(503, "Gateway is down", "fallback")
+    assert plain.status == 503
+    let plain_body = match plain.body {
+        http.Body.Text(text) => text,
+        _ => "",
+    }
+    let plain_parsed = std.json.Value.parse(plain_body) ?? .Null
+    assert (plain_parsed.get("error") ?? .Null).as_str() == .Some("Gateway is down")
+}

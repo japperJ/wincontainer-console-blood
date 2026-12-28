@@ -66,7 +66,7 @@ export async function startFakeWincontainer(options = {}) {
       if (payload.method === 'initialize') {
         const session = `stub-session-${nextSession++}`;
         activeSessions.set(session, true);
-        mcpCalls.push({ method: 'initialize', session, headers: record.headers });
+        mcpCalls.push({ method: 'initialize', session, id: payload.id, headers: record.headers });
         return json(res, 200, {
           jsonrpc: '2.0',
           id: payload.id,

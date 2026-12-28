@@ -93,10 +93,10 @@ priv fn compose_error_text(response: RestResponse) -> str {
 priv fn handle_stacks(device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let response = match rest_get(device, "/api/compose/projects") {
         .Some(value) => value,
-        .None => return wincontainer_unavailable(),
+        .None => return upstream_unavailable(device),
     }
     if response.status >= 300 {
-        return with_cors(json_error(response.status, compose_error_text(response)))
+        return proxy_upstream(response)
     }
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),
@@ -122,10 +122,10 @@ priv fn handle_stack_review(device: DeviceContext, req: http.Request) -> http.Re
     let path = "/api/compose/projects/${name}/review"
     let response = match rest_post_value(device, path, payload.finish()) {
         .Some(value) => value,
-        .None => return wincontainer_unavailable(),
+        .None => return upstream_unavailable(device),
     }
     if response.status >= 300 {
-        return with_cors(json_error(response.status, compose_error_text(response)))
+        return proxy_upstream(response)
     }
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),
@@ -163,10 +163,10 @@ priv fn handle_stack_apply(device: DeviceContext, req: http.Request) -> http.Res
     let path = "/api/compose/projects/${name}/${op_path}"
     let response = match rest_post_value(device, path, payload.finish()) {
         .Some(value) => value,
-        .None => return wincontainer_unavailable(),
+        .None => return upstream_unavailable(device),
     }
     if response.status >= 300 {
-        return with_cors(json_error(response.status, compose_error_text(response)))
+        return proxy_upstream(response)
     }
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),
@@ -189,10 +189,10 @@ priv fn handle_stack_import(device: DeviceContext, req: http.Request) -> http.Re
     if !name.is_empty() { payload.push("name", jstr(name)) }
     let response = match rest_post_value(device, "/api/compose/projects", payload.finish()) {
         .Some(value) => value,
-        .None => return wincontainer_unavailable(),
+        .None => return upstream_unavailable(device),
     }
     if response.status >= 300 {
-        return with_cors(json_error(response.status, compose_error_text(response)))
+        return proxy_upstream(response)
     }
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),

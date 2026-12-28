@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { buildConsole, startConsole, getFreePort } from './support.mjs';
 import { startFakeWincontainer } from './fake-wincontainer.mjs';
+import { startFakeGateway } from './fake-gateway.mjs';
 
 before(() => buildConsole());
 
@@ -34,15 +35,18 @@ function assertDeviceHeaders(requests) {
 
 test('browser UI shows the local device, live data, and attaches the device header to every device-scoped call', { timeout: 60000 }, async (t) => {
   const stub = await startFakeWincontainer();
+  const gateway = await startFakeGateway();
   const consoleServer = await startConsole({
     WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
     WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
   });
   let browser = null;
   t.after(async () => {
     if (browser) await browser.close();
     await consoleServer.stop();
     await stub.stop();
+    await gateway.stop();
   });
 
   const requests = [];
@@ -83,15 +87,18 @@ test('browser UI shows the local device, live data, and attaches the device head
 test('browser shows an accessible offline state naming the active device and recovers with Retry', { timeout: 60000 }, async (t) => {
   const fakePort = await getFreePort();
   let stub = await startFakeWincontainer({ port: fakePort });
+  const gateway = await startFakeGateway();
   const consoleServer = await startConsole({
     WINCONTAINER_API_URL: stub.baseUrl,
     WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
   });
   let browser = null;
   t.after(async () => {
     if (browser) await browser.close();
     await consoleServer.stop();
     if (stub) await stub.stop();
+    await gateway.stop();
   });
 
   // Stop the runtime before loading so the console reports a structured connection error.
@@ -139,17 +146,20 @@ test('browser shows an accessible offline state naming the active device and rec
 
 test('Fixture Mode shows a persistent banner, only the read-only demo device, disabled mutations, and contacts nothing', { timeout: 60000 }, async (t) => {
   const stub = await startFakeWincontainer();
+  const gateway = await startFakeGateway();
   const consoleServer = await startConsole({
     WINCONTAINER_CONSOLE_FIXTURES: '1',
     WINCONTAINER_API_URL: stub.baseUrl,
     WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
     WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
   });
   let browser = null;
   t.after(async () => {
     if (browser) await browser.close();
     await consoleServer.stop();
     await stub.stop();
+    await gateway.stop();
   });
 
   const requests = [];
@@ -237,4 +247,5 @@ test('Fixture Mode shows a persistent banner, only the read-only demo device, di
   assert.deepEqual(mutationRequests, [], 'Fixture Mode must make no mutation requests');
   assert.equal(stub.requests.length, 0, 'Fixture Mode must not call real Wincontainer REST');
   assert.equal(stub.mcpCalls.length, 0, 'Fixture Mode must not call real Wincontainer MCP');
+  assert.equal(gateway.requests.length, 0, 'Fixture Mode must not call the Gateway');
 });

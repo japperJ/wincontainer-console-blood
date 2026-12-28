@@ -36,44 +36,22 @@ priv fn request_body_text(req: http.Request) -> str {
     std.text.from_utf8_lossy(req.body_bytes())
 }
 
-priv fn proxy_upstream(response: RestResponse) -> http.Response {
+pub fn proxy_upstream(response: RestResponse) -> http.Response {
     let status = response.status
-    let body = response.body.clone()
-    if body.trim().is_empty() {
-        if status >= 300 {
-            return with_cors(json_error(status, "Wincontainer API returned HTTP ${status}"))
-        }
-        return with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
-    }
-    let parsed = try {
-        std.json.Value.parse(body)?
-    } catch {
-        std.json.Bad { .. } => .Null,
-    }
-    if parsed.is_null() {
-        if status >= 300 {
-            return with_cors(json_error(status, body.trim().clone()))
-        }
-        return with_cors(json_error(502, "Wincontainer returned an invalid response"))
-    }
-    with_cors(http.Response.json(status, parsed))
-}
-
-priv fn upstream_unavailable() -> http.Response {
-    wincontainer_unavailable()
+    structured_upstream_response(status, response.body, "Wincontainer API returned HTTP ${status}")
 }
 
 pub fn handle_containers_list(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let containers = if device.mcp_endpoint is .Some {
         let raw = match mcp_call_array(states, device, "wincontainer_list_containers", empty_object()) {
-            .Some(found) => found,
-            .None => return upstream_unavailable(),
+            .Ok(found) => found,
+            .Err(failure) => return mcp_failure_response(device, failure),
         }
         normalize_containers(raw)
     } else {
         let raw = match rest_rows_field(device, "/api/containers") {
-            .Some(found) => found,
-            .None => return upstream_unavailable(),
+            .Ok(found) => found,
+            .Err(failure) => return mcp_failure_response(device, failure),
         }
         normalize_containers(raw)
     }
@@ -88,7 +66,7 @@ priv fn handle_container_start(device: DeviceContext, id: str) -> http.Response 
     }
     match rest_post(device, "/api/containers/${encode_path_segment(id)}/start", "{}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -98,7 +76,7 @@ priv fn handle_container_stop(device: DeviceContext, id: str) -> http.Response n
     }
     match rest_post(device, "/api/containers/${encode_path_segment(id)}/stop", "{}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -108,7 +86,7 @@ priv fn handle_container_remove(device: DeviceContext, id: str) -> http.Response
     }
     match rest_delete(device, "/api/containers/${encode_path_segment(id)}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -122,7 +100,7 @@ priv fn handle_container_exec(device: DeviceContext, req: http.Request, id: str)
     }
     match rest_post(device, "/api/containers/${encode_path_segment(id)}/exec", body) {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -137,7 +115,7 @@ priv fn handle_container_logs(device: DeviceContext, req: http.Request, id: str)
     let tail: u64 = std.num.clamp<u64>(tail_requested, 1, 5000)
     match rest_get(device, "/api/containers/${encode_path_segment(id)}/logs?tail=${tail}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -147,7 +125,7 @@ priv fn handle_container_inspect(device: DeviceContext, id: str) -> http.Respons
     }
     match rest_get(device, "/api/containers/${encode_path_segment(id)}/inspect") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -161,7 +139,7 @@ priv fn handle_container_access(device: DeviceContext, req: http.Request, id: st
     }
     match rest_post(device, "/api/containers/${encode_path_segment(id)}/access", body) {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -171,7 +149,7 @@ priv fn handle_volume_delete(device: DeviceContext, name: str) -> http.Response 
     }
     match rest_delete(device, "/api/volumes/${encode_path_segment(name)}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
