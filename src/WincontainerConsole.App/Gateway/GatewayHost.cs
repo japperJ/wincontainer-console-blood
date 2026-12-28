@@ -46,6 +46,18 @@ internal sealed class GatewayHost
         });
 
         var app = builder.Build();
+        var dataPlane = new GatewayDataPlane(registry);
+
+        app.Use(async (context, next) =>
+        {
+            if (GatewayDataPlane.IsDataPlaneTarget(context))
+            {
+                await dataPlane.HandleAsync(context);
+                return;
+            }
+
+            await next(context);
+        });
 
         app.MapGet(GatewayProtocol.DevicesPath, () =>
             Results.Json(registry.GetDeviceList(), GatewayProtocol.JsonOptions));

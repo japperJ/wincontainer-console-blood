@@ -280,7 +280,26 @@ Probe/test states (`test.state` and the `test` object in pairing/edit responses)
 | `incompatible-companion` | Companion health failed, protocol version is not `1`, or the endpoint returned an unexpected `4xx`. |
 | `console-gateway-unavailable` | Reserved for Gateway-to-Console connectivity checks (used by later proxy tickets). |
 
-The proxy/data plane (for example `/d/{deviceId}/...`) is intentionally not implemented in Gateway mode yet; it belongs to later tickets.
+### Remote data plane
+
+The Gateway exposes path-prefixed remote data-plane routes on its loopback listener:
+
+- `ALL /d/{deviceId}/api/{path}` forwards to the paired Remote Device's Companion Agent `/api/{path}`.
+- `ALL /d/{deviceId}/mcp` forwards to the Companion Agent `/mcp`.
+- Only `deviceId` values matching a registered Remote Device UUID are accepted. Unknown ids, `local`, malformed ids, and path targets outside `/api/...` or `/mcp` are rejected with a structured error (`404 device-not-found` or `404 not-found`) without contacting any device.
+
+Each remote request is handled independently and reads the device's current `host`, `port`, and pinned full SPKI hash from the registry, so host/port edits take effect immediately without restarting the Gateway. The request opens a fresh TLS connection using only the pinned leaf certificate SPKI SHA-256 as its trust decision (the OS trust store and public CAs are ignored). No connection, MCP session, or token is shared between devices or requests.
+
+- **Pin match**: the Gateway attaches `Authorization: Bearer <Device Token>` (replacing any client-supplied `Authorization`), preserves the method, raw path, query string, request body, end-to-end request/response headers, upstream status code, and reason phrase, and streams response bodies incrementally with `ResponseHeadersRead` and per-read flushes so REST and MCP SSE responses are neither buffered whole nor truncated. Hop-by-hop headers, `Host`, `Content-Length`, and `Expect` are handled appropriately; `Host` is rewritten to the device authority. Streaming failures after response headers have been sent abort the client connection.
+- **Pin mismatch**: the TLS handshake is rejected before any HTTP request is sent, so the Device Token is never transmitted. The request returns `409 identity-changed`; the stored pin and registry are never updated (no automatic re-pinning), and neither the old nor presented pin is returned or logged.
+- **Failure mapping**: responses are mapped to the documented device states in a structured `{"error":"...","code":"..."}` body without modifying the registry:
+  - Companion `401`/`403` (Device Token rejected) → same status with `code: "pairing-revoked"`; an unreadable stored DPAPI token → `401 pairing-revoked`.
+  - Companion `502` with `code: "upstream-unavailable"` (Wincontainer unreachable) → `502 wincontainer-not-running`.
+  - Connection failure, TLS transport failure, or timeout before response headers → `502 device-offline`.
+  - Invalid/missing stored pin on a matched connection or presented SPKI mismatch → `409 identity-changed`.
+  - Stored Companion protocol version is not `1` → `409 incompatible-companion` without contacting the device.
+  - Other upstream statuses (including `4xx`, `5xx`, and non-`upstream-unavailable` `502` responses) pass through with their status, headers, and body unchanged.
+- **Secret handling**: Device Tokens and certificate pins are never included in data-plane responses, error bodies, or Gateway logs. A rejected request or failed pin check never discloses credentials.
 
 ## Extension seams for later tickets (#6–#8, #14)
 
@@ -288,6 +307,6 @@ The proxy/data plane (for example `/d/{deviceId}/...`) is intentionally not impl
 - **Settings**: `AgentSettings.Resolve` and `GatewaySettings.Resolve` both use CLI > env > config > default precedence with validation-to-exit-2 behavior.
 - **Identity and pairing**: `AgentIdentityStore` owns key/certificate/state lifecycle (`LoadOrCreate`, `RenewCertificate`, `Reset`). `AgentStateStore` owns the locked, atomic `state.json` schema, and `AgentPairingService` owns code issuance/consumption and unpair. `Reset` clears pairing state; renewal preserves it.
 - **HTTP host and proxy**: `AgentHost` owns the Kestrel HTTPS listener, routes `/agent/health`, `/agent/pair`, and the rest of the surface, and enforces the Bearer token gate (`AgentTokenAuthenticator`) for `/api/*`, `/mcp`, and other `/agent/*` paths. `AgentRoutes` defines the allowed path surface, and `AgentProxy` owns request target validation, header/token stripping, Host rewriting, and incremental response streaming. Keep `/agent/health` unauthenticated and minimal. Preserve `AgentPortInUseException` and exit-code mapping.
-- **Gateway**: `GatewayHost` owns loopback Kestrel startup and management routes; `GatewaySettings` owns configuration; `DeviceRegistryStore` owns ACL-protected, locked, atomic `registry.json` persistence and DPAPI-protected tokens; `GatewayDeviceService` owns pairing/active/edit/delete/test behavior; `GatewayPinnedTls` and `GatewayProbeService` own full-pin TLS, short-fingerprint confirmation, and 3 s probing. Add the local console proxy/data plane in later tickets against this registry and device test states.
+- **Gateway**: `GatewayHost` owns loopback Kestrel startup, management routes, and the data-plane middleware; `GatewayDataPlane` owns `/d/{deviceId}/api/...` and `/d/{deviceId}/mcp` forwarding, per-request pinned TLS, Bearer injection, streaming, and failure mapping; `GatewaySettings` owns configuration; `DeviceRegistryStore` owns ACL-protected, locked, atomic `registry.json` persistence and DPAPI-protected tokens; `GatewayDeviceService` owns pairing/active/edit/delete/test behavior; `GatewayPinnedTls` and `GatewayProbeService` own full-pin TLS, short-fingerprint confirmation, and 3 s probing.
 - **Status**: `AgentStatusService` is the single place that assembles status JSON; `paired` reflects the persisted active Device Token hash. Keep the six-field redacted shape/extensions documented.
 - **Testing**: black-box tests use `TestSupport.cs` and `GatewayTestSupport.cs` (`AgentProcess`/`GatewayProcess`, `RunCliAsync`, `StubHttpServer`/`StubCompanionServer`, ephemeral ports, and `.test-tmp/` temp state) and `StubUpstreamServer` for controllable loopback upstream responses and streaming. Keep tests on public process/HTTP/CLI seams and avoid admin/firewall changes.
