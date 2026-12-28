@@ -1,6 +1,6 @@
-# Wincontainer Console (Blood port)
+# Wincontainer Console (Blood)
 
-An experimental Blood implementation of the Wincontainer Console server. It ports the Go HTTP API surface and reuses the existing `web/` frontend assets.
+A Blood implementation of the Wincontainer Console server, maintained separately from the original Go console at `japperJ/wincontainer-console`. It ports the Go HTTP API surface and serves the bundled `web/` frontend assets.
 
 ## Status
 
@@ -57,7 +57,7 @@ Build the Linux image (multi-stage: Ubuntu 24.04 + clang/lld + Blood v0.0.25 bui
 
 ```powershell
 # Through the Wincontainer MCP server
-build_image(tag="wincontainer-console-blood:latest", contextPath="C:\\Users\\jptrs\\wincontainer-console\\blood")
+build_image(tag="wincontainer-console-blood:latest", contextPath="C:\\path\\to\\wincontainer-console-blood")
 ```
 
 Wincontainer's service listens on `127.0.0.1:5123` only, so a container cannot reach it directly. `tools/relay.py` is a small TCP relay on the Windows host that forwards a LAN-facing port to loopback and rewrites the `Host` header to the loopback authority so Wincontainer's authority check accepts it:
