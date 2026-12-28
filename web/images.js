@@ -1,6 +1,10 @@
 (function () {
   'use strict';
 
+  function fixtureMode() { return typeof isFixtureMode === 'function' && isFixtureMode(); }
+  function fixtureBlocked() { if (!fixtureMode()) return false; if (typeof guardFixtureMutation === 'function') return guardFixtureMutation(); return true; }
+  function applyFixtureUI() { if (typeof applyFixtureModeUI === 'function') applyFixtureModeUI(); }
+
   const IM_POLL_MS = 10000;
   const IM_BUILD_POLL_MS = 500;
   const IM_POLICY_GUIDANCE = 'The image build was blocked by WSLC registry policy. Add the base image registry to WSLContainerRegistryAllowlist or use an allowlisted base image.';
@@ -150,6 +154,7 @@
         </div>`;
       }).join('');
     }
+    applyFixtureUI();
     renderVisibility();
   }
 
@@ -222,6 +227,7 @@
         </div>`).join('');
       }
     }
+    applyFixtureUI();
   }
 
   async function loadInspect(img) {
@@ -309,6 +315,7 @@
   // ---- delete ----
 
   async function deleteFlow(img) {
+    if (fixtureBlocked()) return;
     if (!img) return;
     if (img.InUse) {
       await showImDialog({
@@ -345,6 +352,7 @@
   // ---- update / recreate ----
 
   async function updateFlow(img) {
+    if (fixtureBlocked()) return;
     if (!img) return;
     const choice = await showImDialog({
       title: 'Update image',
@@ -389,6 +397,7 @@
   }
 
   async function recreateForImage(img) {
+    if (fixtureBlocked()) return;
     if (!img) return;
     im.busy = true;
     setStatus(`Recreating containers using ${img.FullTag}...`);
@@ -436,14 +445,14 @@
   function updateBuildControls() {
     const els = buildEls();
     if (!els.dialog) return;
-    const disabled = build.building;
+    const disabled = build.building || fixtureMode();
     [els.context, els.browse, els.dockerfile, els.tag, els.args, els.target, els.labels, els.noCache, els.pull, els.submit, els.close].forEach((el) => {
       if (el) el.disabled = disabled;
     });
     if (els.progressWrap) els.progressWrap.hidden = !build.building;
     if (els.cancel) {
       els.cancel.hidden = !build.building;
-      els.cancel.disabled = build.cancelling;
+      els.cancel.disabled = build.cancelling || fixtureMode();
     }
     if (els.progressText) {
       els.progressText.textContent = build.cancelling ? 'Cancelling image build...' : (build.progressText || '');
@@ -473,6 +482,7 @@
   }
 
   function openBuildDialog() {
+    if (fixtureBlocked()) return;
     const els = buildEls();
     if (!els.dialog) return;
     if (build.building) return;
@@ -668,6 +678,7 @@
   }
 
   async function submitBuild() {
+    if (fixtureBlocked()) return;
     if (build.building) return;
     const raw = readBuildForm();
     const parsed = parseBuildForm(raw);
@@ -701,6 +712,7 @@
   }
 
   async function cancelBuild() {
+    if (fixtureBlocked()) return;
     if (!build.building || build.cancelling) return;
     build.cancelling = true;
     updateBuildControls();
@@ -766,8 +778,8 @@
     const upBtn = document.getElementById('im-folder-up');
     const selectBtn = document.getElementById('im-folder-select');
     if (pathEl) pathEl.textContent = folder.loading ? 'Loading...' : (folder.path || 'Drives');
-    if (upBtn) upBtn.disabled = folder.loading || !folder.parent;
-    if (selectBtn) selectBtn.disabled = folder.loading || !folder.path;
+    if (upBtn) upBtn.disabled = folder.loading || !folder.parent || fixtureMode();
+    if (selectBtn) selectBtn.disabled = folder.loading || !folder.path || fixtureMode();
     if (!listEl) return;
     if (folder.error) {
       listEl.innerHTML = `<div class="im-folder-error">${esc(folder.error)}</div>`;
@@ -781,6 +793,7 @@
   }
 
   function openFolderPicker() {
+    if (fixtureBlocked()) return;
     const contextInput = document.getElementById('im-build-context');
     const dlg = document.getElementById('im-folder-dialog');
     if (!dlg) return;
@@ -802,6 +815,7 @@
   }
 
   function selectFolder() {
+    if (fixtureBlocked()) return;
     if (!folder.path) return;
     const input = document.getElementById('im-build-context');
     if (input) input.value = folder.path;

@@ -2,6 +2,10 @@
   const stackState={items:[],loading:false,error:null,review:null,busy:false,outcome:null};
   const escStack=value=>String(value??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 
+  function fixtureMode(){return typeof isFixtureMode==='function'&&isFixtureMode()}
+  function fixtureBlocked(){if(!fixtureMode())return false;if(typeof guardFixtureMutation==='function')return guardFixtureMutation();return true}
+  function applyFixtureUI(){if(typeof applyFixtureModeUI==='function')applyFixtureModeUI()}
+
   function stackEl(id){return document.getElementById(id)}
   function stackProfilesInput(name){
     const input=document.querySelector(`[data-stack-profiles="${CSS.escape(name)}"]`);
@@ -11,10 +15,11 @@
   function renderStacks(){
     const grid=stackEl('stacks-list');
     if(!grid)return;
-    if(stackState.loading&&!stackState.items.length){grid.innerHTML='<div class="stack-empty">Loading Compose Projects…</div>';return}
+    if(stackState.loading&&!stackState.items.length){grid.innerHTML='<div class="stack-empty">Loading Compose Projects…</div>';applyFixtureUI();return}
     if(!stackState.items.length){
       const message=stackState.error?(typeof emptyStateText==='function'?emptyStateText(stackState.error):stackState.error):'No saved Compose Projects yet. Import a Compose file below to create one.';
       grid.innerHTML=`<div class="stack-empty">${escStack(message)}</div>`;
+      applyFixtureUI();
       return;
     }
     grid.innerHTML=stackState.items.map(project=>{
@@ -28,6 +33,7 @@
         <div class="stack-actions">${actions}</div>
       </article>`;
     }).join('');
+    applyFixtureUI();
   }
 
   async function loadStacks(){
@@ -52,7 +58,7 @@
     const panel=stackEl('stack-review-panel');
     if(!panel)return;
     const ctx=stackState.review;
-    if(!ctx){panel.hidden=true;panel.innerHTML='';return}
+    if(!ctx){panel.hidden=true;panel.innerHTML='';applyFixtureUI();return}
     panel.hidden=false;
     const review=ctx.review||{};
     const rows=(review.rows||[]).filter(row=>row.outcome!=='supported'||String(row.setting||'').toLowerCase()==='build');
@@ -70,6 +76,7 @@
         <button class="secondary-button" data-stack-cancel="1" ${stackState.busy?'disabled':''}>Cancel</button>
         <span class="stack-status">${canApply?'Review passed. Apply consumes the review token once.':'Blocked by the Compatibility Review; see blocked rows above.'}</span>
       </div>${outcome}`;
+    applyFixtureUI();
   }
 
   function renderStackOutcome(outcome){
@@ -82,6 +89,7 @@
   }
 
   async function requestStackAction(name,operation){
+    if(fixtureBlocked())return;
     if(stackState.busy)return;
     stackState.busy=true;
     stackState.outcome=null;
@@ -103,6 +111,7 @@
   }
 
   async function applyStackReview(){
+    if(fixtureBlocked())return;
     const ctx=stackState.review;
     if(!ctx||!ctx.review||stackState.busy)return;
     stackState.busy=true;
@@ -125,6 +134,7 @@
   }
 
   async function importStackYaml(){
+    if(fixtureBlocked())return;
     const name=(stackEl('stack-import-name')?.value||'').trim();
     const yaml=(stackEl('stack-import-yaml')?.value||'').trim();
     const status=stackEl('stack-import-status');
