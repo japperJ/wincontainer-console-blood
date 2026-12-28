@@ -1,5 +1,5 @@
 (function(){
-  const stackState={items:[],loading:false,review:null,busy:false,outcome:null};
+  const stackState={items:[],loading:false,error:null,review:null,busy:false,outcome:null};
   const escStack=value=>String(value??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 
   function stackEl(id){return document.getElementById(id)}
@@ -12,7 +12,11 @@
     const grid=stackEl('stacks-list');
     if(!grid)return;
     if(stackState.loading&&!stackState.items.length){grid.innerHTML='<div class="stack-empty">Loading Compose Projects…</div>';return}
-    if(!stackState.items.length){grid.innerHTML='<div class="stack-empty">No saved Compose Projects yet. Import a Compose file below to create one.</div>';return}
+    if(!stackState.items.length){
+      const message=stackState.error?(typeof emptyStateText==='function'?emptyStateText(stackState.error):stackState.error):'No saved Compose Projects yet. Import a Compose file below to create one.';
+      grid.innerHTML=`<div class="stack-empty">${escStack(message)}</div>`;
+      return;
+    }
     grid.innerHTML=stackState.items.map(project=>{
       const services=(project.services||[]).map(svc=>`<div class="stack-service"><strong>${escStack(svc.service)}</strong><span class="stack-svc-state ${escStack(svc.state)}">${escStack(svc.state||'unknown')}${svc.containerName?` · ${escStack(svc.containerName)}`:''}</span></div>`).join('')||'<span class="stack-status">No services reported</span>';
       const hash=escStack((project.configHash||'').slice(0,12)||'--');
@@ -32,9 +36,10 @@
     try{
       const data=await api('/api/stacks');
       stackState.items=data.projects||[];
+      stackState.error=null;
     }catch(error){
-      stackEl('stacks-list').innerHTML=`<div class="stack-empty stack-error">${escStack(error.message)}</div>`;
       stackState.items=[];
+      stackState.error=error.message;
     }finally{
       stackState.loading=false;
       renderStacks();

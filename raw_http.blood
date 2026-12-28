@@ -1,0 +1,272 @@
+namespace wincontainer_console
+
+priv struct RawHttpResponse {
+    priv status: u16,
+    priv headers: str,
+    priv body: str,
+}
+
+priv fn raw_find_crlf_from(bytes: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i + 2 <= bytes.len() {
+        if bytes[i].to_u64() == 13 && bytes[i + 1].to_u64() == 10 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn raw_find_header_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 4 <= bytes.len() {
+        if bytes[i].to_u64() == 13
+            && bytes[i + 1].to_u64() == 10
+            && bytes[i + 2].to_u64() == 13
+            && bytes[i + 3].to_u64() == 10
+        {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn raw_header_value(headers: str, wanted: str) -> Option<str> {
+    for line in headers.lines() {
+        let colon_found: Option<u64> = try { .Some(std.text.find(line, ":")?) } catch { std.NotFound { .. } => .None }
+        let colon = match colon_found {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let name = std.text.ascii_lower_str(line[0..colon].trim())
+        if name == wanted {
+            return .Some(line[colon + 1..line.len()].trim().clone())
+        }
+    }
+    .None
+}
+
+priv fn raw_parse_chunk_size(line: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    let value: u64 = 0
+    let any = false
+    while i < line.len() {
+        let c: u64 = line[i].to_u64()
+        let digit = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 65 && c <= 70 {
+            c - 55
+        } else if c >= 97 && c <= 102 {
+            c - 87
+        } else {
+            break
+        }
+        value = value * 16 + digit
+        any = true
+        i = i + 1
+    }
+    if any { .Some(value) } else { .None }
+}
+
+priv fn raw_decode_chunked(bytes: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    let done = false
+    while !done {
+        let line_end = match raw_find_crlf_from(bytes, pos) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let size = match raw_parse_chunk_size(bytes[pos..line_end]) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        pos = line_end + 2
+        if size == 0 {
+            done = true
+        } else {
+            if pos + size > bytes.len() {
+                return .None
+            }
+            let i: u64 = 0
+            while i < size {
+                out.push(bytes[pos + i])
+                i = i + 1
+            }
+            pos = pos + size
+            if pos + 2 > bytes.len() {
+                return .None
+            }
+            pos = pos + 2
+        }
+    }
+    .Some(out)
+}
+
+priv fn raw_http_send_recv(move fd: std.os.Fd, payload: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
+    let failed = false
+    try { std.sys.Net.send(fd, payload.view_of())? } catch {
+        std.sys.IoError { .. } => { failed = true }
+    }
+    let received = std.bytes.Bytes.new()
+    if !failed {
+        let done = false
+        while !done {
+            let n = try { std.sys.Net.recv_upto(fd, mut received, 65536)? } catch {
+                std.sys.IoError { .. } => { failed = true; 0 }
+            }
+            if n == 0 {
+                done = true
+            }
+        }
+    }
+    let closed = try { std.sys.Net.close(fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !closed {
+        failed = true
+    }
+    if failed { .None } else { .Some(received) }
+}
+
+priv fn raw_http_socket_addr(url: http.Url) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let v4_host: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(url.host)?) } catch { std.Malformed { .. } => .None }
+    match v4_host {
+        .Some(ip) => return .Some(std.sys.SocketAddr.V4 { ip: ip, port: url.port }),
+        .None => (),
+    }
+    let v6_host: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(url.host)?) } catch { std.Malformed { .. } => .None }
+    match v6_host {
+        .Some(ip) => return .Some(std.sys.SocketAddr.V6 { ip: ip, port: url.port }),
+        .None => (),
+    }
+    let resolved = try { std.sys.Dns.resolve(url.host)? } catch {
+        std.sys.DnsError.InvalidHost { .. }
+        | std.sys.DnsError.NotFound { .. }
+        | std.sys.DnsError.TemporaryFailure { .. }
+        | std.sys.DnsError.ServerFailure { .. }
+        | std.sys.DnsError.OutOfMemory { .. }
+        | std.sys.DnsError.Platform { .. } => return .None,
+    }
+    if resolved.len() == 0 {
+        return .None
+    }
+    let first = resolved[0].clone()
+    let v4_first: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(first)?) } catch { std.Malformed { .. } => .None }
+    match v4_first {
+        .Some(ip) => return .Some(std.sys.SocketAddr.V4 { ip: ip, port: url.port }),
+        .None => (),
+    }
+    let v6_first: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(first)?) } catch { std.Malformed { .. } => .None }
+    match v6_first {
+        .Some(ip) => .Some(std.sys.SocketAddr.V6 { ip: ip, port: url.port }),
+        .None => .None,
+    }
+}
+
+priv fn raw_body_bytes(body: http.ClientBody) -> Vec<u8> {
+    match body {
+        http.ClientBody.Empty => [],
+        http.ClientBody.Bytes { data } => data.clone(),
+        http.ClientBody.Text { data } => std.text.into_bytes(data.clone()).into_vec(),
+        http.ClientBody.Json { data } => std.text.into_bytes(data.clone()).into_vec(),
+    }
+}
+
+priv fn raw_http_exchange(req: http.ClientRequest) -> Option<RawHttpResponse> needs { std.sys.Net, std.sys.Dns } {
+    let url = try { http.parse_url(req.url)? } catch { http.BadUrl { .. } => return .None }
+    match url.scheme {
+        http.Scheme.Http => (),
+        http.Scheme.Https => return .None,
+    }
+    let addr = raw_http_socket_addr(url)?
+    let body = raw_body_bytes(req.body)
+    let body_text = try { std.bytes.to_str(body.view_of())? } catch { std.Malformed { .. } => return .None }
+    let build = std.text.Builder.new()
+    build.push_str(http.method_name(req.method))
+    build.push_str(" ")
+    build.push_str(url.target)
+    build.push_str(" HTTP/1.1\r\n")
+    let have_host = false
+    for header in http.ClientHeaders.entries(req.headers) {
+        let name = header.name.clone()
+        let lower = std.text.ascii_lower_str(name)
+        if lower == "connection" || lower == "content-length" || lower == "transfer-encoding" {
+            continue
+        }
+        if lower == "host" {
+            have_host = true
+        }
+        let value = try { std.bytes.to_str(header.value.view_of())? } catch { std.Malformed { .. } => return .None }
+        build.push_str("${name}: ${value}\r\n")
+    }
+    if !have_host {
+        return .None
+    }
+    build.push_str("Connection: close\r\n")
+    if !body.is_empty() {
+        build.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    build.push_str("\r\n")
+    if !body.is_empty() {
+        build.push_str(body_text)
+    }
+    let payload = std.text.into_bytes(build.finish())
+    let fd = try { std.sys.Net.connect(addr, Option.None)? } catch { std.sys.IoError { .. } => return .None }
+    let received = raw_http_send_recv(move fd, payload)?
+    let raw_view = received.view_of()
+    let sep = raw_find_header_end(raw_view)?
+    let head = try { std.text.from_utf8_slice(raw_view[0..sep])? } catch { std.Malformed { .. } => return .None }
+    let first_end_found: Option<u64> = try { .Some(std.text.find(head, "\r\n")?) } catch { std.NotFound { .. } => .None }
+    let first_end = match first_end_found {
+        .Some(value) => value,
+        .None => head.len(),
+    }
+    let status_line = head[0..first_end].clone()
+    let header_text = if first_end < head.len() {
+        head[first_end + 2..head.len()].clone()
+    } else {
+        ""
+    }
+    let space_found: Option<u64> = try { .Some(std.text.find(status_line, " ")?) } catch { std.NotFound { .. } => .None }
+    let space = match space_found {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let rest = status_line[space + 1..status_line.len()].trim()
+    let rest_text = rest.clone()
+    let code_end_found: Option<u64> = try { .Some(std.text.find(rest_text, " ")?) } catch { std.NotFound { .. } => .None }
+    let code_end = match code_end_found {
+        .Some(value) => value,
+        .None => rest_text.len(),
+    }
+    let status_num = std.num.parse_u64(rest_text[0..code_end]) ?? 0
+    if status_num == 0 || status_num > 65535 {
+        return .None
+    }
+    let status = status_num.to_u16()
+    let body_view = raw_view[sep + 4..raw_view.len()]
+    let transfer_chunked = match raw_header_value(header_text, "transfer-encoding") {
+        .Some(value) => std.text.ascii_lower_str(value).contains("chunked"),
+        .None => false,
+    }
+    let body_text = if transfer_chunked {
+        let decoded = raw_decode_chunked(body_view)?
+        try { std.text.from_utf8(decoded)? } catch { std.Malformed { .. } => return .None }
+    } else {
+        let length_opt = raw_header_value(header_text, "content-length")
+        match length_opt {
+            .Some(length_text) => {
+                let length = std.num.parse_u64(length_text.trim()) ?? body_view.len()
+                if body_view.len() < length {
+                    return .None
+                }
+                try { std.text.from_utf8_slice(body_view[0..length])? } catch { std.Malformed { .. } => return .None }
+            },
+            .None => try { std.text.from_utf8_slice(body_view)? } catch { std.Malformed { .. } => return .None },
+        }
+    }
+    .Some(RawHttpResponse { status: status, headers: header_text, body: body_text })
+}

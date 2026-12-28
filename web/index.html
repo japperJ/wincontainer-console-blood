@@ -32,11 +32,12 @@
         <button class="nav-item" data-view="how-it-works"><span>◎</span> How it works</button>
         <button class="nav-item" data-view="diagnostics"><span>⌁</span> Diagnostics</button>
       </nav>
-      <div class="sidebar-foot"><span class="live-dot"></span> MCP adapter ready<div class="adapter-note" id="adapter-label">Fixture mode</div></div>
+      <div class="sidebar-foot"><div class="device-heading"><span class="live-dot" aria-hidden="true"></span> Active device</div><div class="device-name" id="active-device-label">This PC</div><div class="adapter-note" id="adapter-label">Connecting</div></div>
     </aside>
     <main class="main-content">
       <header class="topbar"><div><p class="eyebrow">Runtime operations</p><h1 id="page-title">Overview</h1></div><div class="top-actions"><span class="last-sync" id="last-sync">Never synced</span><button class="icon-button" id="refresh-button" title="Refresh runtime snapshot" aria-label="Refresh runtime snapshot">↻</button><button class="primary-button" data-action="wincontainer_run_container">+ Run container</button></div></header>
-      <div id="alert-region" class="alert-region" role="status" aria-live="polite"></div>
+      <section id="offline-banner" class="offline-banner" role="alert" aria-labelledby="offline-banner-title" hidden><div class="offline-banner-copy"><strong id="offline-banner-title">This PC is offline</strong><span id="offline-banner-message">Wincontainer is not running or could not be reached.</span></div><button type="button" class="primary-button" id="offline-retry">Retry</button></section>
+<div id="alert-region" class="alert-region" role="status" aria-live="polite"></div>
 
       <section class="view active" id="view-overview">
         <div class="hero-card"><div><span class="kicker">WINCONTAINER MCP</span><h2>Operate the runtime<br><em>without leaving the browser.</em></h2><p>Inspect, launch, stream, and manage your Windows-native Linux containers from one focused console.</p></div><div class="hero-orbit"><div class="orbit-ring"></div><div class="orbit-core">W</div><span class="orbit-chip chip-a">OCI</span><span class="orbit-chip chip-b">WSLC</span><span class="orbit-chip chip-c">MCP</span></div></div>

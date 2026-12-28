@@ -5,7 +5,7 @@ namespace wincontainer_console
 // the Build Context.
 
 priv const IMAGE_BUILD_TIMEOUT_MS: u64 = 1_800_000
-priv const IMAGE_BUILD_WORKER_SCRIPT: str = r#"param([string]$BaseUrl,[string]$RequestPath,[string]$ResponsePath,[string]$StatusPath)
+priv const IMAGE_BUILD_WORKER_SCRIPT: str = r#"param([string]$BaseUrl,[string]$RequestPath,[string]$ResponsePath,[string]$StatusPath,[string]$Token='',[string]$HostHeader='')
 $ErrorActionPreference='Stop'
 $code='0'
 $text=''
@@ -15,6 +15,8 @@ try {
   $req.Method='POST'
   $req.ContentType='application/json'
   $req.Accept='application/json'
+  if($Token -ne ''){ $req.Headers.Add('Authorization','Bearer ' + $Token) }
+  if($HostHeader -ne ''){ $req.Host=$HostHeader }
   $req.Timeout=1830000
   $req.ReadWriteTimeout=1830000
   $req.KeepAlive=$false
@@ -181,45 +183,33 @@ priv fn image_row_object(row: std.json.Value, in_use_names: Vec<str>) -> std.jso
     ob.finish()
 }
 
-priv fn handle_images_list(state: std.sync.Shared<std.sync.Mutex<McpState>>) -> http.Response needs { http.Client, std.sys.Env } {
+pub fn handle_images_list(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let source_rows: Vec<std.json.Value> = Vec.new()
     let in_use: Vec<str> = Vec.new()
-    if mcp_endpoint() is .Some(_) {
-        let images_resp = rest_get("/api/images")
-        match images_resp {
-            .Some(response) => {
-                if response.status < 300 {
-                    match rest_json(response) {
-                        .Some(root) => {
-                            let out = field_str(root, "output")
-                            for row in parse_ndjson_rows(out) { source_rows.push(row.clone()) }
-                        },
-                        .None => (),
-                    }
-                }
+    let images_resp = match rest_get(device, "/api/images") {
+        .Some(response) => response,
+        .None => return upstream_unavailable(),
+    }
+    if images_resp.status >= 300 {
+        return proxy_upstream(images_resp)
+    }
+    let images_root = match rest_json(images_resp) {
+        .Some(root) => root,
+        .None => return with_cors(json_error(502, "Wincontainer returned an invalid images response")),
+    }
+    let out = field_str(images_root, "output")
+    for row in parse_ndjson_rows(out) { source_rows.push(row.clone()) }
+    let containers_resp = match rest_get(device, "/api/containers") {
+        .Some(response) => response,
+        .None => return upstream_unavailable(),
+    }
+    if containers_resp.status < 300 {
+        match rest_json(containers_resp) {
+            .Some(root) => {
+                let container_out = field_str(root, "output")
+                in_use = in_use_image_names(container_out)
             },
             .None => (),
-        }
-        match rest_get("/api/containers") {
-            .Some(response) => {
-                if response.status < 300 {
-                    match rest_json(response) {
-                        .Some(root) => {
-                            let out = field_str(root, "output")
-                            in_use = in_use_image_names(out)
-                        },
-                        .None => (),
-                    }
-                }
-            },
-            .None => (),
-        }
-    } else {
-        let fixture = std.json.Value.parse(FIXTURE_IMAGES) ?? .Null
-        if fixture.is_array() {
-            for i in 0..fixture.len() {
-                source_rows.push(fixture.at(i) ?? .Null)
-            }
         }
     }
     let images: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -233,27 +223,27 @@ priv fn handle_images_list(state: std.sync.Shared<std.sync.Mutex<McpState>>) -> 
     with_cors(http.Response.json(200, ob.finish()))
 }
 
-priv fn handle_image_inspect(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_image_inspect(device: DeviceContext, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "An image id is required"))
     }
-    match rest_get("/api/images/${encode_path_segment(id)}/inspect") {
+    match rest_get(device, "/api/images/${encode_path_segment(id)}/inspect") {
         .Some(response) => proxy_upstream(response),
         .None => upstream_unavailable(),
     }
 }
 
-priv fn handle_image_delete(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_image_delete(device: DeviceContext, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "An image id is required"))
     }
-    match rest_delete("/api/images/${encode_path_segment(id)}") {
+    match rest_delete(device, "/api/images/${encode_path_segment(id)}") {
         .Some(response) => proxy_upstream(response),
         .None => upstream_unavailable(),
     }
 }
 
-priv fn handle_image_pull(req: http.Request) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_image_pull(device: DeviceContext, req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let body_value = match json_body(req) {
         .Some(value) => value,
         .None => return with_cors(json_error(400, "The pull request body must be JSON")),
@@ -264,7 +254,7 @@ priv fn handle_image_pull(req: http.Request) -> http.Response needs { http.Clien
     }
     let payload: std.json.ObjectBuilder = std.json.object()
     payload.push("image", jstr(image))
-    match rest_post_timed("/api/images/pull", payload.finish().encode(), 1_800_000) {
+    match rest_post_timed(device, "/api/images/pull", payload.finish().encode(), 1_800_000) {
         .Some(response) => proxy_upstream(response),
         .None => upstream_unavailable(),
     }
@@ -313,9 +303,26 @@ priv fn ensure_temp_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .Some(root)
 }
 
-priv fn image_build_job_snapshot(state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>>) -> ImageBuildJob {
-    std.sync.Shared.with_mutex<ImageBuildJob, ImageBuildJob>(state, |mut job: ImageBuildJob| -> ImageBuildJob {
-        ImageBuildJob {
+priv fn empty_image_build_job() -> ImageBuildJob {
+    ImageBuildJob {
+        active: false,
+        cancelled: false,
+        pid: 0u32,
+        tag: "",
+        dir: "",
+        request_path: "",
+        response_path: "",
+        status_path: "",
+    }
+}
+
+priv fn image_build_job_snapshot(states: std.sync.Shared<std.sync.Mutex<Map<str, ImageBuildJob>>>, device_id: str) -> ImageBuildJob {
+    std.sync.Shared.with_mutex<Map<str, ImageBuildJob>, ImageBuildJob>(states, |mut map: Map<str, ImageBuildJob>| -> ImageBuildJob {
+        let job = match map.remove(device_id.clone()) {
+            .Some(existing) => existing,
+            .None => empty_image_build_job(),
+        }
+        let snapshot = ImageBuildJob {
             active: job.active,
             cancelled: job.cancelled,
             pid: job.pid,
@@ -325,6 +332,8 @@ priv fn image_build_job_snapshot(state: std.sync.Shared<std.sync.Mutex<ImageBuil
             response_path: job.response_path.clone(),
             status_path: job.status_path.clone(),
         }
+        map.insert(device_id.clone(), move job)
+        snapshot
     })
 }
 
@@ -334,10 +343,7 @@ priv fn cleanup_image_build_files(job: ImageBuildJob) needs { std.sys.Fs } {
     let _ = remove_file_opt(job.status_path)
 }
 
-priv fn handle_image_build_start(state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if mcp_endpoint() is .None {
-        return with_cors(json_error(400, "Image builds require a live Wincontainer connection"))
-    }
+priv fn handle_image_build_start(states: std.sync.Shared<std.sync.Mutex<Map<str, ImageBuildJob>>>, device: DeviceContext, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let body = match json_body(req) {
         .Some(value) => value,
         .None => return with_cors(json_error(400, "The image build request body must be JSON")),
@@ -350,7 +356,7 @@ priv fn handle_image_build_start(state: std.sync.Shared<std.sync.Mutex<ImageBuil
     if context_path.is_empty() {
         return with_cors(json_error(400, "Choose a Build Context."))
     }
-    let existing = image_build_job_snapshot(state)
+    let existing = image_build_job_snapshot(states, device.id)
     if existing.active {
         return with_cors(json_error(409, "A build is already running."))
     }
@@ -410,13 +416,24 @@ priv fn handle_image_build_start(state: std.sync.Shared<std.sync.Mutex<ImageBuil
     std.sys.arg(mut build_cmd, "-File")
     std.sys.arg(mut build_cmd, worker_script_path)
     std.sys.arg(mut build_cmd, "-BaseUrl")
-    std.sys.arg(mut build_cmd, rest_base())
+    std.sys.arg(mut build_cmd, device.rest_base_url)
     std.sys.arg(mut build_cmd, "-RequestPath")
     std.sys.arg(mut build_cmd, request_path)
     std.sys.arg(mut build_cmd, "-ResponsePath")
     std.sys.arg(mut build_cmd, response_path)
     std.sys.arg(mut build_cmd, "-StatusPath")
     std.sys.arg(mut build_cmd, status_path)
+    if !device.token.is_empty() {
+        std.sys.arg(mut build_cmd, "-Token")
+        std.sys.arg(mut build_cmd, device.token)
+    }
+    match device.host_header {
+        .Some(host_value) => {
+            std.sys.arg(mut build_cmd, "-HostHeader")
+            std.sys.arg(mut build_cmd, host_value)
+        },
+        .None => (),
+    }
     let worker_log = std.path.join(job_dir, "worker.log")
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -439,7 +456,12 @@ priv fn handle_image_build_start(state: std.sync.Shared<std.sync.Mutex<ImageBuil
             child_pid
         },
     }
-    std.sync.Shared.with_mutex<ImageBuildJob, ()>(state, |mut job: ImageBuildJob| -> () {
+    let device_id = device.id.clone()
+    std.sync.Shared.with_mutex<Map<str, ImageBuildJob>, ()>(states, |mut map: Map<str, ImageBuildJob>| -> () {
+        let job = match map.remove(device_id.clone()) {
+            .Some(existing_job) => existing_job,
+            .None => empty_image_build_job(),
+        }
         job.active = true
         job.cancelled = false
         job.pid = pid
@@ -448,6 +470,7 @@ priv fn handle_image_build_start(state: std.sync.Shared<std.sync.Mutex<ImageBuil
         job.request_path = request_path.clone()
         job.response_path = response_path.clone()
         job.status_path = status_path.clone()
+        map.insert(device_id.clone(), move job)
     })
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("started", jbool(true))
@@ -455,8 +478,8 @@ priv fn handle_image_build_start(state: std.sync.Shared<std.sync.Mutex<ImageBuil
     with_cors(http.Response.json(200, ob.finish()))
 }
 
-priv fn handle_image_build_status(state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>>) -> http.Response needs { std.sys.Fs } {
-    let job = image_build_job_snapshot(state)
+priv fn handle_image_build_status(states: std.sync.Shared<std.sync.Mutex<Map<str, ImageBuildJob>>>, device: DeviceContext) -> http.Response needs { std.sys.Fs } {
+    let job = image_build_job_snapshot(states, device.id)
     if !job.active {
         let ob: std.json.ObjectBuilder = std.json.object()
         ob.push("running", jbool(false))
@@ -474,10 +497,17 @@ priv fn handle_image_build_status(state: std.sync.Shared<std.sync.Mutex<ImageBui
         .Some(status_text) => {
             let code = std.num.parse_u64(status_text.trim()) ?? 0
             let body = read_text_opt(job.response_path) ?? ""
-            std.sync.Shared.with_mutex<ImageBuildJob, ()>(state, |mut running: ImageBuildJob| -> () {
-                running.active = false
-                running.cancelled = false
-                running.pid = 0u32
+            let device_id = device.id.clone()
+            std.sync.Shared.with_mutex<Map<str, ImageBuildJob>, ()>(states, |mut map: Map<str, ImageBuildJob>| -> () {
+                match map.remove(device_id.clone()) {
+                    .Some(running) => {
+                        running.active = false
+                        running.cancelled = false
+                        running.pid = 0u32
+                        map.insert(device_id.clone(), move running)
+                    },
+                    .None => (),
+                }
             })
             cleanup_image_build_files(job)
             let ob: std.json.ObjectBuilder = std.json.object()
@@ -490,8 +520,8 @@ priv fn handle_image_build_status(state: std.sync.Shared<std.sync.Mutex<ImageBui
     }
 }
 
-priv fn handle_image_build_cancel(state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>>) -> http.Response needs { std.sys.Fs, std.sys.Process } {
-    let job = image_build_job_snapshot(state)
+priv fn handle_image_build_cancel(states: std.sync.Shared<std.sync.Mutex<Map<str, ImageBuildJob>>>, device: DeviceContext) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    let job = image_build_job_snapshot(states, device.id)
     if !job.active {
         let ob: std.json.ObjectBuilder = std.json.object()
         ob.push("cancelled", jbool(false))
@@ -499,10 +529,17 @@ priv fn handle_image_build_cancel(state: std.sync.Shared<std.sync.Mutex<ImageBui
     }
     stdout_kill_pid(job.pid)
     stdout_kill_wslc_builds()
-    std.sync.Shared.with_mutex<ImageBuildJob, ()>(state, |mut running: ImageBuildJob| -> () {
-        running.active = false
-        running.cancelled = true
-        running.pid = 0u32
+    let device_id = device.id.clone()
+    std.sync.Shared.with_mutex<Map<str, ImageBuildJob>, ()>(states, |mut map: Map<str, ImageBuildJob>| -> () {
+        match map.remove(device_id.clone()) {
+            .Some(running) => {
+                running.active = false
+                running.cancelled = true
+                running.pid = 0u32
+                map.insert(device_id.clone(), move running)
+            },
+            .None => (),
+        }
     })
     cleanup_image_build_files(job)
     let ob: std.json.ObjectBuilder = std.json.object()
@@ -748,7 +785,7 @@ priv fn recreate_result_entry(name: str, id: str, success: bool, message: str) -
     ob.finish()
 }
 
-priv fn handle_images_recreate(req: http.Request) -> http.Response needs { http.Client, std.sys.Env, std.sys.Fs } {
+priv fn handle_images_recreate(device: DeviceContext, req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client, std.sys.Env, std.sys.Fs } {
     let body_value = match json_body(req) {
         .Some(value) => value,
         .None => return with_cors(json_error(400, "The recreate request body must be JSON")),
@@ -757,7 +794,7 @@ priv fn handle_images_recreate(req: http.Request) -> http.Response needs { http.
     if full_tag.is_empty() {
         return with_cors(json_error(400, "An image tag is required"))
     }
-    let containers_text = match rest_get("/api/containers") {
+    let containers_text = match rest_get(device, "/api/containers") {
         .Some(response) => {
             if response.status >= 300 {
                 return with_cors(json_error(response.status, compose_error_text(response)))
@@ -787,7 +824,7 @@ priv fn handle_images_recreate(req: http.Request) -> http.Response needs { http.
         let inspect_env: Vec<str> = Vec.new()
         let inspect_command: str = ""
         let inspect_entrypoint: str = ""
-        match rest_get("/api/containers/${id_seg}/inspect") {
+        match rest_get(device, "/api/containers/${id_seg}/inspect") {
             .Some(response) => {
                 if response.status < 300 {
                     match rest_output_json(response) {
@@ -848,9 +885,9 @@ priv fn handle_images_recreate(req: http.Request) -> http.Response needs { http.
         }
         if inspect_volumes.is_empty() { inspect_volumes = saved_volumes }
         if is_up_or_running(field_str(row, "Status")) {
-            let _ = rest_post("/api/containers/${id_seg}/stop", "{}")
+            let _ = rest_post(device, "/api/containers/${id_seg}/stop", "{}")
         }
-        let remove_response = rest_delete("/api/containers/${id_seg}")
+        let remove_response = rest_delete(device, "/api/containers/${id_seg}")
         match remove_response {
             .None => {
                 failed += 1
@@ -875,7 +912,7 @@ priv fn handle_images_recreate(req: http.Request) -> http.Response needs { http.
         run_payload.push("entrypoint", if entrypoint.is_empty() { .Null } else { jstr(entrypoint) })
         run_payload.push("command", if command.is_empty() { .Null } else { jstr(command) })
         run_payload.push("allowLocalNetworkAccess", jbool(allow_lan))
-        match rest_post("/api/containers/run", run_payload.finish().encode()) {
+        match rest_post(device, "/api/containers/run", run_payload.finish().encode()) {
             .Some(response) => {
                 let output = match rest_json(response) {
                     .Some(root) => field_str(root, "output"),

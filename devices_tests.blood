@@ -1,0 +1,77 @@
+namespace wincontainer_console
+
+test "local device identity is immutable and named This PC" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("WINCONTAINER_API_URL")
+        std.sys.Env.Test.unset("WINCONTAINER_MCP_URL")
+        std.sys.Env.Test.unset("WINCONTAINERS_SERVICE_TOKEN")
+        std.sys.Env.Test.unset("WINCONTAINER_HOST_HEADER")
+        let device = resolve_local_device()
+        assert device.id == "local"
+        assert device.display_name == "This PC"
+        assert device.is_local
+    }
+}
+
+test "local device rest base prefers WINCONTAINER_API_URL over MCP URL" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("WINCONTAINER_API_URL", "http://api.example.test:6200/")
+        std.sys.Env.Test.set("WINCONTAINER_MCP_URL", "http://mcp.example.test:7000/mcp")
+        let device = resolve_local_device()
+        assert device.rest_base_url == "http://api.example.test:6200"
+        assert device.mcp_endpoint == .Some("http://mcp.example.test:7000/mcp")
+    }
+}
+
+test "local device rest base derives from MCP URL when API URL is absent" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("WINCONTAINER_API_URL")
+        std.sys.Env.Test.set("WINCONTAINER_MCP_URL", "http://127.0.0.1:6123/mcp")
+        let device = resolve_local_device()
+        assert device.rest_base_url == "http://127.0.0.1:6123"
+        assert device.mcp_endpoint == .Some("http://127.0.0.1:6123/mcp")
+    }
+}
+
+test "local device rest base defaults to the loopback Wincontainer API" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("WINCONTAINER_API_URL")
+        std.sys.Env.Test.unset("WINCONTAINER_MCP_URL")
+        let device = resolve_local_device()
+        assert device.rest_base_url == "http://127.0.0.1:5123"
+        assert device.mcp_endpoint == .None
+    }
+}
+
+test "local device preserves service token and forwarded host header" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("WINCONTAINERS_SERVICE_TOKEN", "secret-token")
+        std.sys.Env.Test.set("WINCONTAINER_HOST_HEADER", "wincontainer.local")
+        let device = resolve_local_device()
+        assert device.token == "secret-token"
+        assert device.host_header == .Some("wincontainer.local")
+    }
+}
+
+test "device header must name a known device" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("WINCONTAINER_API_URL")
+        std.sys.Env.Test.unset("WINCONTAINER_MCP_URL")
+        match resolve_device_id(.None) {
+            .Err(.Missing) => (),
+            _ => assert false,
+        }
+        match resolve_device_id(.Some("   ")) {
+            .Err(.Missing) => (),
+            _ => assert false,
+        }
+        match resolve_device_id(.Some("remote-unknown")) {
+            .Err(.Unknown { id }) => assert id == "remote-unknown",
+            _ => assert false,
+        }
+        let local: Result<DeviceContext, DeviceResolutionError> = resolve_device_id(.Some("local"))
+        let device = local.ok() ?? resolve_local_device()
+        assert device.id == "local"
+        assert device.display_name == "This PC"
+    }
+}

@@ -93,17 +93,15 @@ test "compose operations map to REST paths" {
     assert compose_operation_path("bogus") == .None
 }
 
-test "fixture snapshot returns the expected inventory" {
-    provide { std.sys.Clock.Fixed } {
-        let res = handle_snapshot()
-        assert res.status == 200
-        assert res.content_type == "application/json"
-        let body = match res.body {
-            http.Body.Text(text) => text,
-            _ => "",
-        }
-        let parsed = std.json.Value.parse(body) ?? .Null
-        assert (parsed.get("healthy") ?? .Null).as_bool() == .Some(true)
-        assert (parsed.get("adapter") ?? .Null).as_str() == .Some("fixture")
+test "unavailable Wincontainer errors are structured 502 responses" {
+    let res = wincontainer_unavailable()
+    assert res.status == 502
+    assert res.content_type == "application/json"
+    let body = match res.body {
+        http.Body.Text(text) => text,
+        _ => "",
     }
+    let parsed = std.json.Value.parse(body) ?? .Null
+    assert (parsed.get("code") ?? .Null).as_str() == .Some("wincontainer-not-running")
+    assert (parsed.get("error") ?? .Null).as_str() == .Some("Wincontainer is not running or could not be reached")
 }

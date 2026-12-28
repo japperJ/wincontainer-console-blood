@@ -5,18 +5,19 @@ A Blood implementation of the Wincontainer Console server, maintained separately
 ## Status
 
 Implemented:
-- Fixture adapter: `/healthz`, `/api/snapshot`, `/api/inspect`, `/api/logs`, `/api/exec`, `/api/action`, `/api/templates` (empty fixture), `/api/diagnostics`, and the static frontend
-- Stateful Streamable HTTP MCP relay (`WINCONTAINER_MCP_URL`) with server-side `Mcp-Session-Id`, SSE parsing, NDJSON list normalization, and live inspect/logs/exec/action calls
+- **Explicit Local Device**: every device-scoped browser API route requires `X-Wincontainer-Device` and resolves the device per request (missing gives a structured `400 device-required`, unknown gives `404 device-unknown`). The only device is the immutable Local Device `local`, displayed as `This PC`.
+- Device-independent routes work without the header: static assets, `/healthz`, `/api/devices`, `/api/devices/active`, and the device management placeholder routes (`/api/devices/{id}`, `/api/devices/{id}/test`).
+- Stateful Streamable HTTP MCP relay (`WINCONTAINER_MCP_URL`) with server-side per-device, lazily initialized `Mcp-Session-Id` sessions, SSE parsing, NDJSON list normalization, and live inspect/logs/exec/action calls
+- REST base URL precedence: `WINCONTAINER_API_URL`, otherwise derived from `WINCONTAINER_MCP_URL` (with `/mcp` removed), default `http://127.0.0.1:5123`. `WINCONTAINERS_SERVICE_TOKEN` and custom Host forwarding are preserved.
+- Structured connection errors (for example `502 wincontainer-not-running`) with no automatic fixture fallback. The web UI shows an explicit offline alert naming the active device and a Retry action.
 - Live container/image/network/volume normalization for the existing frontend
 - **Stacks / Compose Projects**: `/api/stacks`, `/api/stacks/review`, `/api/stacks/apply`, `/api/stacks/import` bridged to Wincontainer's REST API (`/api/compose/projects*`), with a Stacks page in the web UI for listing saved projects, pasting a Compose YAML to import, requesting the redacted Compatibility Review, and applying Up / Restart / Stop / Down / Remove with the single-use review token
 - **Containers and Images tabs** mirror the Wincontainer `.exe`: grouped container list with start/stop/remove actions, LAN access, and Logs/Inspect/Shell/Files detail tabs; image list with in-use indicators, inspect, delete, update/pull with container recreation, and Build from Dockerfile with masked build arguments, output, and cancellation
-- REST base URL comes from `WINCONTAINER_API_URL`, otherwise derived from `WINCONTAINER_MCP_URL` (default `http://127.0.0.1:5123`)
 
 Still pending:
 - Live template catalog fetch and Compose parsing (`/api/templates`)
-- Diagnostics REST probes against the Wincontainer REST service
+- Remote Device transport, management, and routing (placeholder management routes return structured `503 console-gateway-unavailable`)
 - Embedding the `web/` assets into the compiled binary
-- Route-level tests for every API handler
 
 ## Run
 
@@ -49,7 +50,7 @@ $env:WINCONTAINERS_SERVICE_TOKEN = "..." # optional, only when the service requi
 .\console.exe
 ```
 
-Without `WINCONTAINER_MCP_URL`, the server uses seeded fixture data and does not modify a runtime. `PORT` overrides the default `8080`; `WINCONTAINER_CONSOLE_WEB` overrides the `web` asset directory.
+Without `WINCONTAINER_MCP_URL`, the server talks directly to Wincontainer's REST API at `WINCONTAINER_API_URL` (default `http://127.0.0.1:5123`). If the Local Device cannot be reached, the API returns a structured connection error and the UI shows an offline banner with Retry; no fixture data is served. `PORT` overrides the default `8080`; `WINCONTAINER_CONSOLE_WEB` overrides the `web` asset directory.
 
 ## Run in Wincontainer
 
@@ -77,7 +78,7 @@ run_container(
 )
 ```
 
-Open `http://localhost:8096` for the live console. The relay must stay running while the container is in live mode; without the env vars the container falls back to fixture mode.
+Open `http://localhost:8096` for the live console. The relay must stay running while the container is in live mode; without a reachable runtime the consolidated device-scoped API reports a structured `502 wincontainer-not-running` error and the UI shows the offline/Retry state.
 
 ## Companion Agent (.NET 10 host)
 

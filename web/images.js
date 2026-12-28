@@ -10,6 +10,7 @@
   const im = {
     images: [],
     loaded: false,
+    error: null,
     refreshInFlight: false,
     busy: false,
     pollTimer: null,
@@ -30,23 +31,8 @@
   const folder = { path: '', parent: null, dirs: [], token: 0, loading: false };
 
   function imApi(url, options) {
-    const opts = options || {};
     const base = (typeof API_BASE !== 'undefined') ? API_BASE : '';
-    return fetch(base + url, {
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-      ...opts,
-    }).then(async (res) => {
-      let data = null;
-      try { data = await res.json(); } catch (e) { data = null; }
-      if (!res.ok) {
-        const message = (data && (data.error || data.message)) || `Request failed (HTTP ${res.status})`;
-        const err = new Error(message);
-        err.status = res.status;
-        err.data = data;
-        throw err;
-      }
-      return data || {};
-    });
+    return fetchJson(base + url, options || {});
   }
 
   function outputOf(data) {
@@ -91,6 +77,7 @@
   function mergeImages(list) {
     im.images = (Array.isArray(list) ? list : []).map(normalizeImage);
     im.loaded = true;
+    im.error = null;
   }
 
   async function loadImages(quiet) {
@@ -110,8 +97,13 @@
       renderList();
       renderDetailHeader();
     } catch (e) {
-      if (!quiet) setStatus(countStatus());
-      if (!quiet) toast(e.message, 'error');
+      im.error = e.message;
+      im.loaded = true;
+      if (isOfflineError(e) || (typeof state !== 'undefined' && state.offline)) im.images = [];
+      setStatus(im.images.length ? countStatus() : 'Unavailable');
+      renderList();
+      renderDetailHeader();
+      if (!quiet && !isOfflineError(e)) toast(e.message, 'error');
     } finally {
       im.refreshInFlight = false;
     }
@@ -138,7 +130,10 @@
     const list = document.getElementById('im-list');
     if (!list) return;
     if (!im.images.length) {
-      list.innerHTML = `<div class="im-empty">${im.loaded ? 'No images found.' : 'Loading images...'}</div>`;
+      let message = im.loaded ? 'No images found.' : 'Loading images...';
+      if (typeof state !== 'undefined' && state.offline) message = emptyStateText('No images found.');
+      else if (im.error) message = `Images unavailable: ${im.error}`;
+      list.innerHTML = `<div class="im-empty">${esc(message)}</div>`;
     } else {
       list.innerHTML = im.images.map((img) => {
         const dot = img.InUse
@@ -882,7 +877,6 @@
     });
 
     window.renderImagesTab = () => {
-      if (!im.loaded) return;
       renderList();
       if (im.detail.open) renderDetail();
     };
