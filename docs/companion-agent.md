@@ -8,15 +8,23 @@ The Companion Agent is the .NET 10 C# host for the LAN-facing side of Wincontain
   - `src/WincontainerConsole.Core` — protocol constants, DTOs, DPAPI helper, and SPKI fingerprint helper.
   - `src/WincontainerConsole.App` — console executable `wincontainer-console-host.exe`. Agent mode, Console Gateway mode, settings, identity/registry stores, HTTPS/HTTP hosts, authenticated upstream proxy, and CLI live here.
   - `tests/WincontainerConsole.Tests` — black-box process/HTTP/CLI integration tests (xUnit). Tests launch the real executable on ephemeral loopback ports with temporary state.
-- The Blood package in the repository root remains the existing console implementation and is unchanged by the host work.
+- The Blood package in the repository root remains the Console server implementation. Host packaging and installation do not modify Wincontainer.
 
-The host targets `net10.0-windows` with RID `win-x64` and is configured for self-contained single-file publishing:
+The host targets `net10.0-windows` with RID `win-x64` and is configured for self-contained single-file publishing. The release script publishes the single artifact used by both Agent and Gateway modes:
 
 ```powershell
 dotnet build WincontainerConsole.slnx
 dotnet test WincontainerConsole.slnx
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish-release.ps1
+```
+
+`scripts\publish-release.ps1` clears its output directory, publishes to `publish\win-x64` by default, and verifies the directory contains exactly one `wincontainer-console-host.exe`. It supports `-OutputDirectory` and `-DryRun`; the equivalent direct publish is:
+
+```powershell
 dotnet publish src/WincontainerConsole.App/WincontainerConsole.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -o publish/win-x64
 ```
+
+Installation scripts create non-elevated per-user sign-in tasks and the explicit firewall rule; see [operator-guide.md](operator-guide.md).
 
 ## CLI contract
 
@@ -310,16 +318,18 @@ The Blood Console backend (`wincontainer_console.main`) resolves the device cont
 - All device-scoped views (overview/snapshot, containers and actions/inspect/logs/exec/access, images, templates, stacks, diagnostics, health/version through diagnostics) accept the same device context. Local-only operations (image build, recreate, filesystem browsing, access-info, runtime stats) return structured `403 device-local-only` for Remote Devices without calling the Gateway.
 - Device management routes (`GET /api/devices`, `PUT /api/devices/active`, `POST /api/devices`, `PUT/DELETE /api/devices/{id}`, `POST /api/devices/{id}/test`) are forwarded to the Gateway's management API, preserving structured JSON bodies and status codes (including `device-offline`, `device-not-found`, `identity-changed`, `local-device-immutable`, `pairing-revoked`, and `incompatible-companion`).
 - The Console resolves the Gateway URL from `WINCONTAINER_GATEWAY_URL` (alias `WINCONTAINER_CONSOLE_GATEWAY_URL`), otherwise from `WINCONTAINER_GATEWAY_BIND`/`WINCONTAINER_GATEWAY_PORT` (default `http://127.0.0.1:5444`). If the Gateway is unreachable, Remote Device calls and device management return structured `503 console-gateway-unavailable`; Local Device operations continue to work.
+- The Console server binds loopback `127.0.0.1` by default. `WINCONTAINER_CONSOLE_BIND` accepts an IPv4 literal override, but a non-loopback value logs a clear warning that the Console has no built-in authentication and must not be exposed to untrusted networks; an invalid value warns and keeps loopback. The Console Gateway never accepts a non-loopback bind (exit `2`).
 - Per-device MCP relay state (MCP session id and JSON-RPC request-id sequence) is created lazily, kept independently per device, never shared between devices, and evicted when that device is removed through Console management. Existing tool names and result normalization are unchanged.
 - `/api/diagnostics` identifies the requested device, resolved device identity, and connection state without exposing tokens, credentials, host internals, or TLS pins (`401 pairing-revoked` is reported as a state, not a secret).
 - Fixture Mode (`WINCONTAINER_CONSOLE_FIXTURES=1`) runs entirely in-process and makes no Gateway or Wincontainer calls.
 
-## Extension seams for later tickets (#6–#8, #14)
+## Implementation seams and packaging (#6–#8, #14)
 
-- **Shared artifact and solution**: Agent and Gateway modes share the same `WincontainerConsole.App` executable and protocol DTOs/constants in `WincontainerConsole.Core` (`AgentProtocol`, `GatewayProtocol`). CLI dispatch in `CliApplication` handles `agent` and `gateway`.
+- **Shared artifact and solution**: Agent and Gateway modes share the same `WincontainerConsole.App` executable and protocol DTOs/constants in `WincontainerConsole.Core` (`AgentProtocol`, `GatewayProtocol`). CLI dispatch in `CliApplication` handles `agent` and `gateway`. `scripts\publish-release.ps1` verifies the published `win-x64` single-file output contains exactly `wincontainer-console-host.exe`.
 - **Settings**: `AgentSettings.Resolve` and `GatewaySettings.Resolve` both use CLI > env > config > default precedence with validation-to-exit-2 behavior.
 - **Identity and pairing**: `AgentIdentityStore` owns key/certificate/state lifecycle (`LoadOrCreate`, `RenewCertificate`, `Reset`). `AgentStateStore` owns the locked, atomic `state.json` schema, and `AgentPairingService` owns code issuance/consumption and unpair. `Reset` clears pairing state; renewal preserves it.
 - **HTTP host and proxy**: `AgentHost` owns the Kestrel HTTPS listener, routes `/agent/health`, `/agent/pair`, and the rest of the surface, and enforces the Bearer token gate (`AgentTokenAuthenticator`) for `/api/*`, `/mcp`, and other `/agent/*` paths. `AgentRoutes` defines the allowed path surface, and `AgentProxy` owns request target validation, header/token stripping, Host rewriting, and incremental response streaming. Keep `/agent/health` unauthenticated and minimal. Preserve `AgentPortInUseException` and exit-code mapping.
 - **Gateway**: `GatewayHost` owns loopback Kestrel startup, management routes, and the data-plane middleware; `GatewayDataPlane` owns `/d/{deviceId}/api/...` and `/d/{deviceId}/mcp` forwarding, per-request pinned TLS, Bearer injection, streaming, and failure mapping; `GatewaySettings` owns configuration; `DeviceRegistryStore` owns ACL-protected, locked, atomic `registry.json` persistence and DPAPI-protected tokens; `GatewayDeviceService` owns pairing/active/edit/delete/test behavior; `GatewayPinnedTls` and `GatewayProbeService` own full-pin TLS, short-fingerprint confirmation, and 3 s probing.
 - **Status**: `AgentStatusService` is the single place that assembles status JSON; `paired` reflects the persisted active Device Token hash. Keep the six-field redacted shape/extensions documented.
-- **Testing**: black-box tests use `TestSupport.cs` and `GatewayTestSupport.cs` (`AgentProcess`/`GatewayProcess`, `RunCliAsync`, `StubHttpServer`/`StubCompanionServer`, ephemeral ports, and `.test-tmp/` temp state) and `StubUpstreamServer` for controllable loopback upstream responses and streaming. Keep tests on public process/HTTP/CLI seams and avoid admin/firewall changes.
+- **Packaging and installation**: `scripts\install-common.ps1` shares per-user task registration, dry-run task XML/runner generation, SYSTEM/`S-1-5-18` rejection, installed-process/task replacement, and state-preserving behavior between `scripts\install-agent.ps1` and `scripts\install-gateway.ps1`. Both run under the current interactive account with `InteractiveToken` and `LeastPrivilege`, never elevate, and never change firewall rules. `scripts\install-firewall.ps1` owns the explicit firewall step: dry-run JSON, strict rule-name and `-ConsoleIp` IPv4 validation, `Private` profile TCP `5443` scoped to `LocalSubnet` or the Console IP, and a firewall-only `Start-Process -Verb RunAs` helper when not already elevated.
+- **Testing**: black-box tests use `TestSupport.cs` and `GatewayTestSupport.cs` (`AgentProcess`/`GatewayProcess`, `RunCliAsync`, `StubHttpServer`/`StubCompanionServer`, ephemeral ports, and `.test-tmp/` temp state) and `StubUpstreamServer` for controllable loopback upstream responses and streaming. `tests\packaging-checks.ps1` validates publish, installer dry-runs, runner/task XML, firewall dry-run/static behavior, and the published executable's `agent status` and Gateway `/api/devices` without registering real tasks, changing real firewall rules, or triggering UAC. Keep tests on public process/HTTP/CLI seams and avoid admin/firewall changes. The full operating runbook, manual UAC smoke check, and limitations are in [operator-guide.md](operator-guide.md).

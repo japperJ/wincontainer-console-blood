@@ -456,12 +456,50 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     }
 }
 
+fn parse_ipv4(text: str) -> Option<u32> {
+    let parts = text.trim().split(".")
+    if parts.len() != 4 { return .None }
+    let a = std.num.parse_u64(parts[0]) ?? 256
+    let b = std.num.parse_u64(parts[1]) ?? 256
+    let c = std.num.parse_u64(parts[2]) ?? 256
+    let d = std.num.parse_u64(parts[3]) ?? 256
+    if a > 255 || b > 255 || c > 255 || d > 255 { return .None }
+    return .Some(((a << 24) | (b << 16) | (c << 8) | d).to_u32())
+}
+
+fn is_loopback_ipv4(addr: u32) -> bool {
+    return (addr >> 24) == 127
+}
+
+fn format_ipv4(addr: u32) -> str {
+    let a = (addr >> 24) & 255
+    let b = (addr >> 16) & 255
+    let c = (addr >> 8) & 255
+    let d = addr & 255
+    return "${a}.${b}.${c}.${d}"
+}
+
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), ConsoleApp } {
         let port_text = std.sys.Env.var("PORT") ?? "8080"
         let port = std.num.parse_u64(port_text) ?? 8080
         let port16 = std.num.clamp<u64>(port, 1, 65535).to_u16()
-        std.sys.Stdio.eprintln("wincontainer console listening on :${port16}")
-        http.serve_with(port16, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+        let bind_text = (std.sys.Env.var("WINCONTAINER_CONSOLE_BIND") ?? "").trim()
+        let bind_addr: u32 = http.LOOPBACK
+        if !bind_text.is_empty() {
+            match parse_ipv4(bind_text) {
+                .Some(addr) => {
+                    bind_addr = addr
+                    if !is_loopback_ipv4(addr) {
+                        std.sys.Stdio.eprintln("WARNING: WINCONTAINER_CONSOLE_BIND=${format_ipv4(addr)} exposes the Console beyond loopback. The Console has no built-in authentication and must not be exposed to untrusted networks.")
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("WARNING: WINCONTAINER_CONSOLE_BIND '${bind_text}' is not a valid IPv4 address; keeping loopback 127.0.0.1.")
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("wincontainer console listening on ${format_ipv4(bind_addr)}:${port16}")
+        http.serve_with(port16, http.ServeOptions { addr: bind_addr }, { _ => .Continue })?
     }
 }

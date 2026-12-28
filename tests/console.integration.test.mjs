@@ -1,5 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import { buildConsole, startConsole, apiRequest, getFreePort, repoRoot } from './support.mjs';
 import { startFakeWincontainer } from './fake-wincontainer.mjs';
 import { startFakeGateway } from './fake-gateway.mjs';
@@ -1229,6 +1230,50 @@ test('Fixture Mode stays off unless WINCONTAINER_CONSOLE_FIXTURES is exactly 1',
       await consoleServer.stop();
       await stub.stop();
     }
+  }
+});
+
+function canTcpConnect(host, port, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      resolve(false);
+    }, timeoutMs);
+    socket.once('connect', () => {
+      clearTimeout(timer);
+      socket.end();
+      resolve(true);
+    });
+    socket.once('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+}
+
+test('Console binds loopback by default and warns when WINCONTAINER_CONSOLE_BIND overrides it', async () => {
+  const defaultServer = await startConsole();
+  try {
+    assert.match(defaultServer.output(), new RegExp(`wincontainer console listening on 127\\.0\\.0\\.1:${defaultServer.port}`));
+    assert.doesNotMatch(defaultServer.output(), /no built-in authentication/i);
+    assert.equal(await canTcpConnect('127.0.0.1', defaultServer.port), true);
+    assert.equal(await canTcpConnect('127.0.0.2', defaultServer.port), false, 'default bind must not listen on non-loopback addresses');
+    const health = await apiRequest(defaultServer.baseUrl, '/healthz', { device: null });
+    assert.equal(health.status, 200);
+  } finally {
+    await defaultServer.stop();
+  }
+
+  const overrideServer = await startConsole({ WINCONTAINER_CONSOLE_BIND: '0.0.0.0' });
+  try {
+    assert.match(overrideServer.output(), new RegExp(`wincontainer console listening on 0\\.0\\.0\\.0:${overrideServer.port}`));
+    assert.match(overrideServer.output(), /WARNING:.*no built-in authentication.*must not be exposed/i);
+    assert.equal(await canTcpConnect('127.0.0.2', overrideServer.port), true, 'explicit bind override must use the requested address');
+    const health = await apiRequest(overrideServer.baseUrl, '/healthz', { device: null });
+    assert.equal(health.status, 200);
+  } finally {
+    await overrideServer.stop();
   }
 });
 
