@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -47,8 +48,53 @@ internal sealed class AgentHost
         });
 
         var app = builder.Build();
+        var authenticator = new AgentTokenAuthenticator(_settings.StateDirectory);
+        app.Use(async (context, next) =>
+        {
+            if (RequiresAuthentication(context.Request) && !authenticator.IsAuthorized(context.Request))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                context.Response.Headers["WWW-Authenticate"] = "Bearer";
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(
+                    JsonSerializer.Serialize(
+                        new AgentError("Authentication is required.", "unauthorized"),
+                        PairJsonOptions),
+                    context.RequestAborted);
+                return;
+            }
+
+            await next(context);
+        });
+
         app.MapGet(AgentProtocol.HealthPath, () =>
             Results.Json(new AgentHealth(AgentProtocol.ProductName, AgentProtocol.ProtocolVersion)));
+
+        app.MapPost(AgentProtocol.PairPath, async (HttpContext context) =>
+        {
+            AgentPairRequest? request;
+            try
+            {
+                request = await JsonSerializer.DeserializeAsync<AgentPairRequest>(
+                    context.Request.Body,
+                    PairJsonOptions,
+                    context.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(
+                    new AgentError("Invalid pairing request.", "invalid-request"),
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+
+            var pairingResult = AgentPairingService.TryPair(_settings.StateDirectory, request?.PairingCode);
+            if (pairingResult.Response is not null)
+            {
+                return Results.Json(pairingResult.Response, statusCode: pairingResult.StatusCode);
+            }
+
+            return Results.Json(pairingResult.Error, statusCode: pairingResult.StatusCode);
+        });
 
         try
         {
@@ -73,6 +119,25 @@ internal sealed class AgentHost
         {
             await app.DisposeAsync();
         }
+    }
+
+    private static readonly JsonSerializerOptions PairJsonOptions = new(JsonSerializerDefaults.Web);
+
+    private static bool RequiresAuthentication(HttpRequest request)
+    {
+        var path = request.Path;
+        var isHealth = HttpMethods.IsGet(request.Method) &&
+            path.Equals(AgentProtocol.HealthPath, StringComparison.OrdinalIgnoreCase);
+        var isPair = HttpMethods.IsPost(request.Method) &&
+            path.Equals(AgentProtocol.PairPath, StringComparison.OrdinalIgnoreCase);
+        if (isHealth || isPair)
+        {
+            return false;
+        }
+
+        return path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWithSegments("/mcp", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWithSegments("/agent", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsAddressInUse(Exception exception)

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using WincontainerConsole.Agent;
+using WincontainerConsole.Core;
 
 namespace WincontainerConsole;
 
@@ -9,6 +10,8 @@ internal static class CliApplication
     private const string Usage =
         "Usage: wincontainer-console-host agent [run] [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
         "       wincontainer-console-host agent status [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
+        "       wincontainer-console-host agent pair [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
+        "       wincontainer-console-host agent unpair [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
         "       wincontainer-console-host agent renew-cert [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
         "       wincontainer-console-host agent reset [--state-dir <path>] [--port <port>] [--upstream <url>]";
 
@@ -27,7 +30,7 @@ internal static class CliApplication
             command = args[index++];
         }
 
-        if (command is not ("run" or "status" or "renew-cert" or "reset"))
+        if (command is not ("run" or "status" or "pair" or "unpair" or "renew-cert" or "reset"))
         {
             Console.Error.WriteLine($"Unknown agent command '{command}'.");
             Console.Error.WriteLine(Usage);
@@ -75,11 +78,28 @@ internal static class CliApplication
             return 2;
         }
 
-        if (command is "status" or "renew-cert" or "reset")
+        if (command is "status" or "pair" or "unpair" or "renew-cert" or "reset")
         {
             try
             {
-                if (command == "renew-cert")
+                if (command == "pair")
+                {
+                    using var identity = new AgentIdentityStore(settings.StateDirectory).LoadOrCreate();
+                    var ticket = AgentPairingService.IssuePairingCode(settings.StateDirectory, settings.ListenPort);
+                    var pairing = new PairingOutput(
+                        ticket.PairingCode,
+                        ticket.LanUrl,
+                        SpkiFingerprint.ComputeShortGrouped(identity.Certificate));
+                    Console.Out.WriteLine(JsonSerializer.Serialize(pairing, StatusJsonOptions));
+                    return 0;
+                }
+
+                if (command == "unpair")
+                {
+                    using var identity = new AgentIdentityStore(settings.StateDirectory).LoadOrCreate();
+                    AgentPairingService.Unpair(settings.StateDirectory);
+                }
+                else if (command == "renew-cert")
                 {
                     using var renewed = new AgentIdentityStore(settings.StateDirectory).RenewCertificate();
                 }
@@ -130,4 +150,6 @@ internal static class CliApplication
     }
 
     private static readonly JsonSerializerOptions StatusJsonOptions = new(JsonSerializerDefaults.Web);
+
+    private sealed record PairingOutput(string PairingCode, string LanUrl, string Fingerprint);
 }
