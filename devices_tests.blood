@@ -65,13 +65,59 @@ test "device header must name a known device" {
             .Err(.Missing) => (),
             _ => assert false,
         }
-        match resolve_device_id(.Some("remote-unknown")) {
-            .Err(.Unknown { id }) => assert id == "remote-unknown",
+        match resolve_device_id(.Some("remote-laptop")) {
+            .Ok(device) => {
+                assert !device.is_local
+                assert device.id == "remote-laptop"
+                assert device.display_name == "remote-laptop"
+                assert device.token == ""
+                assert device.host_header == .None
+                assert device.rest_base_url == "http://127.0.0.1:5444/d/remote-laptop"
+                assert device.mcp_endpoint == .Some("http://127.0.0.1:5444/d/remote-laptop/mcp")
+            },
             _ => assert false,
         }
         let local: Result<DeviceContext, DeviceResolutionError> = resolve_device_id(.Some("local"))
         let device = local.ok() ?? resolve_local_device()
         assert device.id == "local"
         assert device.display_name == "This PC"
+    }
+}
+
+test "gateway base URL honors explicit configuration and bind fallback" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("WINCONTAINER_CONSOLE_GATEWAY_URL")
+        std.sys.Env.Test.unset("WINCONTAINER_GATEWAY_BIND")
+        std.sys.Env.Test.unset("WINCONTAINER_GATEWAY_PORT")
+        std.sys.Env.Test.set("WINCONTAINER_GATEWAY_URL", "http://gateway.example.test:7000/")
+        assert gateway_base_url() == "http://gateway.example.test:7000"
+        std.sys.Env.Test.unset("WINCONTAINER_GATEWAY_URL")
+        std.sys.Env.Test.set("WINCONTAINER_CONSOLE_GATEWAY_URL", "http://alias.example.test:7444")
+        assert gateway_base_url() == "http://alias.example.test:7444"
+        std.sys.Env.Test.unset("WINCONTAINER_CONSOLE_GATEWAY_URL")
+        std.sys.Env.Test.set("WINCONTAINER_GATEWAY_BIND", "0.0.0.0")
+        std.sys.Env.Test.set("WINCONTAINER_GATEWAY_PORT", "5999")
+        assert gateway_base_url() == "http://127.0.0.1:5999"
+        std.sys.Env.Test.set("WINCONTAINER_GATEWAY_BIND", "::")
+        assert gateway_base_url() == "http://[::1]:5999"
+    }
+}
+
+test "remote device context routes through the gateway data plane without credentials" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("WINCONTAINER_GATEWAY_URL", "http://gateway.example.test:7000")
+        std.sys.Env.Test.set("WINCONTAINERS_SERVICE_TOKEN", "local-secret")
+        std.sys.Env.Test.set("WINCONTAINER_HOST_HEADER", "local-host")
+        match resolve_device_id(.Some("studio pc/1")) {
+            .Ok(device) => {
+                assert !device.is_local
+                assert device.id == "studio pc/1"
+                assert device.rest_base_url == "http://gateway.example.test:7000/d/studio%20pc%2F1"
+                assert device.mcp_endpoint == .Some("http://gateway.example.test:7000/d/studio%20pc%2F1/mcp")
+                assert device.token == ""
+                assert device.host_header == .None
+            },
+            _ => assert false,
+        }
     }
 }

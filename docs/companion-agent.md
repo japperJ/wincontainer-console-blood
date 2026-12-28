@@ -278,7 +278,7 @@ Probe/test states (`test.state` and the `test` object in pairing/edit responses)
 | `pairing-revoked` | The Companion rejected the stored Device Token (`401`/`403`), or the stored DPAPI token could not be decrypted. |
 | `wincontainer-not-running` | The Companion is reachable and authenticated, but Wincontainer is unavailable/stopped (`5xx` or unhealthy `/api/health`). |
 | `incompatible-companion` | Companion health failed, protocol version is not `1`, or the endpoint returned an unexpected `4xx`. |
-| `console-gateway-unavailable` | Reserved for Gateway-to-Console connectivity checks (used by later proxy tickets). |
+| `console-gateway-unavailable` | Returned by the Console backend (HTTP `503`) when the Console cannot reach the Gateway for device management or Remote Device data-plane calls; Local Device operations remain direct. |
 
 ### Remote data plane
 
@@ -300,6 +300,19 @@ Each remote request is handled independently and reads the device's current `hos
   - Stored Companion protocol version is not `1` → `409 incompatible-companion` without contacting the device.
   - Other upstream statuses (including `4xx`, `5xx`, and non-`upstream-unavailable` `502` responses) pass through with their status, headers, and body unchanged.
 - **Secret handling**: Device Tokens and certificate pins are never included in data-plane responses, error bodies, or Gateway logs. A rejected request or failed pin check never discloses credentials.
+
+### Console backend routing through the Gateway
+
+The Blood Console backend (`wincontainer_console.main`) resolves the device context per browser request from `X-Wincontainer-Device`:
+
+- `local` stays on the direct Local Device path, using the existing `WINCONTAINER_MCP_URL`, `WINCONTAINER_API_URL`, `WINCONTAINERS_SERVICE_TOKEN`, and Host header configuration. Local REST/MCP works even when no Gateway is running.
+- Every other device id is a Remote Device and is routed through the Gateway. REST calls use `/d/{deviceId}/api/...` and MCP calls use `/d/{deviceId}/mcp`. The Console holds no remote Device Tokens, pins, or TLS material; the Gateway injects the device token and owns pin verification.
+- All device-scoped views (overview/snapshot, containers and actions/inspect/logs/exec/access, images, templates, stacks, diagnostics, health/version through diagnostics) accept the same device context. Local-only operations (image build, recreate, filesystem browsing, access-info, runtime stats) return structured `403 device-local-only` for Remote Devices without calling the Gateway.
+- Device management routes (`GET /api/devices`, `PUT /api/devices/active`, `POST /api/devices`, `PUT/DELETE /api/devices/{id}`, `POST /api/devices/{id}/test`) are forwarded to the Gateway's management API, preserving structured JSON bodies and status codes (including `device-offline`, `device-not-found`, `identity-changed`, `local-device-immutable`, `pairing-revoked`, and `incompatible-companion`).
+- The Console resolves the Gateway URL from `WINCONTAINER_GATEWAY_URL` (alias `WINCONTAINER_CONSOLE_GATEWAY_URL`), otherwise from `WINCONTAINER_GATEWAY_BIND`/`WINCONTAINER_GATEWAY_PORT` (default `http://127.0.0.1:5444`). If the Gateway is unreachable, Remote Device calls and device management return structured `503 console-gateway-unavailable`; Local Device operations continue to work.
+- Per-device MCP relay state (MCP session id and JSON-RPC request-id sequence) is created lazily, kept independently per device, never shared between devices, and evicted when that device is removed through Console management. Existing tool names and result normalization are unchanged.
+- `/api/diagnostics` identifies the requested device, resolved device identity, and connection state without exposing tokens, credentials, host internals, or TLS pins (`401 pairing-revoked` is reported as a state, not a secret).
+- Fixture Mode (`WINCONTAINER_CONSOLE_FIXTURES=1`) runs entirely in-process and makes no Gateway or Wincontainer calls.
 
 ## Extension seams for later tickets (#6–#8, #14)
 

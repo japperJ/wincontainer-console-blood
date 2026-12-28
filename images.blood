@@ -188,7 +188,7 @@ pub fn handle_images_list(states: std.sync.Shared<std.sync.Mutex<Map<str, McpSta
     let in_use: Vec<str> = Vec.new()
     let images_resp = match rest_get(device, "/api/images") {
         .Some(response) => response,
-        .None => return upstream_unavailable(),
+        .None => return upstream_unavailable(device),
     }
     if images_resp.status >= 300 {
         return proxy_upstream(images_resp)
@@ -201,7 +201,7 @@ pub fn handle_images_list(states: std.sync.Shared<std.sync.Mutex<Map<str, McpSta
     for row in parse_ndjson_rows(out) { source_rows.push(row.clone()) }
     let containers_resp = match rest_get(device, "/api/containers") {
         .Some(response) => response,
-        .None => return upstream_unavailable(),
+        .None => return upstream_unavailable(device),
     }
     if containers_resp.status < 300 {
         match rest_json(containers_resp) {
@@ -229,7 +229,7 @@ priv fn handle_image_inspect(device: DeviceContext, id: str) -> http.Response ne
     }
     match rest_get(device, "/api/images/${encode_path_segment(id)}/inspect") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -239,7 +239,7 @@ priv fn handle_image_delete(device: DeviceContext, id: str) -> http.Response nee
     }
     match rest_delete(device, "/api/images/${encode_path_segment(id)}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -256,7 +256,7 @@ priv fn handle_image_pull(device: DeviceContext, req: http.Request) -> http.Resp
     payload.push("image", jstr(image))
     match rest_post_timed(device, "/api/images/pull", payload.finish().encode(), 1_800_000) {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
@@ -804,7 +804,7 @@ priv fn handle_images_recreate(device: DeviceContext, req: http.Request) -> http
                 .None => return with_cors(json_error(502, "Wincontainer returned an invalid containers response")),
             }
         },
-        .None => return upstream_unavailable(),
+        .None => return upstream_unavailable(device),
     }
     let rows = parse_ndjson_rows(containers_text)
     let base_dir = std.sys.Env.var("LOCALAPPDATA") ?? ""
