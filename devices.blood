@@ -6,6 +6,7 @@ pub const LOCAL_DEVICE_NAME: str = "This PC"
 pub const DEFAULT_REST_BASE: str = "http://127.0.0.1:5123"
 pub const DEFAULT_GATEWAY_BASE: str = "http://127.0.0.1:5444"
 pub const DEFAULT_GATEWAY_PORT: u64 = 5444
+pub const UNKNOWN_DEVICE_MESSAGE: str = "The requested device is not in the registry."
 
 pub struct DeviceContext {
     pub id: str,
@@ -151,7 +152,7 @@ pub fn resolve_device_id(header: Option<str>) -> Result<DeviceContext, DeviceRes
 pub fn device_error_code(error: DeviceResolutionError) -> str {
     match error {
         .Missing => "device-required",
-        .Unknown { .. } => "device-unknown",
+        .Unknown { .. } => "device-not-found",
     }
 }
 
@@ -165,6 +166,6 @@ pub fn device_error_status(error: DeviceResolutionError) -> u16 {
 pub fn device_error_message(error: DeviceResolutionError) -> str {
     match error {
         .Missing => "The X-Wincontainer-Device header is required",
-        .Unknown { id } => "Unknown device: ${id}",
+        .Unknown { .. } => UNKNOWN_DEVICE_MESSAGE.clone(),
     }
 }

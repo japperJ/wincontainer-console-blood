@@ -773,7 +773,7 @@
     if (token !== build.pollToken || !build.building) return;
     let data;
     try {
-      data = await imApi('/api/images/build/status', { deviceId: 'local', backgroundRead: true, backgroundBuild: true });
+      data = await imApi('/api/images/build/status', { deviceId: 'local', nonBlockingSwitch: true, backgroundBuild: true });
     } catch (e) {
       if (token !== build.pollToken || !build.building) return;
       finishBuild();

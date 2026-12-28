@@ -5,17 +5,21 @@ namespace wincontainer_console
 // the Build Context.
 
 priv const IMAGE_BUILD_TIMEOUT_MS: u64 = 1_800_000
-priv const IMAGE_BUILD_WORKER_SCRIPT: str = r#"param([string]$BaseUrl,[string]$RequestPath,[string]$ResponsePath,[string]$StatusPath,[string]$Token='',[string]$HostHeader='')
+priv const IMAGE_BUILD_WORKER_SCRIPT: str = r#"param([string]$BaseUrl,[string]$RequestPath,[string]$ResponsePath,[string]$StatusPath,[string]$HostHeader='')
 $ErrorActionPreference='Stop'
 $code='0'
 $text=''
+$token=''
 try {
+  $line=[Console]::In.ReadLine()
+  if($line -ne $null){ $token=$line }
   $body=[System.IO.File]::ReadAllText($RequestPath,[System.Text.Encoding]::UTF8)
   $req=[System.Net.HttpWebRequest]::Create($BaseUrl.TrimEnd('/') + '/api/images/build')
   $req.Method='POST'
   $req.ContentType='application/json'
   $req.Accept='application/json'
-  if($Token -ne ''){ $req.Headers.Add('Authorization','Bearer ' + $Token) }
+  if($token -ne ''){ $req.Headers.Add('Authorization','Bearer ' + $token) }
+  $token=''
   if($HostHeader -ne ''){ $req.Host=$HostHeader }
   $req.Timeout=1830000
   $req.ReadWriteTimeout=1830000
@@ -34,6 +38,7 @@ try {
   $reader.Close()
   $resp.Close()
 } catch {
+  $token=''
   $text=$_.Exception.Message
   $code='0'
 }
@@ -423,10 +428,6 @@ priv fn handle_image_build_start(states: std.sync.Shared<std.sync.Mutex<Map<str,
     std.sys.arg(mut build_cmd, response_path)
     std.sys.arg(mut build_cmd, "-StatusPath")
     std.sys.arg(mut build_cmd, status_path)
-    if !device.token.is_empty() {
-        std.sys.arg(mut build_cmd, "-Token")
-        std.sys.arg(mut build_cmd, device.token)
-    }
     match device.host_header {
         .Some(host_value) => {
             std.sys.arg(mut build_cmd, "-HostHeader")
@@ -436,7 +437,7 @@ priv fn handle_image_build_start(states: std.sync.Shared<std.sync.Mutex<Map<str,
     }
     let worker_log = std.path.join(job_dir, "worker.log")
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
+        stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.File { path: worker_log, append: false },
         stderr: std.sys.Stream.MergeStdout,
         own_group: true,
@@ -448,6 +449,20 @@ priv fn handle_image_build_start(states: std.sync.Shared<std.sync.Mutex<Map<str,
     } catch {
         std.sys.IoError { .. } => return with_cors(json_error(500, "Unable to start the image build helper")),
     }
+    if !device.token.is_empty() {
+        let token_line = "${device.token}\n"
+        let wrote = try {
+            std.sys.IoChild.write_all(mut child, std.bytes.of_str(token_line))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            std.sys.IoChild.abort(move child)
+            return with_cors(json_error(500, "Unable to start the image build helper"))
+        }
+    }
+    std.sys.IoChild.close_stdin(mut child)
     let child_pid = std.sys.IoChild.pid(child)
     let pid: u32 = match std.sys.IoChild.detach(move child) {
         std.Result.Ok { value } => if value > 0u32 { value } else { child_pid },

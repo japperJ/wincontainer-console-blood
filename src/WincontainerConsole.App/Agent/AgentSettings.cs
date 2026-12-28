@@ -1,6 +1,4 @@
-using System.Globalization;
 using System.Net;
-using System.Text.Json;
 
 namespace WincontainerConsole.Agent;
 
@@ -33,85 +31,32 @@ internal sealed record AgentSettings(string StateDirectory, int ListenPort, stri
 
     public static AgentSettings Resolve(AgentCliOverrides overrides)
     {
-        var stateDirectory = FirstNonEmpty(
+        var stateDirectory = SettingsResolution.ResolveStateDirectory(
             overrides.StateDirectory,
-            Environment.GetEnvironmentVariable(StateDirectoryEnvironmentVariable));
-        if (stateDirectory is null)
-        {
-            stateDirectory = DefaultStateDirectory;
-        }
-        else
-        {
-            try
-            {
-                stateDirectory = Path.GetFullPath(stateDirectory);
-            }
-            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
-            {
-                throw new AgentSettingsException($"Invalid state directory '{stateDirectory}': {exception.Message}", exception);
-            }
-        }
+            Environment.GetEnvironmentVariable(StateDirectoryEnvironmentVariable),
+            DefaultStateDirectory,
+            (message, exception) => new AgentSettingsException(message, exception));
 
-        var config = ReadConfigFile(stateDirectory);
+        var config = SettingsResolution.ReadConfigFile<AgentConfigFile>(
+            stateDirectory,
+            ConfigFileName,
+            "agent",
+            (message, exception) => new AgentSettingsException(message, exception));
 
-        var portText = FirstNonEmpty(
+        var listenPort = SettingsResolution.ResolvePort(
             overrides.Port,
-            Environment.GetEnvironmentVariable(PortEnvironmentVariable));
-        int listenPort;
-        if (portText is not null)
-        {
-            listenPort = ParsePort(portText, "command line or environment");
-        }
-        else if (config.ListenPort is not null)
-        {
-            listenPort = ValidatePort(config.ListenPort.Value, ConfigFileName);
-        }
-        else
-        {
-            listenPort = DefaultPort;
-        }
+            Environment.GetEnvironmentVariable(PortEnvironmentVariable),
+            config.ListenPort,
+            DefaultPort,
+            ConfigFileName,
+            message => new AgentSettingsException(message));
 
-        var upstreamText = FirstNonEmpty(
+        var upstreamText = SettingsResolution.FirstNonEmpty(
             overrides.Upstream,
             Environment.GetEnvironmentVariable(UpstreamEnvironmentVariable)) ?? config.Upstream ?? DefaultUpstream;
         var upstream = NormalizeUpstream(upstreamText);
 
         return new AgentSettings(stateDirectory, listenPort, upstream);
-    }
-
-    private static string? FirstNonEmpty(params string?[] values)
-    {
-        foreach (var value in values)
-        {
-            if (!string.IsNullOrWhiteSpace(value))
-            {
-                return value.Trim();
-            }
-        }
-
-        return null;
-    }
-
-    private static int ParsePort(string value, string source)
-    {
-        if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var port))
-        {
-            throw new AgentSettingsException(
-                $"Invalid port '{value}' from {source}. Expected an integer between 1 and 65535.");
-        }
-
-        return ValidatePort(port, source);
-    }
-
-    private static int ValidatePort(int port, string source)
-    {
-        if (port is < 1 or > 65535)
-        {
-            throw new AgentSettingsException(
-                $"Invalid port '{port.ToString(CultureInfo.InvariantCulture)}' from {source}. Expected an integer between 1 and 65535.");
-        }
-
-        return port;
     }
 
     private static string NormalizeUpstream(string value)
@@ -135,41 +80,6 @@ internal sealed record AgentSettings(string StateDirectory, int ListenPort, stri
 
         return uri.GetLeftPart(UriPartial.Authority);
     }
-
-    private static AgentConfigFile ReadConfigFile(string stateDirectory)
-    {
-        var configPath = Path.Combine(stateDirectory, ConfigFileName);
-        if (!File.Exists(configPath))
-        {
-            return new AgentConfigFile();
-        }
-
-        try
-        {
-            var config = JsonSerializer.Deserialize<AgentConfigFile>(File.ReadAllBytes(configPath), ConfigJsonOptions);
-            return config ?? new AgentConfigFile();
-        }
-        catch (JsonException exception)
-        {
-            throw new AgentSettingsException(
-                $"Invalid agent configuration file '{configPath}': {exception.Message}",
-                exception);
-        }
-        catch (IOException exception)
-        {
-            throw new AgentSettingsException(
-                $"Could not read agent configuration file '{configPath}': {exception.Message}",
-                exception);
-        }
-        catch (UnauthorizedAccessException exception)
-        {
-            throw new AgentSettingsException(
-                $"Could not read agent configuration file '{configPath}': {exception.Message}",
-                exception);
-        }
-    }
-
-    private static readonly JsonSerializerOptions ConfigJsonOptions = new(JsonSerializerDefaults.Web);
 
     private sealed class AgentConfigFile
     {

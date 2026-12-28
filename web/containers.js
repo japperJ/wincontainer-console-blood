@@ -1598,7 +1598,7 @@
       const data = await ctApi(`/api/containers/${encodeURIComponent(id)}/exec`, {
         method: 'POST',
         body: JSON.stringify({ command: listingCommand, useShell: true, shell: '/bin/sh' }),
-        backgroundRead: true,
+        nonBlockingSwitch: true,
       });
       if (ct.files !== f || f.token !== token || !currentDetailContainer()) return;
       const output = execOutput(data);
@@ -1648,7 +1648,7 @@
       const data = await ctApi(`/api/containers/${encodeURIComponent(cid(c))}/exec`, {
         method: 'POST',
         body: JSON.stringify({ command: `cat ${shellQuote(filePath)}`, useShell: true, shell: '/bin/sh' }),
-        backgroundRead: true,
+        nonBlockingSwitch: true,
       });
       if (ct.files !== f || f.viewingPath !== filePath) return;
       const output = execOutput(data);
@@ -1801,7 +1801,7 @@
       const data = await ctApi(`/api/containers/${encodeURIComponent(cid(c))}/exec`, {
         method: 'POST',
         body: JSON.stringify({ command: `cat ${shellQuote(filePath)}`, useShell: true, shell: '/bin/sh' }),
-        backgroundRead: true,
+        nonBlockingSwitch: true,
       });
       const output = execOutput(data);
       const trimmed = String(output || '').trim();

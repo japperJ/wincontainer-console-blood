@@ -43,17 +43,13 @@ pub fn proxy_upstream(response: RestResponse) -> http.Response {
 
 pub fn handle_containers_list(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let containers = if device.mcp_endpoint is .Some {
-        let raw = match mcp_call_array(states, device, "wincontainer_list_containers", empty_object()) {
-            .Ok(found) => found,
-            .Err(failure) => return mcp_failure_response(device, failure),
-        }
-        normalize_containers(raw)
+        let call = mcp_call_array_or_response(states, device, "wincontainer_list_containers", empty_object())
+        if call.response is .Some(response) { return response }
+        normalize_containers(call.value)
     } else {
-        let raw = match rest_rows_field(device, "/api/containers") {
-            .Ok(found) => found,
-            .Err(failure) => return mcp_failure_response(device, failure),
-        }
-        normalize_containers(raw)
+        let call = rest_rows_or_response(device, "/api/containers")
+        if call.response is .Some(response) { return response }
+        normalize_containers(call.value)
     }
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("containers", containers)

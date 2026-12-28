@@ -1,6 +1,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import { buildConsole, startConsole, apiRequest, getFreePort, repoRoot } from './support.mjs';
 import { startFakeWincontainer } from './fake-wincontainer.mjs';
 import { startFakeGateway } from './fake-gateway.mjs';
@@ -114,15 +115,24 @@ test('device-independent routes stay available and device-scoped routes require 
     for (const [method, route] of routes) {
       const body = bodies[`${method} ${route}`] ?? (method === 'GET' || method === 'DELETE' ? undefined : {});
       const response = await apiRequest(consoleServer.baseUrl, route, { method, device: missingId, body });
-      if (localOnly.has(`${method} ${route}`)) {
-        assert.equal(response.status, 403, `${method} ${route}`);
-        assert.equal(response.json?.code, 'device-local-only', `${method} ${route}`);
-        assert.equal(response.json?.error, 'Not available on a Remote Device in this version', `${method} ${route}`);
-      } else {
-        assert.equal(response.status, 404, `${method} ${route}`);
-        assert.equal(response.json?.code, 'device-not-found', `${method} ${route}`);
-        assert.doesNotMatch(response.json?.error ?? '', new RegExp(missingId), `${method} ${route}`);
-      }
+      assert.equal(response.status, 404, `${method} ${route}: ${response.text}`);
+      assert.equal(response.json?.code, 'device-not-found', `${method} ${route}`);
+      assert.equal(typeof response.json?.error, 'string', `${method} ${route}`);
+      assert.doesNotMatch(response.json?.error ?? '', new RegExp(missingId), `${method} ${route}`);
+    }
+
+    const registered = await apiRequest(consoleServer.baseUrl, '/api/devices', { device: null });
+    assert.equal(registered.status, 200);
+    for (const entry of localOnly) {
+      const [method, route] = entry.split(' ');
+      const response = await apiRequest(consoleServer.baseUrl, route, {
+        method,
+        device: gateway.defaultRemoteId,
+        body: method === 'GET' ? undefined : { tag: 'demo:test', contextPath: 'C:\\REP\\wincontainer-console', fullTag: 'nginx:latest' },
+      });
+      assert.equal(response.status, 403, `${method} ${route}`);
+      assert.equal(response.json?.code, 'device-local-only', `${method} ${route}`);
+      assert.equal(response.json?.error, 'Not available on a Remote Device in this version', `${method} ${route}`);
     }
 
     const diagnostics = await apiRequest(consoleServer.baseUrl, '/api/diagnostics', { device: missingId });
@@ -150,7 +160,14 @@ test('device-independent routes stay available and device-scoped routes require 
 
     const legacyBody = await apiRequest(consoleServer.baseUrl, '/api/devices/active', { method: 'PUT', device: null, body: { activeDeviceId: remoteId } });
     assert.equal(legacyBody.status, 400);
-    assert.equal(legacyBody.json?.code, 'device-required');
+    assert.equal(legacyBody.json?.code, 'invalid-request');
+
+    for (const body of [{}, { deviceId: '' }, { deviceId: '   ' }, { deviceId: 42 }, null]) {
+      const malformed = await apiRequest(consoleServer.baseUrl, '/api/devices/active', { method: 'PUT', device: null, body });
+      assert.equal(malformed.status, 400, JSON.stringify(body));
+      assert.equal(malformed.json?.code, 'invalid-request', JSON.stringify(body));
+      assert.equal(typeof malformed.json?.error, 'string', JSON.stringify(body));
+    }
 
     const invalidShape = await apiRequest(consoleServer.baseUrl, '/api/devices/active', { method: 'PUT', device: null, body: { deviceId: 'not-a-device' } });
     assert.equal(invalidShape.status, 400);
@@ -252,8 +269,8 @@ test('unreachable Wincontainer returns structured connection errors and never fi
   assert.equal(registry.status, 503);
   assert.equal(registry.json?.code, 'console-gateway-unavailable');
   const remoteSnapshot = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: '11111111-1111-4111-8111-111111111111' });
-  assert.equal(remoteSnapshot.status, 503);
-  assert.equal(remoteSnapshot.json?.code, 'console-gateway-unavailable');
+  assert.equal(remoteSnapshot.status, 404);
+  assert.equal(remoteSnapshot.json?.code, 'device-not-found');
 
   for (const route of ['/api/snapshot', '/api/containers/list', '/api/images/list', '/api/templates', '/api/stacks', '/api/containers/c-running/inspect']) {
     const response = await apiRequest(consoleServer.baseUrl, route);
@@ -296,8 +313,8 @@ test('Local Device resolves live MCP lazily and forwards token and Host header',
 
   await apiRequest(consoleServer.baseUrl, '/healthz', { device: null });
   const unavailableRemote = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: 'unknown' });
-  assert.equal(unavailableRemote.status, 503);
-  assert.equal(unavailableRemote.json?.code, 'console-gateway-unavailable');
+  assert.equal(unavailableRemote.status, 404);
+  assert.equal(unavailableRemote.json?.code, 'device-not-found');
   assert.equal(stub.requests.length, 0, 'device-independent and unknown-device routes must not contact Wincontainer');
 
   const snapshot = await apiRequest(consoleServer.baseUrl, '/api/snapshot');
@@ -571,6 +588,9 @@ test('Local image build job stays keyed to the Local Device across device switch
 
   const remote = (route, options = {}) => apiRequest(consoleServer.baseUrl, route, { ...options, device: deviceId });
 
+  const registry = await apiRequest(consoleServer.baseUrl, '/api/devices', { device: null });
+  assert.equal(registry.status, 200, registry.text);
+
   const start = await apiRequest(consoleServer.baseUrl, '/api/images/build/start', {
     method: 'POST',
     body: { tag: 'persist:test', contextPath: repoRoot },
@@ -579,12 +599,15 @@ test('Local image build job stays keyed to the Local Device across device switch
   assert.equal(start.json?.started, true);
   assert.equal(start.json?.tag, 'persist:test');
   const workerRequest = await hold.arrived;
+  const commandLines = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }'], { encoding: 'utf8' });
+  assert.ok(!commandLines.includes('local-only-secret'), 'Device Token must never be passed on the image build worker command line');
 
   const localStatus = await apiRequest(consoleServer.baseUrl, '/api/images/build/status');
   assert.equal(localStatus.status, 200, localStatus.text);
   assert.equal(localStatus.json?.running, true);
   assert.equal(localStatus.json?.tag, 'persist:test');
   assert.match(localStatus.json?.progress ?? '', /persist:test/);
+  assert.ok(!localStatus.text.includes('local-only-secret'), 'Build status must not expose the Device Token');
 
   const duplicate = await apiRequest(consoleServer.baseUrl, '/api/images/build/start', {
     method: 'POST',
@@ -953,7 +976,6 @@ test('Gateway unreachable returns structured console-gateway-unavailable while L
     ['POST', '/api/exec', { id: 'c-running', command: 'echo hi' }],
     ['POST', '/api/action', { tool: 'wincontainer_start_container', arguments: { id: 'c-running' } }],
     ['GET', '/api/templates', undefined],
-    ['GET', '/api/diagnostics', undefined],
     ['GET', '/api/stacks', undefined],
     ['GET', '/api/containers/list', undefined],
     ['POST', '/api/containers/c-running/start', {}],
@@ -969,8 +991,13 @@ test('Gateway unreachable returns structured console-gateway-unavailable while L
     ['DELETE', '/api/images/sha256%3Anginx', undefined],
     ['POST', '/api/images/pull', { image: 'nginx:latest' }],
   ]) {
-    expectUnavailable(await apiRequest(consoleServer.baseUrl, route, { method, device: remoteId, body }), `${method} ${route}`);
+    const response = await apiRequest(consoleServer.baseUrl, route, { method, device: remoteId, body });
+    assert.equal(response.status, 404, `${method} ${route}: ${response.text}`);
+    assert.equal(response.json?.code, 'device-not-found', `${method} ${route}`);
+    assert.doesNotMatch(response.json?.error ?? '', new RegExp(remoteId), `${method} ${route}`);
   }
+
+  expectUnavailable(await apiRequest(consoleServer.baseUrl, '/api/diagnostics', { device: remoteId }), 'GET /api/diagnostics');
 
   const localSnapshot = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: 'local' });
   assert.equal(localSnapshot.status, 200, localSnapshot.text);
@@ -994,6 +1021,57 @@ test('Gateway unreachable returns structured console-gateway-unavailable while L
     assert.equal(request.headers.authorization, 'Bearer local-only-secret');
     assert.equal(request.headers.host, 'local.internal');
   }
+});
+
+test('Console remembers verified Remote Devices and distinguishes unknown ids from known devices when the Gateway is down', async (t) => {
+  const gateway = await startFakeGateway();
+  const localStub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: localStub.baseUrl,
+    WINCONTAINER_MCP_URL: `${localStub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'local-only-secret',
+    WINCONTAINER_HOST_HEADER: 'local.internal',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+  });
+  t.after(async () => {
+    await consoleServer.stop();
+    await localStub.stop();
+    await gateway.stop();
+  });
+
+  const registry = await apiRequest(consoleServer.baseUrl, '/api/devices', { device: null });
+  assert.equal(registry.status, 200, registry.text);
+  const warmed = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: gateway.defaultRemoteId });
+  assert.equal(warmed.status, 502, warmed.text);
+  assert.equal(warmed.json?.code, 'device-offline');
+
+  const [removed] = gateway.devices.splice(gateway.devices.findIndex((device) => device.id === gateway.defaultRemoteId), 1);
+  assert.equal(removed?.id, gateway.defaultRemoteId);
+  const refreshed = await apiRequest(consoleServer.baseUrl, '/api/devices', { device: null });
+  assert.equal(refreshed.status, 200, refreshed.text);
+  for (const route of ['/api/snapshot', '/api/runtime-stats']) {
+    const response = await apiRequest(consoleServer.baseUrl, route, { device: gateway.defaultRemoteId });
+    assert.equal(response.status, 404, `${route}: ${response.text}`);
+    assert.equal(response.json?.code, 'device-not-found', route);
+  }
+
+  gateway.devices.push({ id: gateway.defaultRemoteId, kind: 'remote', displayName: 'Office PC', protocolVersion: '1', state: 'ready', host: '10.0.0.12', port: 5443 });
+  const discovered = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: gateway.defaultRemoteId });
+  assert.equal(discovered.status, 502, discovered.text);
+  assert.equal(discovered.json?.code, 'device-offline');
+
+  await gateway.stop();
+  const knownRemote = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: gateway.defaultRemoteId });
+  assert.equal(knownRemote.status, 503, knownRemote.text);
+  assert.equal(knownRemote.json?.code, 'console-gateway-unavailable');
+  const knownLocalOnly = await apiRequest(consoleServer.baseUrl, '/api/runtime-stats', { device: gateway.defaultRemoteId });
+  assert.equal(knownLocalOnly.status, 403, knownLocalOnly.text);
+  assert.equal(knownLocalOnly.json?.code, 'device-local-only');
+  const unknownRemote = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: '33333333-3333-4333-8333-333333333333' });
+  assert.equal(unknownRemote.status, 404, unknownRemote.text);
+  assert.equal(unknownRemote.json?.code, 'device-not-found');
+  const local = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: 'local' });
+  assert.equal(local.status, 200, local.text);
 });
 
 const FIXTURE_HEADER = 'x-wincontainer-fixture';
@@ -1078,6 +1156,13 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
       assert.equal(typeof json.fetchedAt, 'string');
     }],
     ['/api/diagnostics', (json) => {
+      assert.equal(json.deviceId, DEMO_DEVICE_ID);
+      assert.equal(json.requestedDeviceId, DEMO_DEVICE_ID);
+      assert.equal(json.activeDeviceId, DEMO_DEVICE_ID);
+      assert.equal(json.deviceName, 'Demo Device');
+      assert.equal(json.deviceKind, 'fixture');
+      assert.equal(json.isLocal, false);
+      assert.equal(json.connectionState, 'ready');
       assert.equal(json.adapter, 'fixture');
       assert.equal(typeof json.restBaseUrl, 'string');
       assert.equal(typeof json.toolCount, 'number');
@@ -1176,7 +1261,7 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
   for (const device of ['local', 'missing-device']) {
     const response = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device });
     assert.equal(response.status, 404, `device ${device}`);
-    assert.equal(response.json?.code, 'device-unknown', `device ${device}`);
+    assert.equal(response.json?.code, 'device-not-found', `device ${device}`);
     assert.doesNotMatch(response.text, /demo-7f3a|wincontainer-console|console-data/i, `device ${device} must not fall back`);
   }
   const missingHeader = await apiRequest(consoleServer.baseUrl, '/api/snapshot', { device: null });
@@ -1185,7 +1270,7 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
   assertFixtureResponse(missingHeader, 'missing header');
   const unknownMutation = await apiRequest(consoleServer.baseUrl, '/api/containers/demo-7f3a/start', { method: 'POST', device: 'local', body: {} });
   assert.equal(unknownMutation.status, 404);
-  assert.equal(unknownMutation.json?.code, 'device-unknown');
+  assert.equal(unknownMutation.json?.code, 'device-not-found');
 
   const preflight = await fetch(`${consoleServer.baseUrl}/api/snapshot`, {
     method: 'OPTIONS',
@@ -1199,6 +1284,50 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
   assert.equal(stub.requests.length, 0, 'Fixture Mode must not contact Wincontainer REST');
   assert.equal(stub.mcpCalls.length, 0, 'Fixture Mode must not contact Wincontainer MCP');
   assert.equal(gateway.requests.length, 0, 'Fixture Mode must not contact the Gateway');
+});
+
+test('Fixture Mode diagnostics exposes the same documented device identity fields as live diagnostics', async (t) => {
+  const stub = await startFakeWincontainer();
+  const gateway = await startFakeGateway();
+  const liveConsole = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+  });
+  const fixtureConsole = await startConsole({
+    WINCONTAINER_CONSOLE_FIXTURES: '1',
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+  });
+  t.after(async () => {
+    await fixtureConsole.stop();
+    await liveConsole.stop();
+    await stub.stop();
+    await gateway.stop();
+  });
+
+  const live = await apiRequest(liveConsole.baseUrl, '/api/diagnostics', { device: 'local' });
+  const fixture = await apiRequest(fixtureConsole.baseUrl, '/api/diagnostics', { device: DEMO_DEVICE_ID });
+  assert.equal(live.status, 200, live.text);
+  assert.equal(fixture.status, 200, fixture.text);
+  const documentedFields = [
+    'deviceId',
+    'requestedDeviceId',
+    'activeDeviceId',
+    'deviceName',
+    'deviceKind',
+    'isLocal',
+    'connectionState',
+  ];
+  for (const field of documentedFields) {
+    assert.ok(Object.hasOwn(live.json, field), `live diagnostics missing ${field}`);
+    assert.ok(Object.hasOwn(fixture.json, field), `fixture diagnostics missing ${field}`);
+    assert.equal(typeof fixture.json[field], typeof live.json[field], `fixture diagnostics type parity for ${field}`);
+  }
+  assert.equal(fixture.json.fixture, true);
+  assert.equal(fixture.json.source, 'fixture');
+  assertFixtureResponse(fixture, 'fixture diagnostics parity');
 });
 
 test('Fixture Mode stays off unless WINCONTAINER_CONSOLE_FIXTURES is exactly 1', async (t) => {

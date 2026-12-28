@@ -20,6 +20,10 @@ function parseJson(text) {
   try { return JSON.parse(text); } catch { return undefined; }
 }
 
+function notFound(res) {
+  return json(res, 404, { error: 'The requested device is not in the registry.', code: 'device-not-found' });
+}
+
 export async function startFakeGateway(options = {}) {
   const requests = [];
   const defaultRemotes = [
@@ -99,7 +103,7 @@ export async function startFakeGateway(options = {}) {
       record(req, url, bodyText, { deviceId, dataPlane: true });
       if (gatewayDown) return json(res, 502, { error: 'Gateway is shutting down', code: 'device-offline' });
       if (!findDevice(deviceId) || findDevice(deviceId).kind === 'local') {
-        return json(res, 404, { error: 'The requested device is not in the registry.', code: 'device-not-found' });
+        return notFound(res);
       }
       const scripted = deviceErrors.get(deviceId);
       if (scripted) return json(res, scripted.status, scripted.body);
@@ -154,13 +158,13 @@ export async function startFakeGateway(options = {}) {
     if (path === '/api/devices/active' && req.method === 'PUT') {
       const body = parseJson(bodyText);
       if (!body || typeof body.deviceId !== 'string' || body.deviceId.trim() === '') {
-        return json(res, 400, { error: 'A device id is required.', code: 'device-required' });
+        return json(res, 400, { error: 'Device id is required.', code: 'invalid-request' });
       }
       if (body.deviceId !== 'local' && !UUID_RE.test(body.deviceId)) {
         return json(res, 400, { error: 'The active device request is invalid.', code: 'invalid-request' });
       }
       if (!findDevice(body.deviceId)) {
-        return json(res, 404, { error: 'The requested device is not in the registry.', code: 'device-not-found' });
+        return notFound(res);
       }
       activeDeviceId = body.deviceId;
       return json(res, 200, { activeDeviceId });
@@ -198,7 +202,7 @@ export async function startFakeGateway(options = {}) {
         return json(res, 400, { error: 'The local device does not use a remote connection test.', code: 'invalid-request' });
       }
       if (!device) {
-        return json(res, 404, { error: 'The requested device is not in the registry.', code: 'device-not-found' });
+        return notFound(res);
       }
       const scripted = deviceErrors.get(id);
       if (scripted) return json(res, scripted.status, scripted.body);
@@ -211,7 +215,7 @@ export async function startFakeGateway(options = {}) {
       const id = decodeURIComponent(deviceMatch[1]);
       const device = findDevice(id);
       if (!device) {
-        return json(res, 404, { error: 'The requested device is not in the registry.', code: 'device-not-found' });
+        return notFound(res);
       }
       if (device.kind === 'local') {
         return json(res, 403, { error: 'The local device cannot be edited or removed.', code: 'local-device-immutable' });

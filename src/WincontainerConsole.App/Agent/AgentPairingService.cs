@@ -149,41 +149,21 @@ internal static class AgentPairingService
 
     private static string BuildLanUrl(int listenPort)
     {
-        var addresses = new SortedSet<IPAddress>(Comparer<IPAddress>.Create(
-            (left, right) => string.CompareOrdinal(left.ToString(), right.ToString())));
+        var addresses = LanNetwork.CreateIpv4AddressSet();
         try
         {
-            foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
+            foreach (var address in LanNetwork.GetUpInterfaceIpv4Addresses(
+                excludeLoopbackInterfaces: true,
+                excludeLinkLocal: true))
             {
-                if (networkInterface.OperationalStatus != OperationalStatus.Up ||
-                    networkInterface.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                {
-                    continue;
-                }
-
-                foreach (var unicast in networkInterface.GetIPProperties().UnicastAddresses)
-                {
-                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork ||
-                        IPAddress.IsLoopback(unicast.Address))
-                    {
-                        continue;
-                    }
-
-                    var bytes = unicast.Address.GetAddressBytes();
-                    if (bytes[0] == 169 && bytes[1] == 254)
-                    {
-                        continue;
-                    }
-
-                    addresses.Add(unicast.Address);
-                }
+                addresses.Add(address);
             }
         }
         catch (NetworkInformationException)
         {
         }
 
-        var address = addresses.FirstOrDefault() ?? IPAddress.Loopback;
-        return $"https://{address}:{listenPort.ToString(CultureInfo.InvariantCulture)}";
+        var selectedAddress = addresses.FirstOrDefault() ?? IPAddress.Loopback;
+        return $"https://{selectedAddress}:{listenPort.ToString(CultureInfo.InvariantCulture)}";
     }
 }

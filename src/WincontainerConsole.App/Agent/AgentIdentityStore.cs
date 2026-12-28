@@ -23,7 +23,11 @@ internal sealed class AgentIdentityStore
         _stateStore = new AgentStateStore(stateDirectory);
     }
 
-    public AgentIdentity LoadOrCreate()
+    public AgentIdentity LoadOrCreate() => LoadOrCreateCore(forceCertificateReissue: false);
+
+    public AgentIdentity RenewCertificate() => LoadOrCreateCore(forceCertificateReissue: true);
+
+    private AgentIdentity LoadOrCreateCore(bool forceCertificateReissue)
     {
         Directory.CreateDirectory(_stateDirectory);
 
@@ -44,31 +48,7 @@ internal sealed class AgentIdentityStore
                 $"Agent identity state in '{_stateDirectory}' is incomplete. Run the reset command to create a new identity.");
         }
 
-        return LoadIdentity(keyPath, certificatePath, forceCertificateReissue: false);
-    }
-
-    public AgentIdentity RenewCertificate()
-    {
-        Directory.CreateDirectory(_stateDirectory);
-
-        var keyPath = Path.Combine(_stateDirectory, KeyFileName);
-        var certificatePath = Path.Combine(_stateDirectory, CertificateFileName);
-
-        var hasKey = File.Exists(keyPath);
-        var hasCertificate = File.Exists(certificatePath);
-        var hasState = File.Exists(_stateStore.StatePath);
-        if (!hasKey && !hasCertificate && !hasState)
-        {
-            return CreateIdentity(keyPath, certificatePath);
-        }
-
-        if (!hasKey || !hasState)
-        {
-            throw new InvalidDataException(
-                $"Agent identity state in '{_stateDirectory}' is incomplete. Run the reset command to create a new identity.");
-        }
-
-        return LoadIdentity(keyPath, certificatePath, forceCertificateReissue: true);
+        return LoadIdentity(keyPath, certificatePath, forceCertificateReissue);
     }
 
     public AgentIdentity Reset()
@@ -325,8 +305,7 @@ internal sealed class AgentIdentityStore
 
     private static SortedSet<IPAddress> GetRequiredIpv4Addresses()
     {
-        var ipv4Addresses = new SortedSet<IPAddress>(Comparer<IPAddress>.Create(
-            (left, right) => string.CompareOrdinal(left.ToString(), right.ToString())));
+        var ipv4Addresses = LanNetwork.CreateIpv4AddressSet();
         ipv4Addresses.Add(IPAddress.Loopback);
 
         try
@@ -343,43 +322,18 @@ internal sealed class AgentIdentityStore
         {
         }
 
-        foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
+        foreach (var address in LanNetwork.GetUpInterfaceIpv4Addresses(
+            excludeLoopbackInterfaces: false,
+            excludeLinkLocal: false))
         {
-            if (networkInterface.OperationalStatus != OperationalStatus.Up)
-            {
-                continue;
-            }
-
-            foreach (var unicast in networkInterface.GetIPProperties().UnicastAddresses)
-            {
-                if (unicast.Address.AddressFamily == AddressFamily.InterNetwork)
-                {
-                    ipv4Addresses.Add(unicast.Address);
-                }
-            }
+            ipv4Addresses.Add(address);
         }
 
         return ipv4Addresses;
     }
 
-    private static void WriteAtomically(string path, byte[] contents)
-    {
-        var directory = Path.GetDirectoryName(path)!;
-        var temporaryPath = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllBytes(temporaryPath, contents);
-            File.Move(temporaryPath, path, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temporaryPath))
-            {
-                File.Delete(temporaryPath);
-            }
-        }
-    }
-
+    private static void WriteAtomically(string path, byte[] contents) =>
+        StatePersistence.WriteAtomically(path, contents, flushToDisk: false);
 }
 
 internal sealed class AgentIdentity : IDisposable
