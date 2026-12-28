@@ -32,13 +32,13 @@ internal static class TestPaths
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    public static HttpClient CreateAgentHttpClient()
+    public static HttpClient CreateAgentHttpClient(TimeSpan? timeout = null)
     {
         var handler = new HttpClientHandler
         {
             ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
         };
-        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+        return new HttpClient(handler) { Timeout = timeout ?? TimeSpan.FromSeconds(5) };
     }
 
     public static X509Certificate2 GetServedCertificate(int port)
@@ -173,6 +173,8 @@ internal sealed class AgentProcess : IAsyncDisposable
     public int Port { get; }
 
     public string StateDirectory { get; }
+
+    public bool HasExited => _process.HasExited;
 
     public Task<string> StandardOutput => _standardOutput;
 
