@@ -1,12 +1,12 @@
 # Companion Agent
 
-The Companion Agent is the .NET 10 C# host for the LAN-facing side of Wincontainer Console. It implements device identity plus the Pairing and Device Token lifecycle; later tickets add the authenticated proxy/API and Gateway mode to the same artifact.
+The Companion Agent is the .NET 10 C# host for the LAN-facing side of Wincontainer Console. It implements device identity, the Pairing and Device Token lifecycle, and the loopback Console Gateway that pairs and manages Remote Devices; later tickets add the authenticated proxy/API to the same artifact.
 
 ## Solution layout
 
 - `WincontainerConsole.slnx` — solution containing:
   - `src/WincontainerConsole.Core` — protocol constants, DTOs, DPAPI helper, and SPKI fingerprint helper.
-  - `src/WincontainerConsole.App` — console executable `wincontainer-console-host.exe`. Agent mode, settings, identity store, HTTPS host, and CLI live here.
+  - `src/WincontainerConsole.App` — console executable `wincontainer-console-host.exe`. Agent mode, Console Gateway mode, settings, identity/registry stores, HTTPS/HTTP hosts, and CLI live here.
   - `tests/WincontainerConsole.Tests` — black-box process/HTTP/CLI integration tests (xUnit). Tests launch the real executable on ephemeral loopback ports with temporary state.
 - The Blood package in the repository root remains the existing console implementation and is unchanged by the host work.
 
@@ -27,6 +27,7 @@ wincontainer-console-host agent pair [--state-dir <path>] [--port <port>] [--ups
 wincontainer-console-host agent unpair [--state-dir <path>] [--port <port>] [--upstream <url>]
 wincontainer-console-host agent renew-cert [--state-dir <path>] [--port <port>] [--upstream <url>]
 wincontainer-console-host agent reset [--state-dir <path>] [--port <port>] [--upstream <url>]
+wincontainer-console-host gateway [run] [--state-dir <path>] [--port <port>] [--bind <address>]
 ```
 
 - `agent` and `agent run` start the HTTPS listener and run until Ctrl+C.
@@ -45,8 +46,8 @@ wincontainer-console-host agent reset [--state-dir <path>] [--port <port>] [--up
 - `agent unpair` revokes the active Device Token and clears any pending Pairing Code, then prints the same status JSON. Repeated unpair is a successful no-op.
 - `agent renew-cert` reissues the self-signed TLS certificate with the existing key pair, preserves `DeviceId` and pairing state (including the active Device Token), then prints the same status JSON.
 - `agent reset` is the explicit identity reset/reinstall: it generates a new RSA key pair, certificate, `DeviceId`, and SPKI fingerprint, clears pairing state (revoking the active Device Token), preserves `config.json`, then prints status JSON.
+- `gateway` and `gateway run` start the loopback-only Console Gateway HTTP listener and run until Ctrl+C. They serve management APIs only (no Console UI), described under **Console Gateway** below.
 - Exit codes: `0` success, `1` state/data/IO/crypto failure, `2` invalid usage/configuration, `3` listener port already in use. Errors go to stderr; stdout stays clean for JSON output.
-- Gateway mode is reserved for later tickets on the same executable.
 
 ### Defaults, environment, and config overrides
 
@@ -149,11 +150,136 @@ No other fields, headers requiring credentials, or certificate details are expos
 
 - Other `/agent/*` paths require a valid `Authorization: Bearer <deviceToken>` header and return HTTP `401` with `{"error":"...","code":"unauthorized"}` when the token is missing, malformed, or no longer active. `/api/*` and `/mcp` are gated the same way; requests with a valid token reach the later proxy routes (currently `404`), while paths outside `/api/*`, `/mcp`, and the dedicated agent endpoints return `404` without exposing data. `GET /agent/health` and `POST /agent/pair` are the only unauthenticated endpoints. A missing/invalid token response also includes `WWW-Authenticate: Bearer` and never reflects the presented credential.
 
+## Console Gateway
+
+`wincontainer-console-host gateway [run]` runs the Console Gateway in the same executable. It is a headless, loopback-only HTTP control point for the persistent per-user Device Registry; it serves no Console UI (UI paths return `404`).
+
+### Gateway settings
+
+Resolution order is **CLI flag > environment variable > `config.json` in the Gateway state directory > built-in default**.
+
+| Setting | CLI flag | Environment variable | `config.json` key | Default |
+| --- | --- | --- | --- | --- |
+| State directory | `--state-dir <path>` | `WINCONTAINER_GATEWAY_STATE_DIR` | — (file lives there) | `%LOCALAPPDATA%\Wincontainer\ConsoleGateway` |
+| Listen port | `--port <port>` | `WINCONTAINER_GATEWAY_PORT` | `listenPort` (number) | `5444` |
+| Bind address | `--bind <address>` | `WINCONTAINER_GATEWAY_BIND` | `bind` (string) | `127.0.0.1` |
+
+- Only loopback bind addresses are accepted: `localhost`, any loopback IPv4/IPv6 literal such as `127.0.0.1`, `127.0.0.2`, or `::1`. A non-loopback address (for example `0.0.0.0`, `::`, or a LAN IP) is refused with exit code `2` and a message on stderr; the listener is never started.
+- Ports must be `1..65535`; invalid values or malformed `config.json` exit `2` on stderr.
+- A port already in use exits `3` on stderr with no silent remapping.
+- The listener binds only the resolved loopback address and port.
+
+### Device Registry storage
+
+The Gateway state directory is created and protected with a dedicated ACL granting full control only to the current user (inheritance protected, no other principals), and `registry.json` inherits that protection. `registry.lock` serializes cross-process updates; registry writes flush a temporary file to disk and atomically move it over `registry.json`. Registry and management responses never contain Device Tokens, token hashes, or certificate pins except where the registry file itself stores its protected metadata.
+
+`registry.json` layout:
+
+```json
+{
+  "schemaVersion": 1,
+  "activeDeviceId": "local",
+  "devices": [
+    {
+      "id": "local",
+      "kind": "local",
+      "displayName": "This PC"
+    },
+    {
+      "id": "<remote-device-uuid>",
+      "kind": "remote",
+      "displayName": "Lab PC",
+      "host": "192.168.1.20",
+      "port": 5443,
+      "pinnedSpkiSha256": "<64-uppercase-hex-sha256-of-SPKI>",
+      "protectedDeviceToken": "<base64-current-user-DPAPI-blob>",
+      "protocolVersion": "1",
+      "addedAt": "<ISO-8601 UTC>",
+      "updatedAt": "<ISO-8601 UTC>",
+      "pairedAt": "<ISO-8601 UTC>"
+    }
+  ]
+}
+```
+
+- The Local Device is always present as `id: "local"`, `kind: "local"`, `displayName: "This PC"`, with no host, port, protocol version, timestamps, Device Token, or certificate pin. Tampered Local Device fields in the file are rewritten to this canonical form on startup. It cannot be edited or deleted.
+- Each Remote Device's Device Token is encrypted at rest with current-user Windows DPAPI (`ProtectedData.Protect`, `DataProtectionScope.CurrentUser`) and persisted only as `protectedDeviceToken`. No plaintext Device Token is written to disk, logged, or returned by any management response.
+- `activeDeviceId` must be `local` or the UUID of a registered Remote Device. Missing or invalid values (including unknown UUIDs) fall back to `local` at startup and the file is rewritten.
+- Remote entries are validated and normalized on load; corrupt registry files exit `1` with a message on stderr.
+
+### Management API
+
+All endpoints exchange JSON (`application/json`) and return structured errors as `{"error":"<message>","code":"<code>"}`. Response DTOs omit null fields. Tokens, token hashes, and pins are never included in responses; the host clears Kestrel logging providers so request bodies and credentials are not logged.
+
+- `GET /api/devices` — returns the resolved active device id and the registry with the Local Device first:
+
+```json
+{
+  "activeDeviceId": "local",
+  "devices": [
+    {"id":"local","kind":"local","displayName":"This PC"},
+    {"id":"<uuid>","kind":"remote","displayName":"Lab PC","host":"192.168.1.20","port":5443,"protocolVersion":"1","addedAt":"...","updatedAt":"...","pairedAt":"..."}
+  ]
+}
+```
+
+- `PUT /api/devices/active` — accepts `{"deviceId":"local"}` or a device UUID. Validates the id (malformed/empty returns `400 invalid-request`), requires the device to exist (`404 device-not-found`), persists the canonical selection, and returns `{"activeDeviceId":"<resolved-id>"}`.
+- `POST /api/devices` — pairs a Remote Device. Request body:
+
+```json
+{
+  "displayName": "Lab PC",
+  "host": "192.168.1.20",
+  "port": 5443,
+  "pairingCode": "ABCD2345",
+  "fingerprint": "XXXX XXXX XXXX XXXX XXXX XXXX XXXX XXXX"
+}
+```
+
+  `port` defaults to `5443`. `displayName` is required (trimmed, 1–256 characters), `host` is a hostname or IP literal, `pairingCode` is a non-empty code, and `fingerprint` must contain 32 hex characters (the 16-byte short SPKI fingerprint; spaces, `-`, and `:` separators are ignored, case-insensitive).
+
+  Pairing connects to the Companion Agent over TLS without using OS trust, validates the presented leaf certificate's SubjectPublicKeyInfo SHA-256 against the confirmed short fingerprint **before** sending the Pairing Code or storing anything, and pins only the matched full SPKI hash. On mismatch, pairing fails with `409 identity-changed` and stores nothing; the Pairing Code is never sent and the mismatch is rejected before `POST /agent/pair`. Pairing first checks `GET /agent/health` for protocol compatibility, then calls `POST /agent/pair`, saves the encrypted token and pinned metadata only on success, and probes the new device. The request does not require Wincontainer to be running, so pairing succeeds while the upstream is stopped.
+
+  A new UUID returns `201`; pairing an already-known UUID updates that record in place (preserving `addedAt`, refreshing `pairedAt`/`updatedAt`, replacing metadata, pin, and encrypted token) and returns `200`. Success response:
+
+```json
+{
+  "device": {"id":"<uuid>","kind":"remote","displayName":"Lab PC","host":"192.168.1.20","port":5443,"protocolVersion":"1","addedAt":"...","updatedAt":"...","pairedAt":"..."},
+  "test": {"deviceId":"<uuid>","state":"ready","wincontainerVersion":"1.2.3","containerCount":2}
+}
+```
+
+  Pairing failures: `400 invalid-request` for validation errors; `409 identity-changed` for fingerprint mismatch; `409 incompatible-companion` for an unsupported/missing Companion protocol or health response; `502 device-offline` when the Companion is unreachable or times out; `4xx` Agent pairing errors (`invalid-pairing-code`, `pairing-code-used`, `pairing-code-expired`) are propagated with their status and code; malformed/invalid upstream responses return `502 pairing-failed`. Nothing is written to the registry on any failure.
+
+- `PUT /api/devices/{id}` — edits a Remote Device. Body may contain any non-empty subset of `{"displayName":"...","host":"...","port":5443}`; at least one field is required. Display-name-only edits (or host/port equal to the current address) update metadata without contacting the device and return `{"device": {...}}` with no `test` field. When `host` or `port` changes, the candidate address is probed first using the retained pinned SPKI and decrypted Device Token (about 3 s timeout):
+  - If the candidate presents a different certificate key (`identity-changed`), the edit is rejected with `409 identity-changed`, and the existing name, address, pin, and token are retained unchanged.
+  - Otherwise the new name/address is saved while preserving the pinned SPKI hash, encrypted Device Token, `addedAt`, and `pairedAt`, and the response is `200` with `{"device": {...}, "test": {"deviceId":"...","state":"..."}}`. An unreachable candidate is still saved and reported as `device-offline`.
+  - `local` returns `403 local-device-immutable`; malformed or unknown ids return `404 device-not-found`; validation failures return `400 invalid-request`.
+
+- `DELETE /api/devices/{id}` — removes only that Remote Device record. If it was active, `activeDeviceId` falls back to `local`; other devices and active selection are preserved when deleting a non-active device. Returns `{"removedDeviceId":"<uuid>","activeDeviceId":"<resolved-id>"}`. `local` returns `403 local-device-immutable`; malformed or unknown ids return `404 device-not-found`. The device is not contacted.
+
+- `POST /api/devices/{id}/test` — probes a Remote Device without modifying the registry (about 3 s timeout, no partial writes). Returns `{"deviceId":"<uuid>","state":"<state>","wincontainerVersion":"...","containerCount":N}`; version and count are present only when known. `local` returns `400 invalid-request`; malformed or unknown ids return `404 device-not-found`.
+
+Probe/test states (`test.state` and the `test` object in pairing/edit responses):
+
+| State | Meaning |
+| --- | --- |
+| `ready` | TLS certificate matches the pinned SPKI, Companion health reports protocol `1`, and authenticated `/api/health` and `/api/containers` succeeded. |
+| `device-offline` | Connection failed, timed out (about 3 s), or the device could not be reached. |
+| `identity-changed` | The presented leaf certificate SPKI does not match the pinned SPKI; the token is not sent and a pairing/edit mismatch stores nothing. |
+| `pairing-revoked` | The Companion rejected the stored Device Token (`401`/`403`), or the stored DPAPI token could not be decrypted. |
+| `wincontainer-not-running` | The Companion is reachable and authenticated, but Wincontainer is unavailable/stopped (`5xx` or unhealthy `/api/health`). |
+| `incompatible-companion` | Companion health failed, protocol version is not `1`, or the endpoint returned an unexpected `4xx`. |
+| `console-gateway-unavailable` | Reserved for Gateway-to-Console connectivity checks (used by later proxy tickets). |
+
+The proxy/data plane (for example `/d/{deviceId}/...`) is intentionally not implemented in Gateway mode yet; it belongs to later tickets.
+
 ## Extension seams for later tickets (#6–#8, #14)
 
-- **Shared artifact and solution**: add Gateway mode under the same `WincontainerConsole.App` executable and share protocol DTOs/constants in `WincontainerConsole.Core`. CLI dispatch in `CliApplication` already includes `agent pair` and `agent unpair`.
-- **Settings**: extend `AgentSettings.Resolve`/`AgentSettings` with any gateway settings using the same CLI > env > config > default precedence and validation-to-exit-2 behavior.
+- **Shared artifact and solution**: Agent and Gateway modes share the same `WincontainerConsole.App` executable and protocol DTOs/constants in `WincontainerConsole.Core` (`AgentProtocol`, `GatewayProtocol`). CLI dispatch in `CliApplication` handles `agent` and `gateway`.
+- **Settings**: `AgentSettings.Resolve` and `GatewaySettings.Resolve` both use CLI > env > config > default precedence with validation-to-exit-2 behavior.
 - **Identity and pairing**: `AgentIdentityStore` owns key/certificate/state lifecycle (`LoadOrCreate`, `RenewCertificate`, `Reset`). `AgentStateStore` owns the locked, atomic `state.json` schema, and `AgentPairingService` owns code issuance/consumption and unpair. `Reset` clears pairing state; renewal preserves it.
 - **HTTP host**: `AgentHost` owns the Kestrel HTTPS listener, `/agent/health`, `/agent/pair`, and the Bearer token gate (`AgentTokenAuthenticator`). Add proxy/passthrough routes inside the authenticated `/api/*` and `/mcp` surface and keep `/agent/health` unauthenticated and minimal. Preserve `AgentPortInUseException` and exit-code mapping.
+- **Gateway**: `GatewayHost` owns loopback Kestrel startup and management routes; `GatewaySettings` owns configuration; `DeviceRegistryStore` owns ACL-protected, locked, atomic `registry.json` persistence and DPAPI-protected tokens; `GatewayDeviceService` owns pairing/active/edit/delete/test behavior; `GatewayPinnedTls` and `GatewayProbeService` own full-pin TLS, short-fingerprint confirmation, and 3 s probing. Add the local console proxy/data plane in later tickets against this registry and device test states.
 - **Status**: `AgentStatusService` is the single place that assembles status JSON; `paired` reflects the persisted active Device Token hash. Keep the six-field redacted shape/extensions documented.
-- **Testing**: black-box tests use `TestSupport.cs` (`AgentProcess`, `RunCliAsync`, `StubHttpServer`, ephemeral ports, and `.test-tmp/` temp state). Keep tests on public process/HTTP/CLI seams and avoid admin/firewall changes.
+- **Testing**: black-box tests use `TestSupport.cs` and `GatewayTestSupport.cs` (`AgentProcess`/`GatewayProcess`, `RunCliAsync`, `StubHttpServer`/`StubCompanionServer`, ephemeral ports, and `.test-tmp/` temp state). Keep tests on public process/HTTP/CLI seams and avoid admin/firewall changes.
