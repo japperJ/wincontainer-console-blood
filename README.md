@@ -79,3 +79,16 @@ run_container(
 ```
 
 Open `http://localhost:8096` for the live console. The relay must stay running while the container is in live mode; without a reachable runtime the consolidated device-scoped API reports a structured `502 wincontainer-not-running` error and the UI shows the offline/Retry state.
+
+## Companion Agent (.NET 10 host)
+
+The .NET 10 C# companion host lives in `WincontainerConsole.slnx` (`src/WincontainerConsole.Core`, `src/WincontainerConsole.App`, `tests/WincontainerConsole.Tests`) and builds as `wincontainer-console-host.exe`.
+
+```powershell
+dotnet build WincontainerConsole.slnx
+dotnet test WincontainerConsole.slnx
+.\src\WincontainerConsole.App\bin\Debug\net10.0-windows\wincontainer-console-host.exe agent
+.\src\WincontainerConsole.App\bin\Debug\net10.0-windows\wincontainer-console-host.exe agent status
+```
+
+See [docs/companion-agent.md](docs/companion-agent.md) for commands, environment/config overrides, state and DPAPI details, `/agent/health`, status JSON, renewal/reset behavior, and extension seams for later tickets.

@@ -9,3 +9,7 @@
 /wincontainer_console
 
 node_modules/
+**/bin/
+**/obj/
+.test-tmp/
+/publish/
