@@ -105,7 +105,7 @@
     renderStackReview();
     try{
       const profiles=stackState.review?stackState.review.profiles:[];
-      const review=await api('/api/stacks/review',{method:'POST',backgroundRead:true,body:JSON.stringify({name,operation,profiles})});
+      const review=await api('/api/stacks/review',{method:'POST',nonBlockingSwitch:true,body:JSON.stringify({name,operation,profiles})});
       if(epoch!==stackState.epoch)return;
       stackState.review={name,operation,profiles,review};
       renderStackReview();
@@ -171,7 +171,7 @@
         const imported=project.projectName;
         stackState.outcome=null;
         stackState.review={name:imported,operation:'Up',profiles:[],review:null};
-        const review=await api('/api/stacks/review',{method:'POST',backgroundRead:true,body:JSON.stringify({name:imported,operation:'Up',profiles:[]})});
+        const review=await api('/api/stacks/review',{method:'POST',nonBlockingSwitch:true,body:JSON.stringify({name:imported,operation:'Up',profiles:[]})});
         stackState.review={name:imported,operation:'Up',profiles:[],review};
         renderStackReview();
       }

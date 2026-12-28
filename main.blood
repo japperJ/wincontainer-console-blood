@@ -51,6 +51,19 @@ priv const ROUTE_DEVICE_DELETE: u32 = 47
 priv const ROUTE_DEVICE_TEST: u32 = 48
 
 priv const SUPPORTED_TOOLS: str = "|wincontainer_health_check|wincontainer_get_version|wincontainer_list_containers|wincontainer_list_images|wincontainer_list_networks|wincontainer_list_volumes|wincontainer_inspect_container|wincontainer_inspect_image|wincontainer_inspect_volume|wincontainer_get_container_logs|wincontainer_exec_command|wincontainer_pull_image|wincontainer_load_image|wincontainer_remove_image|wincontainer_create_network|wincontainer_remove_network|wincontainer_create_volume|wincontainer_remove_volume|wincontainer_run_container|wincontainer_start_container|wincontainer_stop_container|wincontainer_restart_container|wincontainer_remove_container|wincontainer_rename_container|wincontainer_start_image_upload|wincontainer_upload_image_chunk|wincontainer_finish_image_upload|wincontainer_redeploy_web_only|"
+pub const CORS_ALLOW_ORIGIN: str = "*"
+pub const CORS_ALLOW_HEADERS: str = "Content-Type, X-Wincontainer-Device"
+pub const CORS_ALLOW_METHODS: str = "GET, POST, PUT, DELETE, OPTIONS"
+
+pub fn supported_tool_count() -> i64 {
+    let count: i64 = 0
+    for part in SUPPORTED_TOOLS.split("|") {
+        if !part.is_empty() {
+            count += 1
+        }
+    }
+    count
+}
 
 priv fn jstr(value: str) -> std.json.Value { std.json.Value.Str { value: value.clone() } }
 priv fn jbool(value: bool) -> std.json.Value { std.json.Value.Bool { value } }
@@ -72,16 +85,16 @@ pub fn json_error_code(status: u16, code: str, message: str) -> http.Response {
 
 pub fn with_cors(move res: http.Response) -> http.Response {
     res
-        .with_added_header("Access-Control-Allow-Origin", "*")
-        .with_added_header("Access-Control-Allow-Headers", "Content-Type, X-Wincontainer-Device")
-        .with_added_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        .with_added_header("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN)
+        .with_added_header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+        .with_added_header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
 }
 
 priv fn cors_config() -> http.CorsConfig {
     http.CorsConfig {
-        allow_origins: ["*"],
-        allow_methods: "GET, POST, PUT, DELETE, OPTIONS",
-        allow_headers: "Content-Type, X-Wincontainer-Device",
+        allow_origins: [CORS_ALLOW_ORIGIN],
+        allow_methods: CORS_ALLOW_METHODS,
+        allow_headers: CORS_ALLOW_HEADERS,
     }
 }
 
@@ -106,6 +119,54 @@ priv fn is_device_independent(rid: u32) -> bool {
     || rid == ROUTE_DEVICE_TEST
 }
 
+priv fn is_device_local_only(rid: u32) -> bool {
+    rid == ROUTE_IMAGE_BUILD_START
+    || rid == ROUTE_IMAGE_BUILD_STATUS
+    || rid == ROUTE_IMAGE_BUILD_CANCEL
+    || rid == ROUTE_FS_DIRS
+    || rid == ROUTE_IMAGES_RECREATE
+    || rid == ROUTE_CONTAINER_ACCESS_INFO
+    || rid == ROUTE_RUNTIME_STATS
+}
+
+pub fn is_fixture_mutation(rid: u32) -> bool {
+    rid == ROUTE_EXEC
+    || rid == ROUTE_ACTION
+    || rid == ROUTE_STACKS_REVIEW
+    || rid == ROUTE_STACKS_APPLY
+    || rid == ROUTE_STACKS_IMPORT
+    || rid == ROUTE_CONTAINER_START
+    || rid == ROUTE_CONTAINER_STOP
+    || rid == ROUTE_CONTAINER_REMOVE
+    || rid == ROUTE_CONTAINER_EXEC
+    || rid == ROUTE_CONTAINER_ACCESS
+    || rid == ROUTE_VOLUME_DELETE
+    || rid == ROUTE_IMAGE_DELETE
+    || rid == ROUTE_IMAGE_PULL
+    || rid == ROUTE_IMAGE_BUILD_START
+    || rid == ROUTE_IMAGE_BUILD_CANCEL
+    || rid == ROUTE_IMAGES_RECREATE
+    || rid == ROUTE_DEVICES_ACTIVE
+    || rid == ROUTE_DEVICE_ADD
+    || rid == ROUTE_DEVICE_UPDATE
+    || rid == ROUTE_DEVICE_DELETE
+    || rid == ROUTE_DEVICE_TEST
+}
+
+pub fn is_fixture_static(rid: u32) -> bool {
+    rid == ROUTE_INDEX
+    || rid == ROUTE_INDEX_HTML
+    || rid == ROUTE_CSS
+    || rid == ROUTE_WORKSPACE_CSS
+    || rid == ROUTE_JS
+    || rid == ROUTE_STACKS_JS
+    || rid == ROUTE_STACKS_CSS
+    || rid == ROUTE_CONTAINERS_JS
+    || rid == ROUTE_CONTAINERS_CSS
+    || rid == ROUTE_IMAGES_JS
+    || rid == ROUTE_IMAGES_CSS
+}
+
 pub fn gateway_unavailable() -> http.Response {
     with_cors(json_error_code(503, "console-gateway-unavailable", "The Console Gateway is not available"))
 }
@@ -114,28 +175,120 @@ pub fn upstream_unavailable(device: DeviceContext) -> http.Response {
     if device.is_local { wincontainer_unavailable() } else { gateway_unavailable() }
 }
 
-pub fn structured_upstream_response(status: u16, body: str, fallback_message: str) -> http.Response {
-    if body.trim().is_empty() {
-        if status >= 300 {
-            return with_cors(json_error(status, fallback_message))
-        }
-        return with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
+pub fn unknown_device_response() -> http.Response {
+    with_cors(json_error_code(404, "device-not-found", UNKNOWN_DEVICE_MESSAGE.clone()))
+}
+
+pub fn gateway_registry() -> Option<std.json.Value> needs { std.sys.Env, http.Client } {
+    let url = "${gateway_base_url()}/api/devices"
+    let request = try { http.ClientRequest.get(url).with_header("Accept", "application/json")? } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return .None,
     }
+    let response = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    if response.status >= 300 { return .None }
+    let text = try { response.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(parsed)
+}
+
+pub fn known_remote_devices_refresh(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, registry: std.json.Value) {
+    let devices = registry.get("devices") ?? .Null
+    let ids: Vec<str> = []
+    match devices {
+        .List { items } => {
+            for i in 0..items.len() {
+                let id = field_str(items.get(i), "id")
+                if !id.is_empty() && id != LOCAL_DEVICE_ID {
+                    ids.push(id)
+                }
+            }
+        },
+        _ => (),
+    }
+    std.sync.Shared.with_mutex<Map<str, bool>, ()>(known, |mut map: Map<str, bool>| -> () {
+        map.clear()
+        for id in ids {
+            map.insert(id.clone(), true)
+        }
+    })
+}
+
+pub fn known_remote_device_mark(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device_id: str) {
+    if device_id.is_empty() || device_id == LOCAL_DEVICE_ID { return }
+    std.sync.Shared.with_mutex<Map<str, bool>, ()>(known, |mut map: Map<str, bool>| -> () {
+        map.insert(device_id.clone(), true)
+    })
+}
+
+pub fn known_remote_device_forget(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device_id: str) {
+    if device_id.is_empty() { return }
+    let _ = std.sync.Shared.with_mutex<Map<str, bool>, Option<bool>>(known, |mut map: Map<str, bool>| -> Option<bool> {
+        map.remove(device_id.clone())
+    })
+}
+
+pub fn known_remote_device_is_known(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device_id: str) -> bool {
+    std.sync.Shared.with_mutex<Map<str, bool>, bool>(known, |mut map: Map<str, bool>| -> bool {
+        map.contains_str(device_id)
+    })
+}
+
+pub fn verify_known_remote_device(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device_id: str) -> Option<http.Response> needs { std.sys.Env, http.Client } {
+    if known_remote_device_is_known(known, device_id) { return .None }
+    match gateway_registry() {
+        .Some(registry) => {
+            known_remote_devices_refresh(known, registry)
+            if known_remote_device_is_known(known, device_id) { .None } else { .Some(unknown_device_response()) }
+        },
+        .None => .Some(unknown_device_response()),
+    }
+}
+
+priv enum UpstreamBody {
+    Empty,
+    Invalid,
+    Parsed { value: std.json.Value },
+}
+
+priv fn parse_upstream_body(body: str) -> UpstreamBody {
+    if body.trim().is_empty() { return .Empty }
     let parsed = try {
         std.json.Value.parse(body)?
     } catch {
         std.json.Bad { .. } => .Null,
     }
-    if parsed.is_null() {
-        if status >= 300 {
-            return with_cors(json_error(status, body.trim().clone()))
-        }
-        return with_cors(json_error(502, "Wincontainer returned an invalid response"))
-    }
-    with_cors(http.Response.json(status, parsed))
+    if parsed.is_null() { return .Invalid }
+    .Parsed { value: parsed }
 }
 
-priv fn handle_device_registry(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, rid: u32, req: http.Request) -> http.Response needs { std.sys.Env, http.Client } {
+pub fn structured_upstream_response(status: u16, body: str, fallback_message: str) -> http.Response {
+    match parse_upstream_body(body) {
+        .Empty => {
+            if status >= 300 {
+                with_cors(json_error(status, fallback_message))
+            } else {
+                with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
+            }
+        },
+        .Invalid => {
+            if status >= 300 {
+                with_cors(json_error(status, body.trim().clone()))
+            } else {
+                with_cors(json_error(502, "Wincontainer returned an invalid response"))
+            }
+        },
+        .Parsed { value } => with_cors(http.Response.json(status, value)),
+    }
+}
+
+priv fn handle_device_registry(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, known_remote_devices: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, rid: u32, req: http.Request) -> http.Response needs { std.sys.Env, http.Client } {
     let path = std.bytes.to_str(req.path()) ?? ""
     let raw_query = std.bytes.to_str(req.query()) ?? ""
     let delete_id = decode_path_value(req.param(0) ?? "")
@@ -185,32 +338,31 @@ priv fn handle_device_registry(states: std.sync.Shared<std.sync.Mutex<Map<str, M
     if rid == ROUTE_DEVICE_DELETE && status < 300 && !delete_id.is_empty() {
         mcp_evict(states, delete_id)
     }
-    if body_text.trim().is_empty() {
-        if status >= 300 {
-            return with_cors(json_error(status, "The Console Gateway returned HTTP ${status}"))
-        }
-        return with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
+    match parse_upstream_body(body_text) {
+        .Empty => {
+            if status >= 300 {
+                return with_cors(json_error(status, "The Console Gateway returned HTTP ${status}"))
+            }
+            return with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
+        },
+        .Invalid => {
+            let content = if content_type.is_empty() { "text/plain; charset=utf-8" } else { content_type }
+            return with_cors(http.Response.text(status, body_text).with_added_header("Content-Type", content))
+        },
+        .Parsed { value: parsed } => {
+            if status < 300 {
+                if rid == ROUTE_DEVICES {
+                    known_remote_devices_refresh(known_remote_devices, parsed)
+                } else if rid == ROUTE_DEVICE_ADD {
+                    let added_id = field_str(field_value(parsed, "device"), "id")
+                    known_remote_device_mark(known_remote_devices, added_id)
+                } else if rid == ROUTE_DEVICE_DELETE && !delete_id.is_empty() {
+                    known_remote_device_forget(known_remote_devices, delete_id)
+                }
+            }
+            with_cors(http.Response.json(status, parsed))
+        },
     }
-    let parsed = try {
-        std.json.Value.parse(body_text)?
-    } catch {
-        std.json.Bad { .. } => .Null,
-    }
-    if parsed.is_null() {
-        let content = if content_type.is_empty() { "text/plain; charset=utf-8" } else { content_type }
-        return with_cors(http.Response.text(status, body_text).with_added_header("Content-Type", content))
-    }
-    with_cors(http.Response.json(status, parsed))
-}
-
-priv fn is_device_local_only(rid: u32) -> bool {
-    rid == ROUTE_IMAGE_BUILD_START
-    || rid == ROUTE_IMAGE_BUILD_STATUS
-    || rid == ROUTE_IMAGE_BUILD_CANCEL
-    || rid == ROUTE_FS_DIRS
-    || rid == ROUTE_IMAGES_RECREATE
-    || rid == ROUTE_CONTAINER_ACCESS_INFO
-    || rid == ROUTE_RUNTIME_STATS
 }
 
 priv fn serve_static(rid: u32) -> http.Response needs { std.sys.Fs, std.sys.Env } {
@@ -279,6 +431,7 @@ priv fn serve_asset(path: str, content_type: str) -> http.Response needs { std.s
 layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Process, http.Client } {
     let mcp_states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>> = std.sync.Shared.new_mutex<Map<str, McpState>>(Map.new<str, McpState>())
     let image_build_jobs: std.sync.Shared<std.sync.Mutex<Map<str, ImageBuildJob>>> = std.sync.Shared.new_mutex<Map<str, ImageBuildJob>>(Map.new<str, ImageBuildJob>())
+    let known_remote_devices: std.sync.Shared<std.sync.Mutex<Map<str, bool>>> = std.sync.Shared.new_mutex<Map<str, bool>>(Map.new<str, bool>())
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
@@ -344,7 +497,7 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 return with_cors(http.Response.json(200, ob.finish()))
             }
             if rid == ROUTE_DEVICES || rid == ROUTE_DEVICES_ACTIVE || rid == ROUTE_DEVICE_ADD || rid == ROUTE_DEVICE_UPDATE || rid == ROUTE_DEVICE_DELETE || rid == ROUTE_DEVICE_TEST {
-                return handle_device_registry(mcp_states, rid, req)
+                return handle_device_registry(mcp_states, known_remote_devices, rid, req)
             }
             return serve_static(rid)
         }
@@ -353,6 +506,11 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             .Err(err) => {
                 return with_cors(json_error_code(device_error_status(err), device_error_code(err), device_error_message(err)))
             },
+        }
+        if !device.is_local && rid != ROUTE_DIAGNOSTICS {
+            if verify_known_remote_device(known_remote_devices, device.id) is .Some(unknown) {
+                return unknown
+            }
         }
         if !device.is_local && is_device_local_only(rid) {
             return with_cors(json_error_code(403, "device-local-only", "Not available on a Remote Device in this version"))
@@ -427,7 +585,7 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             return upstream_unavailable(device)
         }
         if rid == ROUTE_TEMPLATES { return handle_live_templates(mcp_states, device) }
-        if rid == ROUTE_DIAGNOSTICS { return handle_diagnostics(mcp_states, device) }
+        if rid == ROUTE_DIAGNOSTICS { return handle_diagnostics(mcp_states, known_remote_devices, device) }
         if rid == ROUTE_STACKS { return handle_stacks(device) }
         if rid == ROUTE_STACKS_REVIEW { return handle_stack_review(device, req) }
         if rid == ROUTE_STACKS_APPLY { return handle_stack_apply(device, req) }

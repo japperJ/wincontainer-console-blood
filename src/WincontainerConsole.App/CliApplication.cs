@@ -36,13 +36,7 @@ internal static class CliApplication
             return 2;
         }
 
-        var index = 1;
-        var command = "run";
-        if (index < args.Length && !args[index].StartsWith("--", StringComparison.Ordinal))
-        {
-            command = args[index++];
-        }
-
+        var (command, index) = ParseCommand(args);
         if (command is not ("run" or "status" or "pair" or "unpair" or "renew-cert" or "reset"))
         {
             Console.Error.WriteLine($"Unknown agent command '{command}'.");
@@ -50,40 +44,19 @@ internal static class CliApplication
             return 2;
         }
 
-        string? stateDirectory = null;
-        string? port = null;
-        string? upstream = null;
-        while (index < args.Length)
+        if (!TryParseOptions(args, index, ["--state-dir", "--port", "--upstream"], out var options, out var optionError))
         {
-            var option = args[index++];
-            if (index >= args.Length)
-            {
-                Console.Error.WriteLine($"Missing value for option '{option}'.");
-                return 2;
-            }
-
-            var value = args[index++];
-            switch (option)
-            {
-                case "--state-dir":
-                    stateDirectory = value;
-                    break;
-                case "--port":
-                    port = value;
-                    break;
-                case "--upstream":
-                    upstream = value;
-                    break;
-                default:
-                    Console.Error.WriteLine($"Unknown option '{option}'.");
-                    return 2;
-            }
+            Console.Error.WriteLine(optionError);
+            return 2;
         }
 
         AgentSettings settings;
         try
         {
-            settings = AgentSettings.Resolve(new AgentCliOverrides(stateDirectory, port, upstream));
+            settings = AgentSettings.Resolve(new AgentCliOverrides(
+                options.GetValueOrDefault("--state-dir"),
+                options.GetValueOrDefault("--port"),
+                options.GetValueOrDefault("--upstream")));
         }
         catch (AgentSettingsException exception)
         {
@@ -132,37 +105,67 @@ internal static class CliApplication
             }
         }
 
-        using var shutdown = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, eventArgs) =>
-        {
-            eventArgs.Cancel = true;
-            shutdown.Cancel();
-        };
+        return await RunHostAsync(
+            token => new AgentHost(settings).RunAsync(token),
+            exception =>
+            {
+                if (exception is not AgentPortInUseException portInUse)
+                {
+                    return null;
+                }
 
-        try
-        {
-            var host = new AgentHost(settings);
-            await host.RunAsync(shutdown.Token);
-            return 0;
-        }
-        catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
-        {
-            return 0;
-        }
-        catch (AgentPortInUseException exception)
-        {
-            Console.Error.WriteLine(
-                $"Port {exception.Port} is already in use. Stop the process using that port or choose a different port with --port or WINCONTAINER_AGENT_PORT.");
-            return 3;
-        }
-        catch (Exception exception)
-        {
-            Console.Error.WriteLine(exception.Message);
-            return 1;
-        }
+                Console.Error.WriteLine(
+                    $"Port {portInUse.Port} is already in use. Stop the process using that port or choose a different port with --port or WINCONTAINER_AGENT_PORT.");
+                return 3;
+            });
     }
 
     private static async Task<int> RunGatewayAsync(string[] args)
+    {
+        var (command, index) = ParseCommand(args);
+        if (command != "run")
+        {
+            Console.Error.WriteLine($"Unknown gateway command '{command}'.");
+            Console.Error.WriteLine(Usage);
+            return 2;
+        }
+
+        if (!TryParseOptions(args, index, ["--state-dir", "--port", "--bind"], out var options, out var optionError))
+        {
+            Console.Error.WriteLine(optionError);
+            return 2;
+        }
+
+        GatewaySettings settings;
+        try
+        {
+            settings = GatewaySettings.Resolve(new GatewayCliOverrides(
+                options.GetValueOrDefault("--state-dir"),
+                options.GetValueOrDefault("--port"),
+                options.GetValueOrDefault("--bind")));
+        }
+        catch (GatewaySettingsException exception)
+        {
+            Console.Error.WriteLine(exception.Message);
+            return 2;
+        }
+
+        return await RunHostAsync(
+            token => new GatewayHost(settings).RunAsync(token),
+            exception =>
+            {
+                if (exception is not GatewayPortInUseException portInUse)
+                {
+                    return null;
+                }
+
+                Console.Error.WriteLine(
+                    $"Port {portInUse.Port} is already in use. Stop the process using that port or choose a different port with --port or WINCONTAINER_GATEWAY_PORT.");
+                return 3;
+            });
+    }
+
+    private static (string Command, int NextIndex) ParseCommand(string[] args)
     {
         var index = 1;
         var command = "run";
@@ -171,54 +174,44 @@ internal static class CliApplication
             command = args[index++];
         }
 
-        if (command != "run")
-        {
-            Console.Error.WriteLine($"Unknown gateway command '{command}'.");
-            Console.Error.WriteLine(Usage);
-            return 2;
-        }
+        return (command, index);
+    }
 
-        string? stateDirectory = null;
-        string? port = null;
-        string? bind = null;
+    private static bool TryParseOptions(
+        string[] args,
+        int startIndex,
+        string[] allowedOptions,
+        out Dictionary<string, string> options,
+        out string? error)
+    {
+        options = new Dictionary<string, string>(StringComparer.Ordinal);
+        error = null;
+        var index = startIndex;
         while (index < args.Length)
         {
             var option = args[index++];
             if (index >= args.Length)
             {
-                Console.Error.WriteLine($"Missing value for option '{option}'.");
-                return 2;
+                error = $"Missing value for option '{option}'.";
+                return false;
             }
 
-            var value = args[index++];
-            switch (option)
+            if (!allowedOptions.Contains(option, StringComparer.Ordinal))
             {
-                case "--state-dir":
-                    stateDirectory = value;
-                    break;
-                case "--port":
-                    port = value;
-                    break;
-                case "--bind":
-                    bind = value;
-                    break;
-                default:
-                    Console.Error.WriteLine($"Unknown option '{option}'.");
-                    return 2;
+                error = $"Unknown option '{option}'.";
+                return false;
             }
+
+            options[option] = args[index++];
         }
 
-        GatewaySettings settings;
-        try
-        {
-            settings = GatewaySettings.Resolve(new GatewayCliOverrides(stateDirectory, port, bind));
-        }
-        catch (GatewaySettingsException exception)
-        {
-            Console.Error.WriteLine(exception.Message);
-            return 2;
-        }
+        return true;
+    }
 
+    private static async Task<int> RunHostAsync(
+        Func<CancellationToken, Task> run,
+        Func<Exception, int?> mapExpectedFailure)
+    {
         using var shutdown = new CancellationTokenSource();
         ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
         {
@@ -229,22 +222,21 @@ internal static class CliApplication
 
         try
         {
-            var host = new GatewayHost(settings);
-            await host.RunAsync(shutdown.Token);
+            await run(shutdown.Token);
             return 0;
         }
         catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
         {
             return 0;
         }
-        catch (GatewayPortInUseException exception)
-        {
-            Console.Error.WriteLine(
-                $"Port {exception.Port} is already in use. Stop the process using that port or choose a different port with --port or WINCONTAINER_GATEWAY_PORT.");
-            return 3;
-        }
         catch (Exception exception)
         {
+            var expectedExitCode = mapExpectedFailure(exception);
+            if (expectedExitCode is not null)
+            {
+                return expectedExitCode.Value;
+            }
+
             Console.Error.WriteLine(exception.Message);
             return 1;
         }

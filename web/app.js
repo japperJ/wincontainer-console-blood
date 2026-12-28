@@ -60,8 +60,10 @@ function probeLabel(entry){if(!entry)return 'Not checked';if(PROBE_STATE_LABELS[
 function probeErrorState(error){if(!error)return 'device-offline';if(error.code==='probe-timeout'||error.code==='request-timeout')return 'probe-timeout';if(error.code==='console-gateway-unavailable')return 'console-gateway-unavailable';if(error.data&&error.data.state)return error.data.state;const known=['device-offline','identity-changed','pairing-revoked','wincontainer-not-running','incompatible-companion'];if(known.includes(error.code))return error.code;if(Number(error.status)===503)return 'console-gateway-unavailable';return 'device-offline'}
 function activeDeviceState(){if(state.switching)return {label:'Switching…',cls:'busy'};if(isFixtureMode())return {label:'Read-only demo',cls:'connected'};if(state.offline)return {label:'Offline',cls:'offline'};if(!state.snapshot)return {label:'Connecting…',cls:'busy'};if(state.snapshot.healthy===false)return {label:'Degraded',cls:'degraded'};return {label:'Connected',cls:'connected'}}
 function deviceItemState(device){const active=device.id===activeDeviceId();if(active){const status=activeDeviceState();return {label:status.label,cls:status.cls}}if(isFixtureDevice(device))return {label:'Read-only demo',cls:'connected'};if(device.kind==='local')return {label:'Available locally',cls:'connected'};const probe=state.probes[device.id];if(!probe)return {label:'Not checked',cls:'degraded'};const label=probeLabel(probe);const cls=probe.state==='ready'?'connected':probe.state==='checking'?'busy':'offline';return {label,cls}}
-function probeMeta(probe){if(!probe)return '';if(probe.state==='checking')return 'Checking device status…';const parts=[];if(probe.wincontainerVersion)parts.push(`Wincontainer ${probe.wincontainerVersion}`);if(typeof probe.containerCount==='number')parts.push(`${probe.containerCount} container${probe.containerCount===1?'':'s'}`);if(probeExplanation(probe))parts.push(probeExplanation(probe));return parts.join(' · ')}
-function deviceItemMeta(device,isActive){const parts=[];if(isActive){if(state.offline){parts.push(state.offline.message||'Device is offline')}else if(state.switching){parts.push('Clearing previous device data…')}else if(state.snapshot){if(state.snapshot.version)parts.push(state.snapshot.version);if(Array.isArray(state.snapshot.containers))parts.push(`${state.snapshot.containers.length} container${state.snapshot.containers.length===1?'':'s'}`)}}else if(device.kind==='remote'){const probe=state.probes[device.id];if(probe){if(probe.state==='checking')return 'Checking device status…';if(probe.wincontainerVersion)parts.push(`Wincontainer ${probe.wincontainerVersion}`);if(typeof probe.containerCount==='number')parts.push(`${probe.containerCount} container${probe.containerCount===1?'':'s'}`);if(probeExplanation(probe))parts.push(probeExplanation(probe))}}return parts.join(' · ')}
+function containerCountLabel(count){return `${count} container${count===1?'':'s'}`}
+function appendProbeDetails(parts,probe){if(probe.wincontainerVersion)parts.push(`Wincontainer ${probe.wincontainerVersion}`);if(typeof probe.containerCount==='number')parts.push(containerCountLabel(probe.containerCount));const explanation=probeExplanation(probe);if(explanation)parts.push(explanation)}
+function probeMeta(probe){if(!probe)return '';if(probe.state==='checking')return 'Checking device status…';const parts=[];appendProbeDetails(parts,probe);return parts.join(' · ')}
+function deviceItemMeta(device,isActive){const parts=[];if(isActive){if(state.offline){parts.push(state.offline.message||'Device is offline')}else if(state.switching){parts.push('Clearing previous device data…')}else if(state.snapshot){if(state.snapshot.version)parts.push(state.snapshot.version);if(Array.isArray(state.snapshot.containers))parts.push(containerCountLabel(state.snapshot.containers.length))}}else if(device.kind==='remote'){const probe=state.probes[device.id];if(probe){if(probe.state==='checking')return 'Checking device status…';appendProbeDetails(parts,probe)}}return parts.join(' · ')}
 function switchBlocked(){return state.pendingMutations>0}
 const FIXTURE_DISABLED_SELECTORS=['[data-action]','[data-im-delete]','[data-im-update]','[data-ct-row-action]','[data-ct-group-action]','[data-stack-action]','[data-stack-apply]','[data-stack-profiles]','[data-tpl-pull]','[data-tpl-create]','[data-tpl-create-all]','#ct-detail-start','#ct-detail-stop','#ct-detail-delete','#ct-access-toggle','#ct-shell-selector','#ct-shell-command','#ct-shell-run','#ct-files-import','#ct-files-import-input','#ct-files-refresh','#ct-file-edit','#ct-file-save','#ct-file-delete','#ct-file-export','#im-build-open','#im-detail-delete','#im-detail-update','#im-build-context','#im-build-browse','#im-build-dockerfile','#im-build-tag','#im-build-args','#im-build-target','#im-build-labels','#im-build-nocache','#im-build-pull','#im-build-cancel','#im-build-submit','#im-folder-up','#im-folder-select','#stack-import-name','#stack-import-yaml','#stack-import-button','#dialog-submit','#dialog-fields input','#dialog-fields textarea','#dialog-fields select','#exec-command','#exec-form button[type="submit"]'];
 function applyFixtureModeUI(){const on=isFixtureMode();const banner=$('#fixture-banner');if(banner)banner.hidden=!on;document.body.classList.toggle('fixture-mode',on);if(on){FIXTURE_DISABLED_SELECTORS.forEach(selector=>{$$(selector).forEach(element=>{if(element.matches('button,input,textarea,select'))element.disabled=true;element.setAttribute('aria-disabled','true')})})}applyDeviceLocalUI()}
@@ -110,6 +112,9 @@ function renderSwitcher(){
  if($('#manage-devices-dialog')&&$('#manage-devices-dialog').open)renderManageDevices();
 }
 function setSwitcherMenuOpen(open){state.menuOpen=!!open;renderSwitcher();if(state.menuOpen)probeInactiveRemoteDevices()}
+function probeOutcomeFromResult(deviceId,result,fallbackMessage=''){const probe={...(result||{}),deviceId,state:(result&&result.state)||'ready'};if(fallbackMessage&&probe.state==='console-gateway-unavailable'&&!probe.message)probe.message=fallbackMessage;return probe}
+function probeOutcomeFromError(deviceId,error){return {deviceId,state:probeErrorState(error),message:managementErrorMessage(error,'Device could not be reached.')}}
+function markGatewayUnavailable(stateName,message){if(stateName!=='console-gateway-unavailable')return;state.gatewayUnavailable=true;state.gatewayMessage=message||''}
 async function probeInactiveRemoteDevices(){
  if(isFixtureMode()||state.gatewayUnavailable)return;
 const probeGeneration=state.probeGeneration=(state.probeGeneration||0)+1;
@@ -121,12 +126,12 @@ const probeGeneration=state.probeGeneration=(state.probeGeneration||0)+1;
   try{
    const result=await fetchJson(`${API_BASE}/api/devices/${encodeURIComponent(device.id)}/test`,{method:'POST',management:true,timeoutMs:3000,timeoutCode:'probe-timeout'});
   if(probeGeneration!==state.probeGeneration||!state.devices.some(item=>item.id===device.id))return;
-   state.probes[device.id]={...(result||{}),deviceId:device.id,state:(result&&result.state)||'ready'};
+   state.probes[device.id]=probeOutcomeFromResult(device.id,result);
   }catch(error){
   if(probeGeneration!==state.probeGeneration||!state.devices.some(item=>item.id===device.id))return;
-   const probeState=probeErrorState(error);
-   if(probeState==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=(error&&error.message)||''}
-   state.probes[device.id]={deviceId:device.id,state:probeState,message:managementErrorMessage(error,'Device could not be reached.')};
+   const probe=probeOutcomeFromError(device.id,error);
+   markGatewayUnavailable(probe.state,(error&&error.message)||'');
+   state.probes[device.id]=probe;
   }
   renderSwitcher();
  }));
@@ -176,12 +181,12 @@ async function fetchJson(url,options={}){
  const management=opts.management===true||path.startsWith('/api/devices');
  const timeoutMs=Number(opts.timeoutMs||0);
  const timeoutCode=opts.timeoutCode||'request-timeout';
- const backgroundRead=opts.backgroundRead===true;
+ const nonBlockingSwitch=opts.nonBlockingSwitch===true;
  const backgroundBuild=opts.backgroundBuild===true;
  const deviceId=opts.deviceId!=null?String(opts.deviceId):null;
- delete opts.management;delete opts.timeoutMs;delete opts.timeoutCode;delete opts.backgroundRead;delete opts.backgroundBuild;delete opts.deviceId;
+ delete opts.management;delete opts.timeoutMs;delete opts.timeoutCode;delete opts.nonBlockingSwitch;delete opts.backgroundBuild;delete opts.deviceId;
  if(isFixtureMode()&&!readOnly){const err=apiRequestError(fixtureReadOnlyMessage(),403,'fixture-read-only',{fixture:true,source:'fixture'});toast(err.message,'error');throw err}
- const trackedMutation=!readOnly&&!management&&!backgroundRead&&!backgroundBuild;
+ const trackedMutation=!readOnly&&!management&&!nonBlockingSwitch&&!backgroundBuild;
  const generation=state.generation;
  const controller=new AbortController();
  const externalSignal=opts.signal;
@@ -248,6 +253,17 @@ async function reloadActiveDeviceViews(){
  showView(view);
  if(view==='toolbox')renderTools();
 }
+function resetForActiveDeviceChange(newDeviceId){
+ state.switching=newDeviceId;
+ state.probeGeneration=(state.probeGeneration||0)+1;
+ state.generation+=1;
+ state.abortControllers.forEach(controller=>{try{controller.abort()}catch(error){/* ignore */}});
+ state.abortControllers.clear();
+ runLifecycle('suspend');
+ closeAllDialogs();
+ runLifecycle('clear');
+ clearTransientAppData();
+}
 async function switchActiveDevice(targetId){
  const target=state.devices.find(device=>String(device.id)===String(targetId));
  if(!target||state.switching)return;
@@ -258,16 +274,8 @@ async function switchActiveDevice(targetId){
  state.menuOpen=false;
  const previous={...state.activeDevice};
  const previousRegistryId=state.registryActiveId;
- state.switching=target.id;
- state.probeGeneration=(state.probeGeneration||0)+1;
- state.generation+=1;
- state.abortControllers.forEach(controller=>{try{controller.abort()}catch(error){/* ignore */}});
- state.abortControllers.clear();
+ resetForActiveDeviceChange(target.id);
  renderSwitcher();
- runLifecycle('suspend');
- closeAllDialogs();
- runLifecycle('clear');
- clearTransientAppData();
  setActiveDevice(target);
  state.registryActiveId=target.id;
  renderOfflineState();
@@ -368,14 +376,13 @@ async function testRemoteDevice(deviceId){
  state.testingDevices[deviceId]=true;renderSwitcher();
  try{
   const result=await fetchJson(`${API_BASE}/api/devices/${encodeURIComponent(deviceId)}/test`,{method:'POST',management:true,timeoutMs:3000,timeoutCode:'probe-timeout'});
-  const test={...(result||{}),deviceId,state:(result&&result.state)||'ready'};
-  if(test.state==='console-gateway-unavailable'&&!test.message)test.message=GATEWAY_UNAVAILABLE_MESSAGE;
+  const test=probeOutcomeFromResult(deviceId,result,GATEWAY_UNAVAILABLE_MESSAGE);
   state.deviceTests[deviceId]=test;state.probes[deviceId]=test;
-  if(test.state==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=test.message||GATEWAY_UNAVAILABLE_MESSAGE}
+  markGatewayUnavailable(test.state,test.message||GATEWAY_UNAVAILABLE_MESSAGE);
  }catch(error){
-  const test={deviceId,state:probeErrorState(error),message:managementErrorMessage(error,'Device could not be reached.')};
+  const test=probeOutcomeFromError(deviceId,error);
   state.deviceTests[deviceId]=test;state.probes[deviceId]=test;
-  if(test.state==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=test.message}
+  markGatewayUnavailable(test.state,test.message);
  }finally{delete state.testingDevices[deviceId];renderSwitcher()}
 }
 async function confirmRemoveDevice(){
@@ -392,15 +399,8 @@ async function confirmRemoveDevice(){
   const resolvedActive=result&&result.activeDeviceId!=null?String(result.activeDeviceId):'local';
   if(wasActive||resolvedActive!==activeDeviceId()){
    closeRemoveDevice();
-   state.menuOpen=false;state.switching=resolvedActive;
-   state.probeGeneration=(state.probeGeneration||0)+1;
-   state.generation+=1;
-   state.abortControllers.forEach(controller=>{try{controller.abort()}catch(error){/* ignore */}});
-   state.abortControllers.clear();
-   runLifecycle('suspend');
-   closeAllDialogs();
-   runLifecycle('clear');
-   clearTransientAppData();
+   state.menuOpen=false;
+   resetForActiveDeviceChange(resolvedActive);
    await loadDevices();
    state.offline=null;state.probes={};state.deviceTests={};
    renderOfflineState();render();

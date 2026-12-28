@@ -18,19 +18,14 @@ pub fn fixture_mode_enabled() -> bool needs { std.sys.Env } {
     }
 }
 
-priv fn fixture_add_headers(move res: http.Response) -> http.Response {
-    res
-        .with_added_header("Access-Control-Allow-Origin", "*")
-        .with_added_header("Access-Control-Allow-Headers", "Content-Type, X-Wincontainer-Device")
-        .with_added_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        .with_added_header("Access-Control-Expose-Headers", FIXTURE_HEADER)
-        .with_added_header(FIXTURE_HEADER, "true")
-}
-
 priv fn fixture_mark_existing(move res: http.Response) -> http.Response {
     res
         .with_added_header("Access-Control-Expose-Headers", FIXTURE_HEADER)
         .with_added_header(FIXTURE_HEADER, "true")
+}
+
+priv fn fixture_add_headers(move res: http.Response) -> http.Response {
+    fixture_mark_existing(with_cors(res))
 }
 
 priv fn fixture_json(status: u16, value: std.json.Value) -> http.Response {
@@ -73,44 +68,6 @@ priv fn fixture_resolve_device(header: Option<str>) -> Result<bool, DeviceResolu
             }
         },
     }
-}
-
-priv fn is_fixture_mutation(rid: u32) -> bool {
-    rid == ROUTE_EXEC
-    || rid == ROUTE_ACTION
-    || rid == ROUTE_STACKS_REVIEW
-    || rid == ROUTE_STACKS_APPLY
-    || rid == ROUTE_STACKS_IMPORT
-    || rid == ROUTE_CONTAINER_START
-    || rid == ROUTE_CONTAINER_STOP
-    || rid == ROUTE_CONTAINER_REMOVE
-    || rid == ROUTE_CONTAINER_EXEC
-    || rid == ROUTE_CONTAINER_ACCESS
-    || rid == ROUTE_VOLUME_DELETE
-    || rid == ROUTE_IMAGE_DELETE
-    || rid == ROUTE_IMAGE_PULL
-    || rid == ROUTE_IMAGE_BUILD_START
-    || rid == ROUTE_IMAGE_BUILD_CANCEL
-    || rid == ROUTE_IMAGES_RECREATE
-    || rid == ROUTE_DEVICES_ACTIVE
-    || rid == ROUTE_DEVICE_ADD
-    || rid == ROUTE_DEVICE_UPDATE
-    || rid == ROUTE_DEVICE_DELETE
-    || rid == ROUTE_DEVICE_TEST
-}
-
-priv fn is_fixture_static(rid: u32) -> bool {
-    rid == ROUTE_INDEX
-    || rid == ROUTE_INDEX_HTML
-    || rid == ROUTE_CSS
-    || rid == ROUTE_WORKSPACE_CSS
-    || rid == ROUTE_JS
-    || rid == ROUTE_STACKS_JS
-    || rid == ROUTE_STACKS_CSS
-    || rid == ROUTE_CONTAINERS_JS
-    || rid == ROUTE_CONTAINERS_CSS
-    || rid == ROUTE_IMAGES_JS
-    || rid == ROUTE_IMAGES_CSS
 }
 
 priv fn fixture_known_container(id: str) -> bool {
@@ -207,10 +164,17 @@ priv fn fixture_templates() -> http.Response needs { std.sys.Clock } {
 
 priv fn fixture_diagnostics() -> http.Response needs { std.sys.Clock } {
     let ob = fixture_object()
+    ob.push("deviceId", jstr(DEMO_DEVICE_ID))
+    ob.push("requestedDeviceId", jstr(DEMO_DEVICE_ID))
+    ob.push("activeDeviceId", jstr(DEMO_DEVICE_ID))
+    ob.push("deviceName", jstr(DEMO_DEVICE_NAME))
+    ob.push("deviceKind", jstr("fixture"))
+    ob.push("isLocal", jbool(false))
+    ob.push("connectionState", jstr("ready"))
     ob.push("adapter", jstr("fixture"))
     ob.push("mcpEndpoint", jstr(""))
     ob.push("restBaseUrl", jstr("http://127.0.0.1:5123"))
-    ob.push("toolCount", jint(28))
+    ob.push("toolCount", jint(supported_tool_count()))
     ob.push("rest", std.json.Value.parse(FIXTURE_REST_DIAGNOSTICS) ?? .Null)
     ob.push("checkedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
     fixture_json(200, ob.finish())
@@ -289,7 +253,6 @@ priv fn fixture_fs_dirs() -> http.Response {
 }
 
 fn fixture_read(rid: u32, req: http.Request) -> http.Response needs { std.sys.Clock } {
-    if rid == ROUTE_HEALTHZ { return fixture_health() }
     if rid == ROUTE_SNAPSHOT { return fixture_snapshot() }
     if rid == ROUTE_INSPECT {
         let pairs = query_pairs(req)

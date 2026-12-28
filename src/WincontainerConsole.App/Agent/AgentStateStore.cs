@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -86,67 +85,23 @@ internal sealed class AgentStateStore
     {
         Directory.CreateDirectory(_stateDirectory);
         var contents = JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions);
-        var temporaryPath = Path.Combine(_stateDirectory, $".{StateFileName}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllBytes(temporaryPath, contents);
-            File.Move(temporaryPath, _statePath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temporaryPath))
-            {
-                File.Delete(temporaryPath);
-            }
-        }
+        StatePersistence.WriteAtomically(_statePath, contents, flushToDisk: false);
     }
 
     private FileStream AcquireLock()
     {
         Directory.CreateDirectory(_stateDirectory);
-        var stopwatch = Stopwatch.StartNew();
-        while (true)
-        {
-            try
-            {
-                return new FileStream(_lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException exception) when (stopwatch.Elapsed < LockTimeout)
-            {
-                Thread.Sleep(LockRetryDelay);
-                _ = exception;
-            }
-            catch (IOException exception)
-            {
-                throw new IOException(
-                    $"Could not acquire the agent state lock for '{_stateDirectory}'.",
-                    exception);
-            }
-        }
+        return StatePersistence.AcquireLock(
+            _lockPath,
+            LockTimeout,
+            LockRetryDelay,
+            exception => new IOException(
+                $"Could not acquire the agent state lock for '{_stateDirectory}'.",
+                exception));
     }
 
-    private static bool IsValidHashOrNull(string? hash)
-    {
-        if (hash is null)
-        {
-            return true;
-        }
-
-        if (hash.Length != 64)
-        {
-            return false;
-        }
-
-        foreach (var character in hash)
-        {
-            if (!Uri.IsHexDigit(character))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    private static bool IsValidHashOrNull(string? hash) =>
+        hash is null || StatePersistence.IsHexSha256(hash);
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {

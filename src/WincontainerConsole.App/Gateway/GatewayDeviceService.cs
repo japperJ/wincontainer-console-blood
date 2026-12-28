@@ -265,7 +265,7 @@ internal sealed class GatewayDeviceService
         var pinState = new PairingPinState(expectedShortPin);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(PairingTimeout);
-        using var http = GatewayPinnedHttpClientFactory.CreateForPairing(expectedShortPin, pinState, ConnectTimeout);
+        using var http = GatewayPinnedHttpClientFactory.CreateForPairing(pinState, ConnectTimeout);
 
         var healthResult = await CheckPairingHealthAsync(http, host, port, pinState, cancellationToken, timeout.Token);
         if (healthResult is not null)
@@ -339,7 +339,7 @@ internal sealed class GatewayDeviceService
         CancellationToken timeoutToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, GatewayAddress.BuildUri(host, port, AgentProtocol.HealthPath));
-        var (response, failed) = await SendAsync(http, request, cancellationToken, timeoutToken);
+        var (response, failed) = await GatewayHttp.SendAsync(http, request, cancellationToken, timeoutToken);
         if (failed)
         {
             return PairTransportFailure(pinState);
@@ -352,7 +352,7 @@ internal sealed class GatewayDeviceService
                 return IncompatibleCompanion();
             }
 
-            var body = await ReadBodyAsync(response, cancellationToken, timeoutToken);
+            var body = await GatewayHttp.ReadBodyAsync(response, cancellationToken, timeoutToken);
             if (body is null)
             {
                 return PairTransportFailure(pinState);
@@ -392,7 +392,7 @@ internal sealed class GatewayDeviceService
                 Encoding.UTF8,
                 "application/json")
         };
-        var (response, failed) = await SendAsync(http, request, cancellationToken, timeoutToken);
+        var (response, failed) = await GatewayHttp.SendAsync(http, request, cancellationToken, timeoutToken);
         if (failed || response is null)
         {
             return (null, PairTransportFailure(pinState));
@@ -400,7 +400,7 @@ internal sealed class GatewayDeviceService
 
         using (response)
         {
-            var body = await ReadBodyAsync(response, cancellationToken, timeoutToken);
+            var body = await GatewayHttp.ReadBodyAsync(response, cancellationToken, timeoutToken);
             if (body is null)
             {
                 return (null, PairTransportFailure(pinState));
@@ -448,62 +448,6 @@ internal sealed class GatewayDeviceService
         }
 
         return InvalidPairingResponse();
-    }
-
-    private static async Task<(HttpResponseMessage? Response, bool Failed)> SendAsync(
-        HttpClient client,
-        HttpRequestMessage request,
-        CancellationToken cancellationToken,
-        CancellationToken timeoutToken)
-    {
-        try
-        {
-            var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeoutToken);
-            return (response, false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            return (null, true);
-        }
-        catch (HttpRequestException)
-        {
-            return (null, true);
-        }
-        catch (IOException)
-        {
-            return (null, true);
-        }
-        catch (System.Net.Sockets.SocketException)
-        {
-            return (null, true);
-        }
-    }
-
-    private static async Task<string?> ReadBodyAsync(
-        HttpResponseMessage response,
-        CancellationToken cancellationToken,
-        CancellationToken timeoutToken)
-    {
-        try
-        {
-            return await response.Content.ReadAsStringAsync(timeoutToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            return null;
-        }
-        catch (IOException)
-        {
-            return null;
-        }
     }
 
     private static bool TryParseShortFingerprint(string? value, out byte[] bytes)

@@ -20,171 +20,122 @@ internal sealed class GatewayProbeService
         using var client = GatewayPinnedHttpClientFactory.CreateForFullPin(target.FullPinHex, pinState, ProbeTimeout);
 
         var healthUri = GatewayAddress.BuildUri(target.Host, target.Port, AgentProtocol.HealthPath);
-        using (var request = new HttpRequestMessage(HttpMethod.Get, healthUri))
+        var healthCall = await SendProbeRequestAsync(
+            client,
+            target,
+            healthUri,
+            authenticated: false,
+            pinState,
+            cancellationToken,
+            token);
+        if (healthCall.Failure is not null)
         {
-            var (response, failed) = await SendAsync(client, request, cancellationToken, token);
-            if (failed)
-            {
-                if (pinState.Mismatch)
-                {
-                    return Result(target.DeviceId, GatewayProtocol.StateIdentityChanged);
-                }
+            return healthCall.Failure;
+        }
 
-                return Result(target.DeviceId, GatewayProtocol.StateDeviceOffline);
-            }
-
-            using (response)
-            {
-                if (response!.StatusCode != HttpStatusCode.OK)
-                {
-                    return Result(target.DeviceId, GatewayProtocol.StateIncompatibleCompanion);
-                }
-
-                var body = await ReadBodyAsync(response, cancellationToken, token);
-                if (body is null || !IsCompatibleHealth(body))
-                {
-                    return Result(target.DeviceId, GatewayProtocol.StateIncompatibleCompanion);
-                }
-            }
+        if (!IsCompatibleHealth(healthCall.Body!))
+        {
+            return Result(target.DeviceId, GatewayProtocol.StateIncompatibleCompanion);
         }
 
         var wincontainerVersion = (string?)null;
         var apiHealthUri = GatewayAddress.BuildUri(target.Host, target.Port, "/api/health");
-        using (var request = new HttpRequestMessage(HttpMethod.Get, apiHealthUri))
+        var apiHealthCall = await SendProbeRequestAsync(
+            client,
+            target,
+            apiHealthUri,
+            authenticated: true,
+            pinState,
+            cancellationToken,
+            token);
+        if (apiHealthCall.Failure is not null)
         {
-            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", target.Token);
-            var (response, failed) = await SendAsync(client, request, cancellationToken, token);
-            if (failed)
-            {
-                return pinState.Mismatch
-                    ? Result(target.DeviceId, GatewayProtocol.StateIdentityChanged)
-                    : Result(target.DeviceId, GatewayProtocol.StateDeviceOffline);
-            }
-
-            using (response)
-            {
-                if (response!.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                {
-                    return Result(target.DeviceId, GatewayProtocol.StatePairingRevoked);
-                }
-
-                if (!response.IsSuccessStatusCode)
-                {
-                    return Result(target.DeviceId, MapApiFailure(response.StatusCode));
-                }
-
-                var body = await ReadBodyAsync(response, cancellationToken, token);
-                if (body is null)
-                {
-                    return pinState.Mismatch
-                        ? Result(target.DeviceId, GatewayProtocol.StateIdentityChanged)
-                        : Result(target.DeviceId, GatewayProtocol.StateDeviceOffline);
-                }
-
-                var health = ParseApiHealth(body, out var healthState);
-                if (healthState != GatewayProtocol.StateReady)
-                {
-                    return Result(target.DeviceId, healthState);
-                }
-
-                wincontainerVersion = health;
-            }
+            return apiHealthCall.Failure;
         }
 
-        int? containerCount = null;
+        var health = ParseApiHealth(apiHealthCall.Body!, out var healthState);
+        if (healthState != GatewayProtocol.StateReady)
+        {
+            return Result(target.DeviceId, healthState);
+        }
+
+        wincontainerVersion = health;
+
         var containersUri = GatewayAddress.BuildUri(target.Host, target.Port, "/api/containers");
-        using (var request = new HttpRequestMessage(HttpMethod.Get, containersUri))
+        var containersCall = await SendProbeRequestAsync(
+            client,
+            target,
+            containersUri,
+            authenticated: true,
+            pinState,
+            cancellationToken,
+            token);
+        if (containersCall.Failure is not null)
         {
-            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", target.Token);
-            var (response, failed) = await SendAsync(client, request, cancellationToken, token);
-            if (failed)
-            {
-                return pinState.Mismatch
-                    ? Result(target.DeviceId, GatewayProtocol.StateIdentityChanged)
-                    : Result(target.DeviceId, GatewayProtocol.StateDeviceOffline);
-            }
-
-            using (response)
-            {
-                if (response!.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                {
-                    return Result(target.DeviceId, GatewayProtocol.StatePairingRevoked);
-                }
-
-                if (!response.IsSuccessStatusCode)
-                {
-                    return Result(target.DeviceId, MapApiFailure(response.StatusCode));
-                }
-
-                var body = await ReadBodyAsync(response, cancellationToken, token);
-                if (body is null)
-                {
-                    return pinState.Mismatch
-                        ? Result(target.DeviceId, GatewayProtocol.StateIdentityChanged)
-                        : Result(target.DeviceId, GatewayProtocol.StateDeviceOffline);
-                }
-
-                containerCount = TryParseContainerCount(body);
-            }
+            return containersCall.Failure;
         }
 
+        var containerCount = TryParseContainerCount(containersCall.Body!);
         return new DeviceTestResult(target.DeviceId, GatewayProtocol.StateReady, wincontainerVersion, containerCount);
     }
 
-    private static async Task<(HttpResponseMessage? Response, bool Failed)> SendAsync(
+    private static async Task<(string? Body, DeviceTestResult? Failure)> SendProbeRequestAsync(
         HttpClient client,
-        HttpRequestMessage request,
+        GatewayProbeTarget target,
+        Uri uri,
+        bool authenticated,
+        PinnedCertificateState pinState,
         CancellationToken cancellationToken,
         CancellationToken timeoutToken)
     {
-        try
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        if (authenticated)
         {
-            var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeoutToken);
-            return (response, false);
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", target.Token);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+        var (response, failed) = await GatewayHttp.SendAsync(client, request, cancellationToken, timeoutToken);
+        if (failed)
         {
-            throw;
+            return (null, TransportFailure(target.DeviceId, pinState));
         }
-        catch (OperationCanceledException)
+
+        using (response)
         {
-            return (null, true);
-        }
-        catch (HttpRequestException)
-        {
-            return (null, true);
-        }
-        catch (IOException)
-        {
-            return (null, true);
-        }
-        catch (System.Net.Sockets.SocketException)
-        {
-            return (null, true);
+            if (authenticated)
+            {
+                if (response!.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                {
+                    return (null, Result(target.DeviceId, GatewayProtocol.StatePairingRevoked));
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    return (null, Result(target.DeviceId, MapApiFailure(response.StatusCode)));
+                }
+            }
+            else if (response!.StatusCode != HttpStatusCode.OK)
+            {
+                return (null, Result(target.DeviceId, GatewayProtocol.StateIncompatibleCompanion));
+            }
+
+            var body = await GatewayHttp.ReadBodyAsync(response, cancellationToken, timeoutToken);
+            if (body is null)
+            {
+                return (null, authenticated
+                    ? TransportFailure(target.DeviceId, pinState)
+                    : Result(target.DeviceId, GatewayProtocol.StateIncompatibleCompanion));
+            }
+
+            return (body, null);
         }
     }
 
-    private static async Task<string?> ReadBodyAsync(
-        HttpResponseMessage response,
-        CancellationToken cancellationToken,
-        CancellationToken timeoutToken)
+    private static DeviceTestResult TransportFailure(string deviceId, PinnedCertificateState pinState)
     {
-        try
-        {
-            return await response.Content.ReadAsStringAsync(timeoutToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            return null;
-        }
-        catch (IOException)
-        {
-            return null;
-        }
+        return pinState.Mismatch
+            ? Result(deviceId, GatewayProtocol.StateIdentityChanged)
+            : Result(deviceId, GatewayProtocol.StateDeviceOffline);
     }
 
     private static bool IsCompatibleHealth(string body)

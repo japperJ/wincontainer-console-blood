@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using WincontainerConsole.Core;
@@ -397,7 +396,7 @@ internal sealed class DeviceRegistryStore
         }
 
         var pin = record.PinnedSpkiSha256?.Trim().ToUpperInvariant();
-        if (!IsHexSha256(pin))
+        if (!StatePersistence.IsHexSha256(pin))
         {
             throw new InvalidDataException(
                 $"Gateway registry file '{_registryPath}' contains device '{id}' with an invalid certificate pin.");
@@ -465,24 +464,6 @@ internal sealed class DeviceRegistryStore
         left.UpdatedAt == right.UpdatedAt &&
         left.PairedAt == right.PairedAt;
 
-    private static bool IsHexSha256(string? value)
-    {
-        if (value is null || value.Length != 64)
-        {
-            return false;
-        }
-
-        foreach (var character in value)
-        {
-            if (!Uri.IsHexDigit(character))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     private static bool IsValidBase64(string value)
     {
         try
@@ -498,48 +479,17 @@ internal sealed class DeviceRegistryStore
     private void WriteCore(DeviceRegistryDocument document)
     {
         var contents = JsonSerializer.SerializeToUtf8Bytes(document, StorageJsonOptions);
-        var temporaryPath = Path.Combine(_stateDirectory, $".{RegistryFileName}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                stream.Write(contents);
-                stream.Flush(flushToDisk: true);
-            }
-
-            File.Move(temporaryPath, _registryPath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temporaryPath))
-            {
-                File.Delete(temporaryPath);
-            }
-        }
+        StatePersistence.WriteAtomically(_registryPath, contents, flushToDisk: true);
     }
 
-    private FileStream AcquireLock()
-    {
-        var stopwatch = Stopwatch.StartNew();
-        while (true)
-        {
-            try
-            {
-                return new FileStream(_lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException exception) when (stopwatch.Elapsed < LockTimeout)
-            {
-                Thread.Sleep(LockRetryDelay);
-                _ = exception;
-            }
-            catch (IOException exception)
-            {
-                throw new IOException(
-                    $"Could not acquire the gateway registry lock for '{_stateDirectory}'.",
-                    exception);
-            }
-        }
-    }
+    private FileStream AcquireLock() =>
+        StatePersistence.AcquireLock(
+            _lockPath,
+            LockTimeout,
+            LockRetryDelay,
+            exception => new IOException(
+                $"Could not acquire the gateway registry lock for '{_stateDirectory}'.",
+                exception));
 
     internal static DeviceDto ToDto(DeviceRegistryRecord record)
     {

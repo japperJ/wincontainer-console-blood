@@ -53,7 +53,7 @@ test "local device preserves service token and forwarded host header" {
     }
 }
 
-test "device header must name a known device" {
+test "device resolution requires a non-empty id and classes any non-local id as remote" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.unset("WINCONTAINER_API_URL")
         std.sys.Env.Test.unset("WINCONTAINER_MCP_URL")
