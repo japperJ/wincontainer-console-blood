@@ -21,6 +21,7 @@
     if (detailUpdate) detailUpdate.disabled = fixture || isRemote;
     const detailDelete = document.getElementById('im-detail-delete');
     if (detailDelete) detailDelete.disabled = fixture;
+    renderDialogActiveDevice('im-folder-active-device');
     updateBuildControls();
   }
   window.applyImagesDeviceLocalUI = applyImagesDeviceLocalUI;
@@ -435,9 +436,10 @@
     } catch (e) {
       im.busy = false;
       setStatus(countStatus());
+      const localOnly = typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e);
       await showImDialog({
-        title: 'Update failed',
-        html: `<p>${esc(e.message)}</p>`,
+        title: localOnly ? 'Update unavailable' : 'Update failed',
+        html: `<p>${esc(localOnly ? deviceLocalNotice() : e.message)}</p>`,
         buttons: [{ label: 'OK', value: 'ok', primary: true }],
       });
     }
@@ -458,7 +460,15 @@
       const failed = results.filter((r) => !r.success);
       if (failed.length) toast(`${failed.length} container(s) failed to recreate`, 'error');
     } catch (e) {
-      toast(typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e) ? deviceLocalNotice() : e.message, 'error');
+      const localOnly = typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e);
+      im.busy = false;
+      await loadImages(false);
+      await showImDialog({
+        title: localOnly ? 'Recreate unavailable' : 'Recreate failed',
+        html: `<p>${esc(localOnly ? deviceLocalNotice() : e.message)}</p>`,
+        buttons: [{ label: 'OK', value: 'ok', primary: true }],
+      });
+      return;
     }
     im.busy = false;
     await loadImages(false);
@@ -894,7 +904,7 @@
       if (folder.token !== token) return;
       folder.loading = false;
       folder.dirs = [];
-      folder.error = e.message || 'Unable to list folders';
+      folder.error = typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e) ? deviceLocalNotice() : (e.message || 'Unable to list folders');
     }
     renderFolder();
   }
@@ -908,6 +918,7 @@
   }
 
   function renderFolder() {
+    renderDialogActiveDevice('im-folder-active-device');
     const pathEl = document.getElementById('im-folder-path');
     const listEl = document.getElementById('im-folder-list');
     const upBtn = document.getElementById('im-folder-up');

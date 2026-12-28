@@ -79,6 +79,7 @@
         <div id="ct-list-view">
           <div class="section-heading"><div><span class="kicker">RUNTIME / CONTAINERS</span><h2>Container fleet</h2></div><button class="primary-button" data-action="wincontainer_run_container">+ Run container</button></div>
           <div class="ct-toolbar"><button class="secondary-button" id="ct-refresh">Refresh</button><span class="ct-refresh-text" id="ct-last-refresh"></span></div>
+          <div class="detail-device-context" id="ct-list-active-device" role="note"></div>
           <div class="ct-runtime-stats" id="ct-runtime-stats" aria-label="WSLC runtime-wide statistics">Stats unavailable</div>
           <div class="device-local-notice" id="ct-stats-device-local-notice" hidden>Not available on a Remote Device in this version</div>
           <div class="ct-table-panel">
@@ -320,6 +321,7 @@ WSLC     live container inventory</code></pre></div>
   <dialog id="im-folder-dialog" class="im-dialog im-folder-dialog">
     <div class="im-dialog-body">
       <div class="im-dialog-head"><h3>Choose Build Context</h3></div>
+      <div id="im-folder-active-device" class="dialog-device-target" role="note"></div>
       <div class="im-folder-path" id="im-folder-path"></div>
       <div class="im-folder-list" id="im-folder-list"></div>
       <div class="im-dialog-actions">

@@ -830,6 +830,106 @@ test('background local image build continues across device switches with a persi
   assert.match(await page.locator('#im-build-output').innerText(), /built image/);
 });
 
+test('direct backend device-local rejections display the structured notice instead of failing silently', { timeout: 60000 }, async (t) => {
+  const requiredNotice = 'Not available on a Remote Device in this version';
+  const stack = await startStack(t);
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+  const rejected = [];
+  const fulfillRejection = async (route) => {
+    const url = new URL(route.request().url());
+    rejected.push(url.pathname);
+    await route.fulfill({
+      status: 403,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: requiredNotice, code: 'device-local-only' }),
+    });
+  };
+  await page.route((url) => url.pathname === '/api/runtime-stats', fulfillRejection);
+  await page.route((url) => url.pathname.endsWith('/access-info'), fulfillRejection);
+  await page.route((url) => url.pathname === '/api/fs/dirs', fulfillRejection);
+  await page.route((url) => url.pathname === '/api/images/build/start', fulfillRejection);
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible' });
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#view-containers.active').waitFor({ state: 'visible' });
+  await page.locator('#ct-list').getByText('api-web').first().waitFor({ state: 'visible' });
+  await page.locator('#ct-runtime-stats').filter({ hasText: requiredNotice }).waitFor({ state: 'visible' });
+  assert.ok(rejected.includes('/api/runtime-stats'), 'runtime statistics request must reach the guarded API');
+
+  await page.locator('#ct-list').getByText('api-web').first().click();
+  await page.locator('#ct-detail-view').waitFor({ state: 'visible' });
+  await page.locator('#ct-access-status').filter({ hasText: requiredNotice }).waitFor({ state: 'visible' });
+  assert.ok(rejected.some((path) => path.endsWith('/access-info')), 'container access-info request must reach the guarded API');
+
+  await page.locator('.nav-item[data-view="images"]').click();
+  await page.locator('#view-images.active').waitFor({ state: 'visible' });
+  await page.locator('#im-list').getByText('nginx').first().waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: 'Build from Dockerfile' }).click();
+  const buildDialog = page.getByRole('dialog', { name: 'Build from Dockerfile' });
+  await buildDialog.waitFor({ state: 'visible' });
+  await page.locator('#im-build-browse').click();
+  await page.locator('#im-folder-dialog').waitFor({ state: 'visible' });
+  await page.locator('#im-folder-list .im-folder-error').filter({ hasText: requiredNotice }).waitFor({ state: 'visible' });
+  assert.ok(rejected.includes('/api/fs/dirs'), 'build-context folder request must reach the guarded API');
+  await page.locator('#im-folder-cancel').click();
+  await page.locator('#im-folder-dialog').waitFor({ state: 'hidden' });
+
+  await page.locator('#im-build-context').evaluate((el) => { el.value = 'C:\\src'; });
+  await page.locator('#im-build-tag').fill('rejected:test');
+  await page.locator('#im-build-submit').click();
+  await page.locator('#im-build-status-message').filter({ hasText: requiredNotice }).waitFor({ state: 'visible' });
+  assert.ok(rejected.includes('/api/images/build/start'), 'image build start request must reach the guarded API');
+  await page.locator('#im-build-close').click();
+  await page.locator('#im-build-dialog').waitFor({ state: 'hidden' });
+});
+
+test('container list and build-context picker action surfaces name the Active Device', { timeout: 60000 }, async (t) => {
+  const stack = await startStack(t);
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible' });
+
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#view-containers.active').waitFor({ state: 'visible' });
+  await page.locator('#ct-list').getByText('api-web').first().waitFor({ state: 'visible' });
+  const listDevice = page.locator('#ct-list-active-device');
+  await listDevice.waitFor({ state: 'visible' });
+  assert.match(await listDevice.innerText(), /Active Device:\s*This PC/, 'container list action surface names the Local Device');
+  assert.equal(await listDevice.getAttribute('role'), 'note');
+
+  await page.locator('.nav-item[data-view="images"]').click();
+  await page.locator('#view-images.active').waitFor({ state: 'visible' });
+  await page.locator('#im-list').getByText('nginx').first().waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: 'Build from Dockerfile' }).click();
+  const buildDialog = page.getByRole('dialog', { name: 'Build from Dockerfile' });
+  await buildDialog.waitFor({ state: 'visible' });
+  await page.locator('#im-build-browse').click();
+  const folderDialog = page.locator('#im-folder-dialog');
+  await folderDialog.waitFor({ state: 'visible' });
+  assert.match(await folderDialog.innerText(), /Active Device:\s*This PC/, 'build-context picker names the Active Device');
+  await page.locator('#im-folder-cancel').click();
+  await folderDialog.waitFor({ state: 'hidden' });
+  await page.locator('#im-build-close').click();
+  await buildDialog.waitFor({ state: 'hidden' });
+
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitemradio', { name: /Office PC/ }).click();
+  await page.getByRole('button', { name: /Active Device.*Office PC/ }).waitFor({ state: 'visible' });
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#view-containers.active').waitFor({ state: 'visible' });
+  await page.locator('#ct-list').getByText('api-web').first().waitFor({ state: 'visible' });
+  await listDevice.waitFor({ state: 'visible' });
+  const remoteListText = await listDevice.innerText();
+  assert.match(remoteListText, /Active Device:\s*Office PC/, 'container list action surface updates to the Remote Device');
+  assert.doesNotMatch(remoteListText, /This PC/, 'container list action surface never names the previous device');
+});
+
 test('destructive confirmations and action screens name the Active Device before confirming and update after switching', { timeout: 90000 }, async (t) => {
   const remoteId = '11111111-1111-4111-8111-111111111111';
   const stack = await startStack(t, {
@@ -971,4 +1071,242 @@ test('destructive confirmations and action screens name the Active Device before
   assert.match(removeText, /Active Device:\s*Office PC/, 'device removal confirmation names the Active Device');
   await removeDialog.getByRole('button', { name: 'Cancel' }).click();
   await removeDialog.waitFor({ state: 'hidden' });
+});
+
+test('container stop and remove confirmations name the Active Device and wait before acting', { timeout: 90000 }, async (t) => {
+  const stack = await startStack(t, {
+    remoteOptions: {
+      containers: [
+        { ID: 'r-running', Names: 'remote-web', Image: 'nginx:latest', State: 'running', Status: 'Up 1 hour', Ports: '', Labels: '', CreatedAt: '2026-12-27 10:00:00 +0000 UTC', Command: '' },
+        { ID: 'r-stopped', Names: 'remote-db', Image: 'alpine:latest', State: 'exited', Status: 'Exited (0) 1 hour ago', Ports: '', Labels: '', CreatedAt: '2026-12-27 09:00:00 +0000 UTC', Command: '' },
+      ],
+    },
+  });
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page, requests } = launched;
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: /Active Device.*This PC/ }).waitFor({ state: 'visible' });
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#ct-list').getByText('api-web').first().waitFor({ state: 'visible' });
+
+  const noContainerRequest = (method, suffix) => assert.equal(
+    requests.some((request) => request.method === method && request.path.endsWith(suffix)),
+    false,
+    `cancelling the confirmation must not send ${method} ${suffix}`,
+  );
+
+  await page.locator('#ct-list [data-ct-row-action="stop"][data-ct-id="c-running"]').click();
+  const stopDialog = page.getByRole('dialog', { name: 'Stop container' });
+  await stopDialog.waitFor({ state: 'visible' });
+  assert.match(await stopDialog.innerText(), /Active Device:\s*This PC/, 'local stop confirmation names the Active Device');
+  noContainerRequest('POST', '/api/containers/c-running/stop');
+  await stopDialog.getByRole('button', { name: 'Cancel' }).click();
+  await stopDialog.waitFor({ state: 'hidden' });
+  noContainerRequest('POST', '/api/containers/c-running/stop');
+
+  await page.locator('#ct-list [data-ct-row-action="remove"][data-ct-id="c-stopped"]').click();
+  const removeDialog = page.getByRole('dialog', { name: 'Remove container' });
+  await removeDialog.waitFor({ state: 'visible' });
+  assert.match(await removeDialog.innerText(), /Active Device:\s*This PC/, 'local remove confirmation names the Active Device');
+  noContainerRequest('DELETE', '/api/containers/c-stopped');
+  await removeDialog.getByRole('button', { name: 'Cancel' }).click();
+  await removeDialog.waitFor({ state: 'hidden' });
+
+  await page.locator('#ct-list').getByText('api-web').first().click();
+  await page.locator('#ct-detail-view').waitFor({ state: 'visible' });
+  await page.locator('#ct-detail-stop').click();
+  await stopDialog.waitFor({ state: 'visible' });
+  assert.match(await stopDialog.innerText(), /Active Device:\s*This PC/, 'local detail Stop confirmation names the Active Device');
+  await stopDialog.getByRole('button', { name: 'Cancel' }).click();
+  await stopDialog.waitFor({ state: 'hidden' });
+  await page.locator('#ct-detail-delete').click();
+  const deleteDialog = page.getByRole('dialog', { name: 'Delete container' });
+  await deleteDialog.waitFor({ state: 'visible' });
+  assert.match(await deleteDialog.innerText(), /Active Device:\s*This PC/, 'local detail Delete confirmation names the Active Device');
+  await deleteDialog.getByRole('button', { name: 'Cancel' }).click();
+  await deleteDialog.waitFor({ state: 'hidden' });
+  noContainerRequest('POST', '/api/containers/c-running/stop');
+  noContainerRequest('DELETE', '/api/containers/c-running');
+  await page.locator('#ct-back').click();
+  await page.locator('#ct-list-view').waitFor({ state: 'visible' });
+
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitemradio', { name: /Office PC/ }).click();
+  await page.getByRole('button', { name: /Active Device.*Office PC/ }).waitFor({ state: 'visible' });
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#ct-list').getByText('remote-web').first().waitFor({ state: 'visible' });
+
+  await page.locator('#ct-list [data-ct-row-action="stop"][data-ct-id="r-running"]').click();
+  await stopDialog.waitFor({ state: 'visible' });
+  const remoteStopText = await stopDialog.innerText();
+  assert.match(remoteStopText, /Active Device:\s*Office PC/, 'remote stop confirmation names the Remote Device');
+  assert.doesNotMatch(remoteStopText, /This PC/, 'remote stop confirmation never names the previous device');
+  await stopDialog.getByRole('button', { name: 'Cancel' }).click();
+  await stopDialog.waitFor({ state: 'hidden' });
+  noContainerRequest('POST', '/api/containers/r-running/stop');
+
+  await page.locator('#ct-list [data-ct-row-action="remove"][data-ct-id="r-stopped"]').click();
+  await removeDialog.waitFor({ state: 'visible' });
+  const remoteRemoveText = await removeDialog.innerText();
+  assert.match(remoteRemoveText, /Active Device:\s*Office PC/, 'remote remove confirmation names the Remote Device');
+  assert.doesNotMatch(remoteRemoveText, /This PC/, 'remote remove confirmation never names the previous device');
+  await removeDialog.getByRole('button', { name: 'Cancel' }).click();
+  await removeDialog.waitFor({ state: 'hidden' });
+
+  await page.locator('#ct-list').getByText('remote-web').first().click();
+  await page.locator('#ct-detail-view').waitFor({ state: 'visible' });
+  await page.locator('#ct-detail-stop').click();
+  await stopDialog.waitFor({ state: 'visible' });
+  assert.match(await stopDialog.innerText(), /Active Device:\s*Office PC/, 'remote detail Stop confirmation names the Remote Device');
+  await stopDialog.getByRole('button', { name: 'Cancel' }).click();
+  await stopDialog.waitFor({ state: 'hidden' });
+  await page.locator('#ct-detail-delete').click();
+  await deleteDialog.waitFor({ state: 'visible' });
+  const remoteDetailDeleteText = await deleteDialog.innerText();
+  assert.match(remoteDetailDeleteText, /Active Device:\s*Office PC/, 'remote detail Delete confirmation names the Remote Device');
+  assert.doesNotMatch(remoteDetailDeleteText, /This PC/, 'remote detail Delete confirmation never names the previous device');
+  await deleteDialog.getByRole('button', { name: 'Cancel' }).click();
+  await deleteDialog.waitFor({ state: 'hidden' });
+  noContainerRequest('DELETE', '/api/containers/r-stopped');
+  noContainerRequest('POST', '/api/containers/r-running/stop');
+  noContainerRequest('DELETE', '/api/containers/r-running');
+});
+
+test('image pull and recreate confirmations name the Active Device and direct recreate rejection shows the notice', { timeout: 90000 }, async (t) => {
+  const requiredNotice = 'Not available on a Remote Device in this version';
+  const stack = await startStack(t, {
+    localOptions: {
+      images: [
+        { ID: 'sha256:spare', Repository: 'spare', Tag: 'latest', Size: '5MB', CreatedAt: '2026-12-27 10:00:00 +0000 UTC' },
+        { ID: 'sha256:nginx', Repository: 'nginx', Tag: 'latest', Size: '161MB', CreatedAt: '2026-12-27 09:00:00 +0000 UTC' },
+      ],
+    },
+  });
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page, requests } = launched;
+  await page.route((url) => url.pathname === '/api/images/recreate', (route) => route.fulfill({
+    status: 403,
+    contentType: 'application/json',
+    body: JSON.stringify({ error: requiredNotice, code: 'device-local-only' }),
+  }));
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: /Active Device.*This PC/ }).waitFor({ state: 'visible' });
+  await page.locator('.nav-item[data-view="images"]').click();
+  await page.locator('#view-images.active').waitFor({ state: 'visible' });
+  const nginxUpdate = page.locator('#im-list .im-row').filter({ hasText: 'nginx' }).locator('[data-im-update]').first();
+  await nginxUpdate.waitFor({ state: 'visible' });
+
+  await nginxUpdate.click();
+  const updateDialog = page.getByRole('dialog', { name: 'Update image' });
+  await updateDialog.waitFor({ state: 'visible' });
+  assert.match(await updateDialog.innerText(), /Active Device:\s*This PC/, 'pull confirmation names the Active Device');
+  assert.equal(requests.some((request) => request.path === '/api/images/pull'), false, 'cancelling the pull confirmation must not pull the image');
+  await updateDialog.getByRole('button', { name: 'Cancel' }).click();
+  await updateDialog.waitFor({ state: 'hidden' });
+
+  await nginxUpdate.click();
+  await updateDialog.waitFor({ state: 'visible' });
+  await updateDialog.getByRole('button', { name: 'Update' }).click();
+  const recreateDialog = page.getByRole('dialog', { name: 'Recreate containers?' });
+  await recreateDialog.waitFor({ state: 'visible', timeout: 15000 });
+  assert.match(await recreateDialog.innerText(), /Active Device:\s*This PC/, 'recreate confirmation names the Active Device');
+  await recreateDialog.getByRole('button', { name: 'Recreate' }).click();
+  const unavailableDialog = page.getByRole('dialog', { name: 'Recreate unavailable' });
+  await unavailableDialog.waitFor({ state: 'visible', timeout: 15000 });
+  assert.match(await unavailableDialog.innerText(), new RegExp(requiredNotice), 'a direct recreate rejection displays the structured notice');
+  await unavailableDialog.getByRole('button', { name: 'OK' }).click();
+  await unavailableDialog.waitFor({ state: 'hidden' });
+});
+
+test('a Remote Device never presents device-local data read from the Console PC', { timeout: 90000 }, async (t) => {
+  const requiredNotice = 'Not available on a Remote Device in this version';
+  const statsSentinel = 'LOCAL-PC-RUNTIME-STATS-4821';
+  const endpointSentinel = 'http://LOCAL-PC-HOST:8096';
+  const stack = await startStack(t, {
+    localOptions: {
+      images: [
+        { ID: 'sha256:local-only', Repository: 'local-only-image', Tag: 'latest', Size: '4MB', CreatedAt: '2026-12-27 10:00:00 +0000 UTC' },
+      ],
+    },
+    remoteOptions: {
+      containers: [
+        { ID: 'r-running', Names: 'remote-web', Image: 'remote-img:latest', State: 'running', Status: 'Up 1 hour', Ports: '', Labels: '', CreatedAt: '2026-12-27 10:00:00 +0000 UTC', Command: '' },
+      ],
+      images: [
+        { ID: 'sha256:remote-only', Repository: 'remote-only-image', Tag: 'latest', Size: '6MB', CreatedAt: '2026-12-27 10:00:00 +0000 UTC' },
+      ],
+    },
+  });
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+  const deviceLocalRejection = async (route) => {
+    const device = route.request().headers()['x-wincontainer-device'];
+    if (device === 'local') {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/api/runtime-stats') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ stats: statsSentinel }) });
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ available: true, ports: [8096], allowLocalNetworkAccess: true, endpoints: [endpointSentinel] }),
+        });
+      }
+      return;
+    }
+    await route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: requiredNotice, code: 'device-local-only' }) });
+  };
+  await page.route((url) => url.pathname === '/api/runtime-stats' || url.pathname.endsWith('/access-info'), deviceLocalRejection);
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: /Active Device.*This PC/ }).waitFor({ state: 'visible' });
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#view-containers.active').waitFor({ state: 'visible' });
+  await page.locator('#ct-list').getByText('api-web').first().waitFor({ state: 'visible' });
+  await page.locator('#ct-runtime-stats').filter({ hasText: statsSentinel }).waitFor({ state: 'visible' });
+  await page.locator('#ct-list').getByText('api-web').first().click();
+  await page.locator('#ct-detail-view').waitFor({ state: 'visible' });
+  await page.locator('#ct-access-status').filter({ hasText: 'Local-network access enabled' }).waitFor({ state: 'visible' });
+  await page.locator('#ct-access-endpoints').filter({ hasText: endpointSentinel }).waitFor({ state: 'visible' });
+
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitemradio', { name: /Office PC/ }).click();
+  await page.getByRole('button', { name: /Active Device.*Office PC.*Connected/ }).waitFor({ state: 'visible' });
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#view-containers.active').waitFor({ state: 'visible' });
+  await page.locator('#ct-list').getByText('remote-web').first().waitFor({ state: 'visible' });
+
+  assert.equal((await page.locator('#ct-runtime-stats').innerText()).trim(), 'Stats unavailable', 'Remote Device must not show Console PC runtime statistics');
+  assert.equal((await page.locator('#ct-stats-device-local-notice').innerText()).trim(), requiredNotice);
+  let visibleText = await page.locator('body').innerText();
+  assert.doesNotMatch(visibleText, new RegExp(statsSentinel), 'local runtime statistics must be cleared when switching to a Remote Device');
+  assert.doesNotMatch(visibleText, /api-web/, 'Local Device containers must not appear on a Remote Device');
+  assert.doesNotMatch(visibleText, new RegExp(endpointSentinel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'local endpoints must be cleared when switching to a Remote Device');
+
+  await page.locator('#ct-list').getByText('remote-web').first().click();
+  await page.locator('#ct-detail-view').waitFor({ state: 'visible' });
+  assert.equal((await page.locator('#ct-access-device-local-notice').innerText()).trim(), requiredNotice);
+  assert.equal((await page.locator('#ct-access-endpoints').innerText()).trim(), '', 'Remote Device must not present Console PC LAN endpoints');
+  visibleText = await page.locator('body').innerText();
+  assert.doesNotMatch(visibleText, new RegExp(statsSentinel));
+  assert.doesNotMatch(visibleText, /Local-network access enabled/, 'Remote Device must not present Console PC access state');
+  assert.doesNotMatch(visibleText, new RegExp(endpointSentinel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  await page.locator('.nav-item[data-view="images"]').click();
+  await page.locator('#view-images.active').waitFor({ state: 'visible' });
+  await page.locator('#im-list').getByText('remote-only-image').first().waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#im-list').getByText('local-only-image').count(), 0, 'Remote Device must not list Local Device images');
+
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitemradio', { name: /This PC/ }).click();
+  await page.getByRole('button', { name: /Active Device.*This PC.*Connected/ }).waitFor({ state: 'visible' });
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#view-containers.active').waitFor({ state: 'visible' });
+  await page.locator('#ct-list').getByText('api-web').first().waitFor({ state: 'visible' });
+  await page.locator('#ct-runtime-stats').filter({ hasText: statsSentinel }).waitFor({ state: 'visible' });
 });
