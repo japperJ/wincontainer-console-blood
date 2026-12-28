@@ -12,7 +12,7 @@ internal static class AgentStatusService
         using var identity = new AgentIdentityStore(settings.StateDirectory).LoadOrCreate();
         var upstreamReachable = await IsUpstreamReachableAsync(settings.Upstream, cancellationToken);
         return new AgentStatus(
-            Paired: false,
+            Paired: identity.State.IsPaired,
             Listener: $"https://0.0.0.0:{settings.ListenPort}",
             Upstream: settings.Upstream,
             UpstreamReachable: upstreamReachable,

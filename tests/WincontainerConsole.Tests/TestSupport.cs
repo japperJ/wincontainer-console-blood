@@ -174,6 +174,10 @@ internal sealed class AgentProcess : IAsyncDisposable
 
     public string StateDirectory { get; }
 
+    public Task<string> StandardOutput => _standardOutput;
+
+    public Task<string> StandardError => _standardError;
+
     public static async Task<AgentProcess> StartAsync(
         int port,
         string stateDirectory,

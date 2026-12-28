@@ -12,14 +12,15 @@ internal sealed class AgentIdentityStore
 {
     private const string KeyFileName = "identity.key.dpapi";
     private const string CertificateFileName = "identity.cert.der";
-    private const string StateFileName = "state.json";
     private static readonly TimeSpan CertificateRenewalWindow = TimeSpan.FromDays(30);
 
     private readonly string _stateDirectory;
+    private readonly AgentStateStore _stateStore;
 
     public AgentIdentityStore(string stateDirectory)
     {
         _stateDirectory = stateDirectory;
+        _stateStore = new AgentStateStore(stateDirectory);
     }
 
     public AgentIdentity LoadOrCreate()
@@ -28,14 +29,13 @@ internal sealed class AgentIdentityStore
 
         var keyPath = Path.Combine(_stateDirectory, KeyFileName);
         var certificatePath = Path.Combine(_stateDirectory, CertificateFileName);
-        var statePath = Path.Combine(_stateDirectory, StateFileName);
 
         var hasKey = File.Exists(keyPath);
         var hasCertificate = File.Exists(certificatePath);
-        var hasState = File.Exists(statePath);
+        var hasState = File.Exists(_stateStore.StatePath);
         if (!hasKey && !hasCertificate && !hasState)
         {
-            return CreateIdentity(keyPath, certificatePath, statePath);
+            return CreateIdentity(keyPath, certificatePath);
         }
 
         if (!hasKey || !hasState)
@@ -44,7 +44,7 @@ internal sealed class AgentIdentityStore
                 $"Agent identity state in '{_stateDirectory}' is incomplete. Run the reset command to create a new identity.");
         }
 
-        return LoadIdentity(keyPath, certificatePath, statePath, forceCertificateReissue: false);
+        return LoadIdentity(keyPath, certificatePath, forceCertificateReissue: false);
     }
 
     public AgentIdentity RenewCertificate()
@@ -53,14 +53,13 @@ internal sealed class AgentIdentityStore
 
         var keyPath = Path.Combine(_stateDirectory, KeyFileName);
         var certificatePath = Path.Combine(_stateDirectory, CertificateFileName);
-        var statePath = Path.Combine(_stateDirectory, StateFileName);
 
         var hasKey = File.Exists(keyPath);
         var hasCertificate = File.Exists(certificatePath);
-        var hasState = File.Exists(statePath);
+        var hasState = File.Exists(_stateStore.StatePath);
         if (!hasKey && !hasCertificate && !hasState)
         {
-            return CreateIdentity(keyPath, certificatePath, statePath);
+            return CreateIdentity(keyPath, certificatePath);
         }
 
         if (!hasKey || !hasState)
@@ -69,7 +68,7 @@ internal sealed class AgentIdentityStore
                 $"Agent identity state in '{_stateDirectory}' is incomplete. Run the reset command to create a new identity.");
         }
 
-        return LoadIdentity(keyPath, certificatePath, statePath, forceCertificateReissue: true);
+        return LoadIdentity(keyPath, certificatePath, forceCertificateReissue: true);
     }
 
     public AgentIdentity Reset()
@@ -78,11 +77,10 @@ internal sealed class AgentIdentityStore
 
         var keyPath = Path.Combine(_stateDirectory, KeyFileName);
         var certificatePath = Path.Combine(_stateDirectory, CertificateFileName);
-        var statePath = Path.Combine(_stateDirectory, StateFileName);
-        return CreateIdentity(keyPath, certificatePath, statePath);
+        return CreateIdentity(keyPath, certificatePath);
     }
 
-    private AgentIdentity CreateIdentity(string keyPath, string certificatePath, string statePath)
+    private AgentIdentity CreateIdentity(string keyPath, string certificatePath)
     {
         var rsa = RSA.Create(2048);
         try
@@ -105,7 +103,7 @@ internal sealed class AgentIdentityStore
 
                 WriteAtomically(keyPath, protectedKey);
                 WriteAtomically(certificatePath, certificateDer);
-                WriteAtomically(statePath, JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions));
+                _stateStore.Replace(state);
 
                 return new AgentIdentity(servingCertificate, state);
             }
@@ -121,9 +119,9 @@ internal sealed class AgentIdentityStore
         }
     }
 
-    private AgentIdentity LoadIdentity(string keyPath, string certificatePath, string statePath, bool forceCertificateReissue)
+    private AgentIdentity LoadIdentity(string keyPath, string certificatePath, bool forceCertificateReissue)
     {
-        var state = LoadState(statePath);
+        var state = _stateStore.Load();
         using var rsa = LoadPrivateKey(keyPath);
 
         X509Certificate2? servingCertificate = null;
@@ -140,29 +138,6 @@ internal sealed class AgentIdentityStore
         }
 
         return new AgentIdentity(servingCertificate, state);
-    }
-
-    private static AgentIdentityState LoadState(string statePath)
-    {
-        AgentIdentityState? state;
-        try
-        {
-            state = JsonSerializer.Deserialize<AgentIdentityState>(File.ReadAllBytes(statePath), JsonOptions);
-        }
-        catch (JsonException exception)
-        {
-            throw new InvalidDataException(
-                $"Agent state file '{statePath}' is invalid. Run the reset command to create a new identity.",
-                exception);
-        }
-
-        if (state is null || state.DeviceId == Guid.Empty)
-        {
-            throw new InvalidDataException(
-                $"Agent state file '{statePath}' has no device id. Run the reset command to create a new identity.");
-        }
-
-        return state;
     }
 
     private static RSA LoadPrivateKey(string keyPath)
@@ -405,10 +380,7 @@ internal sealed class AgentIdentityStore
         }
     }
 
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 }
-
-internal sealed record AgentIdentityState(Guid DeviceId);
 
 internal sealed class AgentIdentity : IDisposable
 {

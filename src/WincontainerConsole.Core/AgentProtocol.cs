@@ -7,6 +7,7 @@ public static class AgentProtocol
     public const string ProductName = "Wincontainer Companion Agent";
     public const string ProtocolVersion = "1";
     public const string HealthPath = "/agent/health";
+    public const string PairPath = "/agent/pair";
 }
 
 public sealed record AgentHealth(
@@ -20,3 +21,15 @@ public sealed record AgentStatus(
     [property: JsonPropertyName("upstreamReachable")] bool UpstreamReachable,
     [property: JsonPropertyName("protocolVersion")] string ProtocolVersion,
     [property: JsonPropertyName("fingerprint")] string Fingerprint);
+
+public sealed record AgentPairRequest(
+    [property: JsonPropertyName("pairingCode")] string? PairingCode);
+
+public sealed record AgentPairResponse(
+    [property: JsonPropertyName("deviceId")] Guid DeviceId,
+    [property: JsonPropertyName("deviceToken")] string DeviceToken,
+    [property: JsonPropertyName("protocolVersion")] string ProtocolVersion);
+
+public sealed record AgentError(
+    [property: JsonPropertyName("error")] string Error,
+    [property: JsonPropertyName("code")] string Code);
