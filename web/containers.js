@@ -1,6 +1,10 @@
 (function () {
   'use strict';
 
+  function fixtureMode() { return typeof isFixtureMode === 'function' && isFixtureMode(); }
+  function fixtureBlocked() { if (!fixtureMode()) return false; if (typeof guardFixtureMutation === 'function') return guardFixtureMutation(); return true; }
+  function applyFixtureUI() { if (typeof applyFixtureModeUI === 'function') applyFixtureModeUI(); }
+
   const CT_LOG_TAIL = 500;
   const CT_LOG_MAX_LINES = 5000;
   const CT_LOG_POLL_MS = 3000;
@@ -417,9 +421,11 @@
     const items = buildItems();
     if (!items.length) {
       list.innerHTML = `<div class="ct-empty">${esc(emptyStateText('No containers found.'))}</div>`;
+      applyFixtureUI();
       return;
     }
     list.innerHTML = items.map((item) => item.kind === 'group' ? renderGroupHeader(item) : renderContainerRow(item)).join('');
+    applyFixtureUI();
   }
 
   function updateDetailFromList() {
@@ -437,6 +443,7 @@
   // ---- actions ----
 
   async function handleRowAction(action, id) {
+    if (fixtureBlocked()) return;
     const c = findContainer(id);
     if (!c) return;
     if (action === 'remove') {
@@ -482,6 +489,7 @@
   }
 
   async function removeContainerFlow(c) {
+    if (fixtureBlocked()) return;
     const key = cid(c);
     let volumeNames = [];
     try {
@@ -529,6 +537,7 @@
   }
 
   async function handleGroupAction(action, project) {
+    if (fixtureBlocked()) return;
     if (action === 'rename') {
       await renameGroup(project);
       return;
@@ -563,6 +572,7 @@
   }
 
   async function renameGroup(project) {
+    if (fixtureBlocked()) return;
     const current = ct.projectNames[project] || project;
     const result = await showCtDialog({
       title: 'Rename project',
@@ -589,6 +599,7 @@
     const stopBtn = document.getElementById('ct-detail-stop');
     const delBtn = document.getElementById('ct-detail-delete');
     if (!nameEl || !statusEl || !startBtn || !stopBtn || !delBtn) return;
+    const fx = fixtureMode();
     if (!c) {
       const prevName = ct.detailLastContainer && ct.detailLastContainer.name;
       nameEl.textContent = prevName ? `${prevName} (removed)` : 'Container (removed)';
@@ -605,9 +616,9 @@
     nameEl.textContent = name;
     statusEl.textContent = status;
     statusEl.className = 'ct-status-badge' + (isExitedStatus(status) ? ' exited' : '');
-    startBtn.disabled = !(isExitedStatus(status) || status === 'Created');
-    stopBtn.disabled = !isRunningStatus(status);
-    delBtn.disabled = false;
+    startBtn.disabled = fx || !(isExitedStatus(status) || status === 'Created');
+    stopBtn.disabled = fx || !isRunningStatus(status);
+    delBtn.disabled = fx;
   }
 
   function openContainerDetail(id) {
@@ -627,7 +638,7 @@
     renderAccessState();
     ct.inspect = { json: '', raw: '', status: '', loaded: false, token: ct.inspect.token + 1 };
     renderInspect();
-    ct.shell.output = '--- Shell ready (use /bin/bash)\n--- Type a command and press Run or Enter\n';
+    ct.shell.output = fixtureMode() ? '--- Shell is read-only in Fixture Mode\n' : '--- Shell ready (use /bin/bash)\n--- Type a command and press Run or Enter\n';
     ct.shell.running = false;
     renderShell();
     ct.files = initialFilesState();
@@ -644,6 +655,7 @@
     loadInspect();
     loadFileList('/');
     startLogsSession(cid(c));
+    applyFixtureUI();
   }
 
   function closeDetail() {
@@ -680,6 +692,7 @@
   }
 
   async function runDetailAction(action) {
+    if (fixtureBlocked()) return;
     const c = currentDetailContainer();
     if (!c || ct.detailBusy) return;
     ct.detailBusy = true;
@@ -742,7 +755,7 @@
     const s = ct.access;
     if (toggle) {
       toggle.checked = !!s.allow;
-      toggle.disabled = !s.canChange || s.running || s.loading;
+      toggle.disabled = fixtureMode() || !s.canChange || s.running || s.loading;
     }
     if (statusEl) statusEl.textContent = s.status || '';
     if (endpointsEl) {
@@ -788,6 +801,7 @@
   }
 
   async function onAccessToggle() {
+    if (fixtureBlocked()) return;
     const toggle = document.getElementById('ct-access-toggle');
     if (!toggle) return;
     const requested = !!toggle.checked;
@@ -1238,10 +1252,11 @@
       out.textContent = ct.shell.output;
       out.scrollTop = out.scrollHeight;
     }
-    if (runBtn) runBtn.disabled = !!ct.shell.running;
+    if (runBtn) runBtn.disabled = fixtureMode() || !!ct.shell.running;
   }
 
   async function runShellCommand() {
+    if (fixtureBlocked()) return;
     const input = document.getElementById('ct-shell-command');
     const selector = document.getElementById('ct-shell-selector');
     if (!input || ct.shell.running) return;
@@ -1399,8 +1414,9 @@
     }
     const importBtn = document.getElementById('ct-files-import');
     const refreshBtn = document.getElementById('ct-files-refresh');
-    if (importBtn) importBtn.disabled = !f.importEnabled;
-    if (refreshBtn) refreshBtn.disabled = !f.refreshEnabled;
+    const fixture = fixtureMode();
+    if (importBtn) importBtn.disabled = fixture || !f.importEnabled;
+    if (refreshBtn) refreshBtn.disabled = fixture || !f.refreshEnabled;
     const crumb = document.getElementById('ct-files-breadcrumb');
     if (crumb) {
       const segments = String(f.path || '/').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
@@ -1471,6 +1487,12 @@
     f.loadingText = '';
     f.importEnabled = false;
     f.refreshEnabled = false;
+    if (fixtureMode()) {
+      f.loadingText = 'File access is read-only in Fixture Mode.';
+      renderFiles();
+      applyFixtureUI();
+      return;
+    }
     renderFiles();
     const id = cid(c);
     const quoted = shellQuote(f.path);
@@ -1507,6 +1529,7 @@
   }
 
   async function openFileViewer(entry) {
+    if (fixtureBlocked()) return;
     const f = ct.files;
     if (!entry || entry.type === 'dir') return;
     const filePath = joinContainerPath(f.path, entry.name);
@@ -1564,6 +1587,7 @@
   }
 
   function onFileListClick(event) {
+    if (fixtureBlocked()) return;
     const row = event.target.closest('.ct-file-row');
     if (!row) return;
     const f = ct.files;
@@ -1586,6 +1610,7 @@
   }
 
   function onFileListContextMenu(event) {
+    if (fixtureBlocked()) return;
     const row = event.target.closest('.ct-file-row');
     if (!row) return;
     event.preventDefault();
@@ -1637,6 +1662,7 @@
   }
 
   function onFileEdit() {
+    if (fixtureBlocked()) return;
     const f = ct.files;
     if (f.isEditing) return;
     f.editContent = f.content;
@@ -1654,6 +1680,7 @@
   }
 
   async function onFileSave() {
+    if (fixtureBlocked()) return;
     const f = ct.files;
     if (!f.viewingPath) return;
     const content = f.editContent;
@@ -1668,6 +1695,7 @@
   }
 
   async function exportFilePath(filePath, fileName) {
+    if (fixtureBlocked()) return;
     const c = currentDetailContainer();
     if (!c) return;
     try {
@@ -1705,6 +1733,7 @@
   }
 
   async function changePermissionsFlow(entry) {
+    if (fixtureBlocked()) return;
     const f = ct.files;
     const filePath = joinContainerPath(f.path, entry.name);
     const currentMode = String(entry.permissions || '').trim();
@@ -1769,6 +1798,7 @@
   }
 
   async function onImportFile(event) {
+    if (fixtureBlocked()) return;
     const input = event.target;
     const file = input.files && input.files[0];
     if (!file) return;

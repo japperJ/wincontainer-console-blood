@@ -274,6 +274,7 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if fixture_mode_enabled() { return handle_fixture(req) }
         if req.cors_preflight(cors_config()) is .Some(answer) { return answer }
         if http.unmatched_response(req) is .Some(answer) { return answer }
         let rid = req.route_id()

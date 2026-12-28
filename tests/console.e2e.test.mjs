@@ -136,3 +136,105 @@ test('browser shows an accessible offline state naming the active device and rec
   assert.ok(requests.filter((request) => request.path === '/api/snapshot').length >= 3);
   assertDeviceHeaders(requests.filter((request) => !request.path.startsWith('/api/devices')));
 });
+
+test('Fixture Mode shows a persistent banner, only the read-only demo device, disabled mutations, and contacts nothing', { timeout: 60000 }, async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_CONSOLE_FIXTURES: '1',
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+  });
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close();
+    await consoleServer.stop();
+    await stub.stop();
+  });
+
+  const requests = [];
+  const launched = await launchPage(consoleServer.baseUrl, requests);
+  browser = launched.browser;
+  const { page } = launched;
+
+  const registryResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/devices');
+  const snapshotResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/snapshot');
+  await page.goto(consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible' });
+
+  const registryResponse = await registryResponsePromise;
+  assert.equal(registryResponse.headers()['x-wincontainer-fixture'], 'true');
+  const registryBody = await registryResponse.json();
+  assert.equal(registryBody.fixture, true);
+  assert.equal(registryBody.source, 'fixture');
+  assert.equal(registryBody.fixtureMode, true);
+  assert.equal(registryBody.activeDeviceId, 'demo');
+  assert.deepEqual(registryBody.devices, [
+    { id: 'demo', displayName: 'Demo Device', kind: 'fixture', state: 'ready', readOnly: true, fixture: true },
+  ]);
+
+  const snapshotResponse = await snapshotResponsePromise;
+  assert.equal(snapshotResponse.headers()['x-wincontainer-fixture'], 'true');
+  const snapshotBody = await snapshotResponse.json();
+  assert.equal(snapshotBody.fixture, true);
+  assert.equal(snapshotBody.source, 'fixture');
+
+  const banner = page.locator('#fixture-banner');
+  await banner.waitFor({ state: 'visible' });
+  assert.match(await banner.innerText(), /Fixture Mode/);
+  assert.equal((await page.locator('#active-device-label').innerText()).trim(), 'Demo Device');
+  await page.getByText('wincontainer-console').first().waitFor({ state: 'visible' });
+
+  const allViews = ['containers', 'images', 'networks', 'volumes', 'stacks', 'templates', 'toolbox', 'how-it-works', 'diagnostics', 'overview'];
+  for (const view of allViews) {
+    await page.locator(`.nav-item[data-view="${view}"]`).click();
+    await page.locator(`#view-${view}.active`).waitFor({ state: 'visible' });
+    assert.ok(await banner.isVisible(), `Fixture Mode banner must stay visible on ${view}`);
+    assert.match(await banner.innerText(), /Fixture Mode/);
+    assert.equal((await page.locator('#active-device-label').innerText()).trim(), 'Demo Device');
+  }
+  assert.doesNotMatch(await page.locator('body').innerText(), /This PC/);
+
+  await page.locator('.nav-item[data-view="containers"]').click();
+  await page.locator('#ct-list').getByText('wincontainer-console').first().waitFor({ state: 'visible' });
+  assert.ok(await page.locator('[data-action="wincontainer_run_container"]').first().isDisabled(), 'Run container must be disabled');
+  assert.ok(await page.locator('#ct-list [data-ct-row-action="start"]').first().isDisabled(), 'container row start must be disabled');
+  assert.ok(await page.locator('#ct-list [data-ct-row-action="stop"]').first().isDisabled(), 'container row stop must be disabled');
+  assert.ok(await page.locator('#ct-list [data-ct-row-action="remove"]').first().isDisabled(), 'container row remove must be disabled');
+  await page.locator('#ct-list [data-ct-open="demo-7f3a"]').click();
+  await page.locator('#ct-detail-view').waitFor({ state: 'visible' });
+  for (const selector of ['#ct-detail-start', '#ct-detail-stop', '#ct-detail-delete', '#ct-access-toggle', '#ct-files-import', '#ct-shell-run', '#ct-shell-command']) {
+    assert.ok(await page.locator(selector).isDisabled(), `${selector} must be disabled`);
+  }
+  await page.locator('#ct-back').click();
+
+  await page.locator('.nav-item[data-view="images"]').click();
+  await page.locator('#im-list').getByText('nginx').first().waitFor({ state: 'visible' });
+  for (const selector of ['#im-build-open', '#im-detail-delete', '#im-detail-update']) {
+    assert.ok(await page.locator(selector).isDisabled(), `${selector} must be disabled`);
+  }
+  assert.ok(await page.locator('#im-list [data-im-delete]').first().isDisabled(), 'image row delete must be disabled');
+  assert.ok(await page.locator('#im-list [data-im-update]').first().isDisabled(), 'image row update must be disabled');
+
+  await page.locator('.nav-item[data-view="networks"]').click();
+  await page.locator('#networks-table').getByText('bridge').first().waitFor({ state: 'visible' });
+  assert.ok(await page.locator('[data-action="wincontainer_create_network"]').first().isDisabled(), 'Create network must be disabled');
+  assert.ok(await page.locator('#networks-table [data-action="wincontainer_remove_network"]').first().isDisabled(), 'Remove network must be disabled');
+
+  await page.locator('.nav-item[data-view="volumes"]').click();
+  await page.locator('#volumes-table').getByText('console-data').first().waitFor({ state: 'visible' });
+  assert.ok(await page.locator('[data-action="wincontainer_create_volume"]').first().isDisabled(), 'Create volume must be disabled');
+  assert.ok(await page.locator('#volumes-table [data-action="wincontainer_remove_volume"]').first().isDisabled(), 'Remove volume must be disabled');
+
+  await page.locator('.nav-item[data-view="stacks"]').click();
+  assert.ok(await page.locator('#stack-import-button').isDisabled(), 'Import YAML must be disabled');
+
+  await page.locator('.nav-item[data-view="toolbox"]').click();
+  assert.ok(await page.locator('#tool-grid [data-action]').first().isDisabled(), 'Toolbox mutation tools must be disabled');
+  assert.ok(await page.locator('#exec-form button[type="submit"]').isDisabled(), 'Workspace exec must be disabled');
+
+  const mutationRequests = requests.filter((request) => !['GET', 'HEAD', 'OPTIONS'].includes(request.method));
+  assert.deepEqual(mutationRequests, [], 'Fixture Mode must make no mutation requests');
+  assert.equal(stub.requests.length, 0, 'Fixture Mode must not call real Wincontainer REST');
+  assert.equal(stub.mcpCalls.length, 0, 'Fixture Mode must not call real Wincontainer MCP');
+});

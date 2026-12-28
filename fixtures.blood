@@ -1,0 +1,356 @@
+namespace wincontainer_console
+
+pub const DEMO_DEVICE_ID: str = "demo"
+pub const DEMO_DEVICE_NAME: str = "Demo Device"
+pub const FIXTURE_HEADER: str = "X-Wincontainer-Fixture"
+
+priv const FIXTURE_CONTAINERS: str = r#"[{"Id":"demo-7f3a","Name":"wincontainer-console","Image":"nginx:latest","State":2,"Status":"Up 3 hours","Ports":"127.0.0.1:8096->80/tcp","Labels":"","CreatedAt":"2026-12-27 10:00:00 +0000 UTC","Command":""},{"Id":"demo-44c1","Name":"worker-preview","Image":"alpine:latest","State":3,"Status":"Exited (0) 2 hours ago","Ports":"","Labels":"","CreatedAt":"2026-12-27 09:00:00 +0000 UTC","Command":""}]"#
+priv const FIXTURE_IMAGES: str = r#"[{"Id":"sha256:nginx","Repository":"nginx","Tag":"latest","Size":161344530,"CreatedAt":1766740000},{"Id":"sha256:alpine","Repository":"alpine","Tag":"latest","Size":7800000,"CreatedAt":1766650000}]"#
+priv const FIXTURE_NETWORKS: str = r#"[{"Id":"net-bridge","Name":"bridge","Driver":"bridge"},{"Id":"net-dev","Name":"devnet","Driver":"bridge"}]"#
+priv const FIXTURE_VOLUMES: str = r#"[{"Name":"console-data","Driver":"guest"},{"Name":"cache-volume","Driver":"guest"}]"#
+priv const FIXTURE_IMAGE_LIST: str = r#"[{"Repository":"nginx","Tag":"latest","ID":"sha256:nginx","CreatedAt":"2026-12-27 10:00:00 +0000 UTC","Size":"161.3 MB","FullTag":"nginx:latest","InUse":true},{"Repository":"alpine","Tag":"latest","ID":"sha256:alpine","CreatedAt":"2026-12-26 09:00:00 +0000 UTC","Size":"7.8 MB","FullTag":"alpine:latest","InUse":false}]"#
+priv const FIXTURE_REST_DIAGNOSTICS: str = r#"{"health":{"status":"fixture"},"info":{},"version":{},"status":{"health":0,"info":0,"version":0}}"#
+
+pub fn fixture_mode_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("WINCONTAINER_CONSOLE_FIXTURES") {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+}
+
+priv fn fixture_add_headers(move res: http.Response) -> http.Response {
+    res
+        .with_added_header("Access-Control-Allow-Origin", "*")
+        .with_added_header("Access-Control-Allow-Headers", "Content-Type, X-Wincontainer-Device")
+        .with_added_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        .with_added_header("Access-Control-Expose-Headers", FIXTURE_HEADER)
+        .with_added_header(FIXTURE_HEADER, "true")
+}
+
+priv fn fixture_mark_existing(move res: http.Response) -> http.Response {
+    res
+        .with_added_header("Access-Control-Expose-Headers", FIXTURE_HEADER)
+        .with_added_header(FIXTURE_HEADER, "true")
+}
+
+priv fn fixture_json(status: u16, value: std.json.Value) -> http.Response {
+    fixture_add_headers(http.Response.json(status, value))
+}
+
+priv fn fixture_object() -> std.json.ObjectBuilder {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("fixture", jbool(true))
+    ob.push("source", jstr("fixture"))
+    ob
+}
+
+priv fn fixture_error(status: u16, code: str, message: str) -> http.Response {
+    let ob = fixture_object()
+    ob.push("error", jstr(message))
+    ob.push("code", jstr(code))
+    fixture_json(status, ob.finish())
+}
+
+fn fixture_read_only() -> http.Response {
+    fixture_error(403, "fixture-read-only", "Fixture Mode is read-only")
+}
+
+priv fn fixture_not_found() -> http.Response {
+    fixture_error(404, "fixture-resource-not-found", "The requested resource is not in the Fixture Mode demo dataset")
+}
+
+priv fn fixture_resolve_device(header: Option<str>) -> Result<bool, DeviceResolutionError> {
+    match header {
+        .None => .Err(.Missing),
+        .Some(raw) => {
+            let id = raw.trim()
+            if id.is_empty() {
+                .Err(.Missing)
+            } else if id == DEMO_DEVICE_ID {
+                .Ok(true)
+            } else {
+                .Err(.Unknown { id: id.clone() })
+            }
+        },
+    }
+}
+
+priv fn is_fixture_mutation(rid: u32) -> bool {
+    rid == ROUTE_EXEC
+    || rid == ROUTE_ACTION
+    || rid == ROUTE_STACKS_REVIEW
+    || rid == ROUTE_STACKS_APPLY
+    || rid == ROUTE_STACKS_IMPORT
+    || rid == ROUTE_CONTAINER_START
+    || rid == ROUTE_CONTAINER_STOP
+    || rid == ROUTE_CONTAINER_REMOVE
+    || rid == ROUTE_CONTAINER_EXEC
+    || rid == ROUTE_CONTAINER_ACCESS
+    || rid == ROUTE_VOLUME_DELETE
+    || rid == ROUTE_IMAGE_DELETE
+    || rid == ROUTE_IMAGE_PULL
+    || rid == ROUTE_IMAGE_BUILD_START
+    || rid == ROUTE_IMAGE_BUILD_CANCEL
+    || rid == ROUTE_IMAGES_RECREATE
+    || rid == ROUTE_DEVICES_ACTIVE
+    || rid == ROUTE_DEVICE_ADD
+    || rid == ROUTE_DEVICE_UPDATE
+    || rid == ROUTE_DEVICE_DELETE
+    || rid == ROUTE_DEVICE_TEST
+}
+
+priv fn is_fixture_static(rid: u32) -> bool {
+    rid == ROUTE_INDEX
+    || rid == ROUTE_INDEX_HTML
+    || rid == ROUTE_CSS
+    || rid == ROUTE_WORKSPACE_CSS
+    || rid == ROUTE_JS
+    || rid == ROUTE_STACKS_JS
+    || rid == ROUTE_STACKS_CSS
+    || rid == ROUTE_CONTAINERS_JS
+    || rid == ROUTE_CONTAINERS_CSS
+    || rid == ROUTE_IMAGES_JS
+    || rid == ROUTE_IMAGES_CSS
+}
+
+priv fn fixture_known_container(id: str) -> bool {
+    id == "demo-7f3a" || id == "demo-44c1"
+}
+
+priv fn fixture_known_image(id: str) -> bool {
+    id == "sha256:nginx" || id == "sha256:alpine"
+}
+
+priv fn fixture_known_volume(id: str) -> bool {
+    id == "console-data" || id == "cache-volume"
+}
+
+priv fn fixture_registry() -> http.Response {
+    let device: std.json.ObjectBuilder = std.json.object()
+    device.push("id", jstr(DEMO_DEVICE_ID))
+    device.push("displayName", jstr(DEMO_DEVICE_NAME))
+    device.push("kind", jstr("fixture"))
+    device.push("state", jstr("ready"))
+    device.push("readOnly", jbool(true))
+    device.push("fixture", jbool(true))
+    let devices: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    devices.push(device.finish())
+    let ob = fixture_object()
+    ob.push("devices", std.json.Value.List { items: devices })
+    ob.push("activeDeviceId", jstr(DEMO_DEVICE_ID))
+    ob.push("fixtureMode", jbool(true))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_health() -> http.Response {
+    let ob = fixture_object()
+    ob.push("ok", jbool(true))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_snapshot() -> http.Response needs { std.sys.Clock } {
+    let ob = fixture_object()
+    ob.push("healthy", jbool(true))
+    ob.push("version", jstr("wslc 2.9.4.0 (fixture)"))
+    ob.push("containers", std.json.Value.parse(FIXTURE_CONTAINERS) ?? .Null)
+    ob.push("images", std.json.Value.parse(FIXTURE_IMAGES) ?? .Null)
+    ob.push("networks", std.json.Value.parse(FIXTURE_NETWORKS) ?? .Null)
+    ob.push("volumes", std.json.Value.parse(FIXTURE_VOLUMES) ?? .Null)
+    ob.push("adapter", jstr("fixture"))
+    ob.push("lastActivity", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+    ob.push("readOnly", jbool(true))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_inspect(kind: str, id: str) -> http.Response {
+    if kind == "container" {
+        if !fixture_known_container(id) { return fixture_not_found() }
+        let ob = fixture_object()
+        ob.push("id", jstr(id))
+        ob.push("adapter", jstr("fixture"))
+        ob.push("status", jstr("available"))
+        ob.push("readOnly", jbool(true))
+        return fixture_json(200, ob.finish())
+    }
+    if kind == "image" {
+        if !fixture_known_image(id) { return fixture_not_found() }
+        let ob = fixture_object()
+        ob.push("id", jstr(id))
+        ob.push("adapter", jstr("fixture"))
+        return fixture_json(200, ob.finish())
+    }
+    if kind == "volume" {
+        if !fixture_known_volume(id) { return fixture_not_found() }
+        let ob = fixture_object()
+        ob.push("name", jstr(id))
+        ob.push("adapter", jstr("fixture"))
+        return fixture_json(200, ob.finish())
+    }
+    fixture_error(400, "fixture-invalid-request", "Unknown inspection type: ${kind}")
+}
+
+priv fn fixture_logs(id: str) -> http.Response needs { std.sys.Clock } {
+    if !fixture_known_container(id) { return fixture_not_found() }
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let ob = fixture_object()
+    ob.push("id", jstr(id))
+    ob.push("logs", jstr("[${stamp}] fixture log stream ready\n[${stamp}] no recent errors"))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_templates() -> http.Response needs { std.sys.Clock } {
+    let ob = fixture_object()
+    ob.push("templates", std.json.Value.parse("[]") ?? .Null)
+    ob.push("fetchedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_diagnostics() -> http.Response needs { std.sys.Clock } {
+    let ob = fixture_object()
+    ob.push("adapter", jstr("fixture"))
+    ob.push("mcpEndpoint", jstr(""))
+    ob.push("restBaseUrl", jstr("http://127.0.0.1:5123"))
+    ob.push("toolCount", jint(28))
+    ob.push("rest", std.json.Value.parse(FIXTURE_REST_DIAGNOSTICS) ?? .Null)
+    ob.push("checkedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_stacks() -> http.Response {
+    let ob = fixture_object()
+    ob.push("projects", std.json.Value.parse("[]") ?? .Null)
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_containers_list() -> http.Response {
+    let ob = fixture_object()
+    ob.push("containers", std.json.Value.parse(FIXTURE_CONTAINERS) ?? .Null)
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_container_inspect(id: str) -> http.Response {
+    if !fixture_known_container(id) { return fixture_not_found() }
+    let ob = fixture_object()
+    ob.push("Id", jstr(id))
+    ob.push("id", jstr(id))
+    ob.push("adapter", jstr("fixture"))
+    ob.push("status", jstr("available"))
+    ob.push("readOnly", jbool(true))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_access_info(id: str) -> http.Response {
+    if !fixture_known_container(id) { return fixture_not_found() }
+    let ob = fixture_object()
+    ob.push("available", jbool(false))
+    ob.push("reason", jstr("Fixture Mode is read-only"))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_runtime_stats() -> http.Response {
+    let ob = fixture_object()
+    ob.push("ok", jbool(true))
+    ob.push("stats", jstr("Fixture Mode · read-only demo runtime statistics"))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_images_list() -> http.Response {
+    let ob = fixture_object()
+    ob.push("images", std.json.Value.parse(FIXTURE_IMAGE_LIST) ?? .Null)
+    ob.push("count", jint(2))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_image_inspect(id: str) -> http.Response {
+    if !fixture_known_image(id) { return fixture_not_found() }
+    let ob = fixture_object()
+    ob.push("Id", jstr(id))
+    ob.push("id", jstr(id))
+    ob.push("adapter", jstr("fixture"))
+    ob.push("readOnly", jbool(true))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_build_status() -> http.Response {
+    let ob = fixture_object()
+    ob.push("running", jbool(false))
+    ob.push("state", jstr("idle"))
+    ob.push("output", jstr(""))
+    ob.push("layers", std.json.Value.parse("[]") ?? .Null)
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_fs_dirs() -> http.Response {
+    let ob = fixture_object()
+    ob.push("dirs", std.json.Value.parse("[]") ?? .Null)
+    ob.push("parent", .Null)
+    ob.push("path", jstr(""))
+    fixture_json(200, ob.finish())
+}
+
+fn fixture_read(rid: u32, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    if rid == ROUTE_HEALTHZ { return fixture_health() }
+    if rid == ROUTE_SNAPSHOT { return fixture_snapshot() }
+    if rid == ROUTE_INSPECT {
+        let pairs = query_pairs(req)
+        let id = query_str(pairs, "id") ?? ""
+        let kind = query_str(pairs, "type") ?? ""
+        if id.is_empty() {
+            return fixture_error(400, "fixture-invalid-request", "An id is required")
+        }
+        return fixture_inspect(kind, id)
+    }
+    if rid == ROUTE_LOGS {
+        let pairs = query_pairs(req)
+        let id = query_str(pairs, "id") ?? ""
+        if id.is_empty() {
+            return fixture_error(400, "fixture-invalid-request", "A container id is required")
+        }
+        return fixture_logs(id)
+    }
+    if rid == ROUTE_TEMPLATES { return fixture_templates() }
+    if rid == ROUTE_DIAGNOSTICS { return fixture_diagnostics() }
+    if rid == ROUTE_STACKS { return fixture_stacks() }
+    if rid == ROUTE_CONTAINERS_LIST { return fixture_containers_list() }
+    if rid == ROUTE_CONTAINER_LOGS { return fixture_logs(container_param(req)) }
+    if rid == ROUTE_CONTAINER_INSPECT { return fixture_container_inspect(container_param(req)) }
+    if rid == ROUTE_CONTAINER_ACCESS_INFO { return fixture_access_info(container_param(req)) }
+    if rid == ROUTE_RUNTIME_STATS { return fixture_runtime_stats() }
+    if rid == ROUTE_IMAGES_LIST { return fixture_images_list() }
+    if rid == ROUTE_IMAGE_INSPECT { return fixture_image_inspect(container_param(req)) }
+    if rid == ROUTE_IMAGE_BUILD_STATUS { return fixture_build_status() }
+    if rid == ROUTE_FS_DIRS { return fixture_fs_dirs() }
+    fixture_not_found()
+}
+
+pub fn handle_fixture(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if req.cors_preflight(cors_config()) is .Some(answer) {
+        return fixture_mark_existing(answer)
+    }
+    if http.unmatched_response(req) is .Some(answer) {
+        return fixture_mark_existing(answer)
+    }
+    let rid = req.route_id()
+    if rid == ROUTE_HEALTHZ {
+        return fixture_health()
+    }
+    if is_fixture_static(rid) {
+        return fixture_mark_existing(serve_static(rid))
+    }
+    if rid == ROUTE_DEVICES {
+        return fixture_registry()
+    }
+    if rid == ROUTE_DEVICES_ACTIVE || rid == ROUTE_DEVICE_ADD || rid == ROUTE_DEVICE_UPDATE || rid == ROUTE_DEVICE_DELETE || rid == ROUTE_DEVICE_TEST {
+        return fixture_read_only()
+    }
+    match fixture_resolve_device(req.header(DEVICE_HEADER)) {
+        .Ok(_) => (),
+        .Err(err) => {
+            return fixture_error(device_error_status(err), device_error_code(err), device_error_message(err))
+        },
+    }
+    if is_fixture_mutation(rid) {
+        return fixture_read_only()
+    }
+    fixture_read(rid, req)
+}
