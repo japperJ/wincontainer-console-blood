@@ -21,6 +21,8 @@ Implemented:
 - **Containers and Images tabs** mirror the Wincontainer `.exe`: grouped container list with start/stop/remove actions, LAN access, and Logs/Inspect/Shell/Files detail tabs; image list with in-use indicators, inspect, delete, update/pull with container recreation, and Build from Dockerfile with masked build arguments, output, and cancellation
 
 - **Diagnostics**: `/api/diagnostics` reports the requested device, resolved/active device identity, device kind, and connection state (`ready`, `wincontainer-not-running`, `device-not-found`, `device-offline`, `pairing-revoked`, `console-gateway-unavailable`, etc.) without exposing tokens, credentials, or TLS material.
+- **Loopback Console by default**: the Console server binds `127.0.0.1` unless the explicit `WINCONTAINER_CONSOLE_BIND` IPv4 override is set. A non-loopback override still works but logs a clear warning that the Console has no built-in authentication and must not be exposed; an invalid value warns and keeps loopback.
+- **Single-exe packaging and per-user installation**: `scripts/publish-release.ps1` produces one self-contained single-file `win-x64` executable (`wincontainer-console-host.exe`) containing both Companion Agent and Console Gateway modes. Per-user, non-elevated installers create sign-in tasks under the same interactive Windows account as Wincontainer (`scripts/install-agent.ps1`, `scripts/install-gateway.ps1`), and a separate firewall installer adds the inbound TCP 5443 Private-profile rule scoped to `LocalSubnet` or a specified Console IP, requesting elevation only for that firewall step (`scripts/install-firewall.ps1`). Automated packaging checks and the complete operating runbook are in [docs/operator-guide.md](docs/operator-guide.md). There is no auto-updater; manual update, identity reset, and uninstall procedures are documented there.
 
 Still pending:
 - Live template catalog fetch and Compose parsing (`/api/templates`)
@@ -37,7 +39,7 @@ $env:WINCONTAINER_CONSOLE_WEB = "web"
 .\console.exe
 ```
 
-Open `http://127.0.0.1:8080`.
+Open `http://127.0.0.1:8080`. The server listens on loopback `127.0.0.1` by default. `WINCONTAINER_CONSOLE_BIND` can set another IPv4 address, but non-loopback binds log a warning because the Console has no built-in authentication and must not be exposed; leave it unset for normal operation.
 
 ### Native Windows (recommended)
 
@@ -59,18 +61,22 @@ $env:WINCONTAINERS_SERVICE_TOKEN = "..." # optional, only when the service requi
 
 Without `WINCONTAINER_MCP_URL`, the server talks directly to Wincontainer's REST API at `WINCONTAINER_API_URL` (default `http://127.0.0.1:5123`). If the Local Device cannot be reached, the API returns a structured connection error and the UI shows an offline banner with Retry; no fixture data is served. `PORT` overrides the default `8080`; `WINCONTAINER_CONSOLE_WEB` overrides the `web` asset directory.
 
-To serve Remote Devices, run the Console Gateway (`wincontainer-console-host gateway run`) and point the Console at it:
+To serve Remote Devices, run the Console Gateway (`wincontainer-console-host gateway run`, installed as a per-user sign-in task by `scripts/install-gateway.ps1`) and point the Console at it:
 
 ```powershell
 $env:WINCONTAINER_GATEWAY_URL = "http://127.0.0.1:5444" # optional if using default bind/port
 .\console.exe
 ```
 
-Device management and all Remote Device API/MCP traffic then go through the Gateway. If the Gateway is stopped, Remote Device calls and device management return structured `503 console-gateway-unavailable`, while Local Device REST/MCP stays direct and continues to work.
+Device management and all Remote Device API/MCP traffic then go through the Gateway. If the Gateway is stopped, Remote Device calls and device management return structured `503 console-gateway-unavailable`, while Local Device REST/MCP stays direct and continues to work. See [docs/operator-guide.md](docs/operator-guide.md) for the supported multi-device deployment.
 
 To run the explicit read-only demo without a Wincontainer runtime, set `WINCONTAINER_CONSOLE_FIXTURES=1` before starting the server. Fixture Mode is off unless the variable is exactly `1`, and all live device paths remain disabled while it is on; Fixture Mode makes no Gateway or Wincontainer calls regardless of configured URLs.
 
-## Run in Wincontainer
+## Legacy deployment paths (unsupported for multi-device v1)
+
+`Dockerfile`, running the Console inside a Wincontainer container, and `tools/relay.py` are legacy paths retained for historical reference. They are **unsupported for multi-device v1**: they do not provide the Companion Agent, Console Gateway, Device Registry, pinned TLS, DPAPI-protected tokens, per-user tasks, firewall installation, or multi-device management. Use the native Windows Console plus the installed Companion Agent and Console Gateway described in [docs/operator-guide.md](docs/operator-guide.md). The historical instructions below are kept only to document the old single-machine container/relay setup.
+
+### Run in Wincontainer (legacy)
 
 Build the Linux image (multi-stage: Ubuntu 24.04 + clang/lld + Blood v0.0.25 builds the binary, then a slim Ubuntu runtime copies it and `web/`):
 
@@ -98,6 +104,30 @@ run_container(
 
 Open `http://localhost:8096` for the live console. The relay must stay running while the container is in live mode; without a reachable runtime the consolidated device-scoped API reports a structured `502 wincontainer-not-running` error and the UI shows the offline/Retry state.
 
+## Packaging, installation, and operator guide
+
+Build one self-contained single-file `win-x64` executable for both Companion Agent and Console Gateway modes, install the per-user sign-in tasks, and configure the explicit firewall rule:
+
+```powershell
+# Build publish\win-x64\wincontainer-console-host.exe (exactly one file)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish-release.ps1
+
+# On each Remote Device, signed in as the same Windows user that runs Wincontainer (no elevation)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-agent.ps1
+# Explicit firewall-only step on the Remote Device (requests elevation only for the firewall helper)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-firewall.ps1
+# Or narrow the rule to one Console IP:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-firewall.ps1 -ConsoleIp 192.168.1.10
+
+# On the Console PC, signed in as the Console user (no elevation)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-gateway.ps1
+
+# Automated packaging, installer task/runner, and firewall dry-run/static checks
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\packaging-checks.ps1
+```
+
+See [docs/operator-guide.md](docs/operator-guide.md) for prerequisites, pairing and fingerprint confirmation, device management and every device state, Gateway-down Local Device continuity, the security model, port-in-use troubleshooting, the one-active-Wincontainer-user-per-device limit, manual updates/reinstalls/uninstall (no auto-updater), the manual UAC firewall smoke check, and legacy deployment notes.
+
 ## Companion Agent (.NET 10 host)
 
 The .NET 10 C# companion host lives in `WincontainerConsole.slnx` (`src/WincontainerConsole.Core`, `src/WincontainerConsole.App`, `tests/WincontainerConsole.Tests`) and builds as `wincontainer-console-host.exe`.
@@ -109,4 +139,4 @@ dotnet test WincontainerConsole.slnx
 .\src\WincontainerConsole.App\bin\Debug\net10.0-windows\wincontainer-console-host.exe agent status
 ```
 
-See [docs/companion-agent.md](docs/companion-agent.md) for commands, environment/config overrides, state and DPAPI details, `/agent/health`, status JSON, renewal/reset behavior, and extension seams for later tickets.
+See [docs/companion-agent.md](docs/companion-agent.md) for commands, environment/config overrides, state and DPAPI details, `/agent/health`, status JSON, renewal/reset behavior, and implementation seams. See [docs/operator-guide.md](docs/operator-guide.md) for packaging, installation, firewall setup, and day-to-day multi-device operation.
