@@ -6,8 +6,15 @@
   function applyFixtureUI() { if (typeof applyFixtureModeUI === 'function') applyFixtureModeUI(); }
   function remoteDevice() { return typeof isRemoteActiveDevice === 'function' && isRemoteActiveDevice(); }
   function deviceLocalNotice() { return typeof DEVICE_LOCAL_NOTICE === 'string' ? DEVICE_LOCAL_NOTICE : 'Not available on a Remote Device in this version'; }
+  function updateListDeviceNote() {
+    const note = document.getElementById('ct-list-active-device');
+    if (!note) return;
+    const name = typeof activeDeviceName === 'function' ? activeDeviceName() : 'This PC';
+    note.textContent = `Active Device: ${name}`;
+  }
   function applyContainersDeviceLocalUI(remote) {
     const isRemote = remote !== undefined ? !!remote : remoteDevice();
+    updateListDeviceNote();
     const statsNotice = document.getElementById('ct-stats-device-local-notice');
     if (statsNotice) statsNotice.hidden = !isRemote;
     const accessNotice = document.getElementById('ct-access-device-local-notice');
@@ -285,6 +292,11 @@
       const el = document.getElementById('ct-runtime-stats');
       if (el) el.textContent = text;
     } catch (e) {
+      if (typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e)) {
+        ct.statsText = deviceLocalNotice();
+        const el = document.getElementById('ct-runtime-stats');
+        if (el) el.textContent = ct.statsText;
+      }
       // Keep the last stats line on transient errors, matching the exe's best-effort display.
     }
   }
@@ -448,6 +460,7 @@
     const list = document.getElementById('ct-list');
     if (!list) return;
     ct.containers = ct.containers || [];
+    updateListDeviceNote();
     const items = buildItems();
     if (!items.length) {
       list.innerHTML = `<div class="ct-empty">${esc(emptyStateText('No containers found.'))}</div>`;
@@ -472,6 +485,18 @@
 
   // ---- actions ----
 
+  async function confirmContainerAction(title, message, confirmLabel) {
+    const choice = await showCtDialog({
+      title,
+      html: `<p>${esc(message)}</p>`,
+      buttons: [
+        { label: confirmLabel, value: 'confirm', primary: true },
+        { label: 'Cancel', value: 'cancel' },
+      ],
+    });
+    return choice === 'confirm';
+  }
+
   async function handleRowAction(action, id) {
     if (fixtureBlocked()) return;
     const c = findContainer(id);
@@ -480,6 +505,7 @@
       await removeContainerFlow(c);
       return;
     }
+    if (action === 'stop' && !(await confirmContainerAction('Stop container', `Stop container '${cName(c)}'?`, 'Stop'))) return;
     const key = cid(c);
     if (ct.busyContainers.has(key)) return;
     ct.busyContainers.add(key);
@@ -542,6 +568,8 @@
       });
       if (choice === 'cancel' || choice == null) return;
       removeVolumes = choice === 'both';
+    } else if (!(await confirmContainerAction('Remove container', `Remove container '${cName(c)}'?`, 'Remove'))) {
+      return;
     }
     if (ct.busyContainers.has(key)) return;
     ct.busyContainers.add(key);
@@ -574,6 +602,16 @@
     }
     const members = ct.containers.filter((c) => projectNameOf(c) === project);
     if (!members.length || ct.busyGroups.has(project)) return;
+    if (action === 'stop' || action === 'remove') {
+      const displayName = ct.projectNames[project] || project;
+      const verb = action === 'stop' ? 'Stop' : 'Remove';
+      const confirmed = await confirmContainerAction(
+        `${verb} containers`,
+        `${verb} all ${members.length} container(s) in group '${displayName}'?`,
+        `${verb} all`,
+      );
+      if (!confirmed) return;
+    }
     ct.busyGroups.add(project);
     for (const c of members) ct.busyContainers.add(cid(c));
     renderCtList();
@@ -731,10 +769,12 @@
     if (fixtureBlocked()) return;
     const c = currentDetailContainer();
     if (!c || ct.detailBusy) return;
-    ct.detailBusy = true;
-    clearActionError();
     const key = cid(c);
     const name = cName(c);
+    if (action === 'stop' && !(await confirmContainerAction('Stop container', `Stop container '${name}'?`, 'Stop'))) return;
+    if (action === 'delete' && !(await confirmContainerAction('Delete container', `Delete container '${name}'?`, 'Delete'))) return;
+    ct.detailBusy = true;
+    clearActionError();
     try {
       let data;
       if (action === 'start') {
@@ -846,7 +886,7 @@
       ct.access.running = false;
       ct.access.loading = false;
       const localOnly = typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e);
-      ct.access.status = localOnly ? '' : 'Saved container configuration unavailable.';
+      ct.access.status = localOnly ? deviceLocalNotice() : 'Saved container configuration unavailable.';
     }
     renderAccessState();
   }
@@ -925,9 +965,9 @@
     } catch (e) {
       s.running = false;
       s.allow = previous;
-      s.status = e.message;
+      s.status = typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e) ? deviceLocalNotice() : e.message;
       renderAccessState();
-      showActionError(e.message);
+      showActionError(s.status);
     }
   }
 
@@ -2122,6 +2162,8 @@
     ct.files = initialFilesState();
     const list = document.getElementById('ct-list');
     if (list) list.innerHTML = '';
+    const listDevice = document.getElementById('ct-list-active-device');
+    if (listDevice) listDevice.textContent = '';
     const stats = document.getElementById('ct-runtime-stats');
     if (stats) stats.textContent = 'Stats unavailable';
     const last = document.getElementById('ct-last-refresh');

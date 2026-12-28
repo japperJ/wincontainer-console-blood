@@ -116,7 +116,7 @@ test('device-independent routes stay available and device-scoped routes require 
       if (localOnly.has(`${method} ${route}`)) {
         assert.equal(response.status, 403, `${method} ${route}`);
         assert.equal(response.json?.code, 'device-local-only', `${method} ${route}`);
-        assert.match(response.json?.error ?? '', /Remote Device/i, `${method} ${route}`);
+        assert.equal(response.json?.error, 'Not available on a Remote Device in this version', `${method} ${route}`);
       } else {
         assert.equal(response.status, 404, `${method} ${route}`);
         assert.equal(response.json?.code, 'device-not-found', `${method} ${route}`);
@@ -544,6 +544,103 @@ test('REST workflows remain available on the Local Device without fixture data',
   }
 });
 
+test('Local image build job stays keyed to the Local Device across device switches and Remote Device calls', async (t) => {
+  const deviceId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const localStub = await startFakeWincontainer();
+  const remoteStub = await startFakeWincontainer();
+  const gateway = await startFakeGateway({
+    devices: [{ id: deviceId, displayName: 'Office PC' }],
+    backend: remoteStub,
+  });
+  const consoleServer = await startConsole({
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+    WINCONTAINER_API_URL: localStub.baseUrl,
+    WINCONTAINER_MCP_URL: `${localStub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'local-only-secret',
+    WINCONTAINER_HOST_HEADER: 'local.internal',
+  });
+  const hold = localStub.holdNext('POST', '/api/images/build');
+  t.after(async () => {
+    hold.release();
+    await consoleServer.stop();
+    await localStub.stop();
+    await remoteStub.stop();
+    await gateway.stop();
+  });
+
+  const remote = (route, options = {}) => apiRequest(consoleServer.baseUrl, route, { ...options, device: deviceId });
+
+  const start = await apiRequest(consoleServer.baseUrl, '/api/images/build/start', {
+    method: 'POST',
+    body: { tag: 'persist:test', contextPath: repoRoot },
+  });
+  assert.equal(start.status, 200, start.text);
+  assert.equal(start.json?.started, true);
+  assert.equal(start.json?.tag, 'persist:test');
+  const workerRequest = await hold.arrived;
+
+  const localStatus = await apiRequest(consoleServer.baseUrl, '/api/images/build/status');
+  assert.equal(localStatus.status, 200, localStatus.text);
+  assert.equal(localStatus.json?.running, true);
+  assert.equal(localStatus.json?.tag, 'persist:test');
+  assert.match(localStatus.json?.progress ?? '', /persist:test/);
+
+  const duplicate = await apiRequest(consoleServer.baseUrl, '/api/images/build/start', {
+    method: 'POST',
+    body: { tag: 'other:test', contextPath: repoRoot },
+  });
+  assert.equal(duplicate.status, 409, duplicate.text);
+  assert.equal(duplicate.json?.error, 'A build is already running.');
+
+  const gatewayBeforeRemote = gateway.requests.length;
+  for (const [method, route] of [
+    ['GET', '/api/images/build/status'],
+    ['POST', '/api/images/build/start'],
+    ['POST', '/api/images/build/cancel'],
+    ['GET', '/api/fs/dirs'],
+    ['POST', '/api/images/recreate'],
+    ['GET', '/api/containers/c-running/access-info'],
+    ['GET', '/api/runtime-stats'],
+  ]) {
+    const response = await remote(route, { method, body: method === 'POST' ? { tag: 'remote:test', contextPath: repoRoot, fullTag: 'nginx:latest' } : undefined });
+    assert.equal(response.status, 403, `${method} ${route}: ${response.text}`);
+    assert.equal(response.json?.code, 'device-local-only', `${method} ${route}`);
+    assert.equal(response.json?.error, 'Not available on a Remote Device in this version', `${method} ${route}`);
+  }
+  assert.equal(gateway.requests.length, gatewayBeforeRemote, 'Remote Device calls must not reach the Gateway');
+
+  const remoteAccess = await remote('/api/containers/c-running/access', { method: 'POST', body: { allowLocalNetworkAccess: true } });
+  assert.equal(remoteAccess.status, 200, remoteAccess.text);
+  assert.ok(gateway.requests.some((request) => request.dataPlane && request.method === 'POST' && request.path === `/d/${deviceId}/api/containers/c-running/access`));
+  assert.ok(remoteStub.requests.some((request) => request.method === 'POST' && request.path === '/api/containers/c-running/access'));
+
+  const localStillRunning = await apiRequest(consoleServer.baseUrl, '/api/images/build/status');
+  assert.equal(localStillRunning.status, 200, localStillRunning.text);
+  assert.equal(localStillRunning.json?.running, true);
+  assert.equal(localStillRunning.json?.tag, 'persist:test');
+
+  const cancel = await apiRequest(consoleServer.baseUrl, '/api/images/build/cancel', { method: 'POST', body: {} });
+  assert.equal(cancel.status, 200, cancel.text);
+  assert.equal(cancel.json?.cancelled, true);
+  assert.equal(cancel.json?.tag, 'persist:test');
+
+  const idleStatus = await apiRequest(consoleServer.baseUrl, '/api/images/build/status');
+  assert.equal(idleStatus.status, 200, idleStatus.text);
+  assert.equal(idleStatus.json?.running, false);
+  assert.equal(idleStatus.json?.idle, true);
+
+  assert.ok(workerRequest.body.includes('persist:test'));
+  const buildPaths = ['/api/images/build', '/api/images/build/start', '/api/images/build/status', '/api/images/build/cancel', '/api/fs/dirs', '/api/images/recreate', '/api/containers/c-running/access-info', '/api/runtime-stats'];
+  for (const request of [...gateway.requests, ...remoteStub.requests]) {
+    assert.ok(!buildPaths.includes(request.path) && !request.path?.endsWith('/api/images/build'), `${request.method} ${request.path} must not hit Remote Device routes`);
+  }
+  assert.equal(localStub.requests.some((request) => request.method === 'POST' && request.path === '/api/containers/c-running/access'), false, 'Remote access updates must not hit the local Wincontainer');
+  const localBuildRequest = localStub.requests.find((request) => request.method === 'POST' && request.path === '/api/images/build');
+  assert.ok(localBuildRequest, 'Local build must target the local Wincontainer');
+  assert.equal(localBuildRequest.headers.authorization, 'Bearer local-only-secret');
+  assert.equal(localBuildRequest.headers.host, 'local.internal');
+});
+
 test('Remote Device REST, MCP, diagnostics and structured upstream errors route through the Gateway', async (t) => {
   const deviceId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const localStub = await startFakeWincontainer();
@@ -639,6 +736,7 @@ test('Remote Device REST, MCP, diagnostics and structured upstream errors route 
     const response = await remote(route, { method, body: method === 'POST' ? { tag: 'demo:test', contextPath: 'C:\\REP\\wincontainer-console', fullTag: 'nginx:latest' } : undefined });
     assert.equal(response.status, 403, `${method} ${route}`);
     assert.equal(response.json?.code, 'device-local-only', `${method} ${route}`);
+    assert.equal(response.json?.error, 'Not available on a Remote Device in this version', `${method} ${route}`);
     assert.equal(gateway.requests.length, before, `${method} ${route} must not contact the Gateway`);
   }
 
@@ -705,6 +803,10 @@ test('Remote Device REST, MCP, diagnostics and structured upstream errors route 
   assert.ok(dataPlane.some((request) => request.path === `/d/${deviceId}/api/compose/projects`));
   assert.ok(dataPlane.some((request) => request.path === `/d/${deviceId}/mcp`));
   assert.ok(dataPlane.some((request) => request.path === `/d/${deviceId}/api/images/sha256%3Anginx/inspect`));
+  const accessUpdate = dataPlane.find((request) => request.method === 'POST' && request.path === `/d/${deviceId}/api/containers/c-running/access`);
+  assert.ok(accessUpdate, 'API-backed container access updates must be proxied for Remote Devices');
+  assert.equal(accessUpdate.deviceId, deviceId);
+  assert.equal(JSON.parse(accessUpdate.body ?? '{}').port, 8096);
   for (const request of gateway.requests) {
     assert.equal(request.headers.authorization, undefined, 'Console must not forward its credentials to the Gateway');
     assert.equal(request.headers.cookie, undefined);
@@ -713,6 +815,8 @@ test('Remote Device REST, MCP, diagnostics and structured upstream errors route 
   }
 
   assert.ok(remoteStub.requests.length + remoteStub.mcpCalls.length >= 15);
+  const remoteAccessUpdate = remoteStub.requests.find((request) => request.method === 'POST' && request.path === '/api/containers/c-running/access');
+  assert.ok(remoteAccessUpdate, 'Remote companion must receive container access update requests');
   for (const request of remoteStub.requests) {
     assert.equal(request.headers.authorization, `Bearer gateway-managed-token-${deviceId}`);
   }
