@@ -1,0 +1,5 @@
+{
+  "Name": "local-web",
+  "Ports": ["127.0.0.1:8096->80/tcp"],
+  "AllowLocalNetworkAccess": false
+}

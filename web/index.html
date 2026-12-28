@@ -35,9 +35,33 @@
       <div class="sidebar-foot"><div class="device-heading"><span class="live-dot" aria-hidden="true"></span> Active device</div><div class="device-name" id="active-device-label">This PC</div><div class="adapter-note" id="adapter-label">Connecting</div></div>
     </aside>
     <main class="main-content">
-      <header class="topbar"><div><p class="eyebrow">Runtime operations</p><h1 id="page-title">Overview</h1></div><div class="top-actions"><span class="last-sync" id="last-sync">Never synced</span><button class="icon-button" id="refresh-button" title="Refresh runtime snapshot" aria-label="Refresh runtime snapshot">↻</button><button class="primary-button" data-action="wincontainer_run_container">+ Run container</button></div></header>
+      <header class="topbar"><div><p class="eyebrow">Runtime operations</p><h1 id="page-title">Overview</h1></div><div class="top-actions"><div class="device-switcher" id="device-switcher">
+        <button type="button" class="switcher-button" id="device-switcher-button" aria-haspopup="menu" aria-expanded="false" aria-controls="device-switcher-menu">
+          <span class="switcher-kicker">Active Device</span>
+          <span class="switcher-main"><span class="switcher-name" id="switcher-device-name">This PC</span><span class="switcher-host" id="switcher-device-host" hidden></span></span>
+          <span class="switcher-meta"><span class="switcher-state-dot" id="switcher-device-dot" aria-hidden="true"></span><span class="switcher-state" id="switcher-device-state">Connecting…</span><span class="switcher-version" id="switcher-device-version" hidden></span></span>
+          <span class="switcher-caret" aria-hidden="true">▾</span>
+        </button>
+        <span class="switcher-busy" id="switcher-busy" role="status" hidden>Switching unavailable while an operation is in progress</span>
+        <span class="switcher-gateway-flag" id="switcher-gateway-flag" role="status" hidden>Console Gateway unavailable — remote devices and device management are unavailable. Local Device remains available.</span>
+        <div class="switcher-menu" id="device-switcher-menu" role="menu" aria-label="Switch active device" hidden>
+          <div class="switcher-menu-head"><strong>Devices</strong><span id="switcher-menu-state"></span></div>
+          <p id="switcher-gateway-note" class="switcher-note switcher-note-warn" hidden>Console Gateway unavailable — remote devices and device management are unavailable. Local Device remains available.</p>
+          <p id="switcher-blocked-note" class="switcher-note switcher-note-warn" hidden>Switching is blocked while a foreground operation is in progress.</p>
+          <p id="switcher-switching-note" class="switcher-note" hidden>Switching active device…</p>
+          <div class="switcher-device-list" id="switcher-device-list"></div>
+          <div class="switcher-menu-actions"><button type="button" class="switcher-action" id="switcher-manage-devices" role="menuitem">Manage Devices</button><button type="button" class="switcher-action" id="switcher-add-device" role="menuitem">Add Windows Device</button></div>
+        </div>
+      </div><span class="last-sync" id="last-sync">Never synced</span><button class="icon-button" id="refresh-button" title="Refresh runtime snapshot" aria-label="Refresh runtime snapshot">↻</button><button class="primary-button" data-action="wincontainer_run_container">+ Run container</button></div></header>
       <section id="offline-banner" class="offline-banner" role="alert" aria-labelledby="offline-banner-title" hidden><div class="offline-banner-copy"><strong id="offline-banner-title">This PC is offline</strong><span id="offline-banner-message">Wincontainer is not running or could not be reached.</span></div><button type="button" class="primary-button" id="offline-retry">Retry</button></section>
       <section id="fixture-banner" class="fixture-banner" role="status" aria-live="polite" hidden><div class="fixture-banner-copy"><strong>Fixture Mode</strong><span>Read-only demo device data — live Wincontainer actions are disabled.</span></div></section>
+      <section id="background-build-indicator" class="background-build-indicator" role="status" aria-live="polite" aria-label="Background image build" hidden>
+        <div class="background-build-copy"><strong>Image build</strong><span id="background-build-indicator-text"></span></div>
+        <div class="background-build-actions">
+          <button type="button" class="secondary-button" id="background-build-open">View build</button>
+          <button type="button" class="secondary-button" id="background-build-dismiss" hidden>Dismiss</button>
+        </div>
+      </section>
 <div id="alert-region" class="alert-region" role="status" aria-live="polite"></div>
 
       <section class="view active" id="view-overview">
@@ -56,6 +80,7 @@
           <div class="section-heading"><div><span class="kicker">RUNTIME / CONTAINERS</span><h2>Container fleet</h2></div><button class="primary-button" data-action="wincontainer_run_container">+ Run container</button></div>
           <div class="ct-toolbar"><button class="secondary-button" id="ct-refresh">Refresh</button><span class="ct-refresh-text" id="ct-last-refresh"></span></div>
           <div class="ct-runtime-stats" id="ct-runtime-stats" aria-label="WSLC runtime-wide statistics">Stats unavailable</div>
+          <div class="device-local-notice" id="ct-stats-device-local-notice" hidden>Not available on a Remote Device in this version</div>
           <div class="ct-table-panel">
             <div class="ct-table-head"><span class="ct-col-dot"></span><span>Name</span><span class="ct-col-actions">Actions</span><span>Image</span><span>Status</span><span>Ports</span></div>
             <div id="ct-list"></div>
@@ -66,6 +91,7 @@
             <button class="icon-button" id="ct-back" title="Back to containers" aria-label="Back to containers">←</button>
             <span class="ct-detail-name" id="ct-detail-name" aria-label="Container name"></span>
             <span class="ct-status-badge" id="ct-detail-status"></span>
+            <span class="detail-device-context" id="ct-detail-active-device" role="note"></span>
             <div class="ct-detail-actions">
               <button class="secondary-button" id="ct-detail-start">Start</button>
               <button class="secondary-button" id="ct-detail-stop">Stop</button>
@@ -82,6 +108,7 @@
             </div>
             <div class="ct-spinner" id="ct-access-spinner" hidden></div>
           </div>
+          <div class="device-local-notice" id="ct-access-device-local-notice" hidden>Not available on a Remote Device in this version</div>
           <div class="ct-tabs" aria-label="Container detail tabs">
             <button class="ct-tab active" data-ct-tab="logs">Logs</button>
             <button class="ct-tab" data-ct-tab="inspect">Inspect</button>
@@ -159,6 +186,7 @@
           </div>
           <button class="primary-button" id="im-build-open">Build from Dockerfile</button>
         </div>
+        <div class="device-local-notice" id="im-device-local-notice" hidden>Not available on a Remote Device in this version</div>
         <div id="im-list-panel" class="im-panel">
           <div class="im-table-head">
             <span class="im-col-dot"></span>
@@ -175,12 +203,14 @@
           <div class="im-detail-head">
             <button class="secondary-button" id="im-back">Back</button>
             <div class="im-detail-title" id="im-detail-title"></div>
+            <span class="detail-device-context" id="im-detail-active-device" role="note"></span>
             <div class="im-detail-actions">
               <button class="secondary-button im-danger" id="im-detail-delete">Delete</button>
               <button class="secondary-button" id="im-detail-update">Update</button>
               <button class="secondary-button" id="im-detail-refresh">Refresh</button>
             </div>
           </div>
+          <div class="device-local-notice" id="im-detail-device-local-notice" hidden>Not available on a Remote Device in this version</div>
           <div class="im-detail-body">
             <div id="im-layers-block" hidden>
               <div class="im-layers-count" id="im-layers-count"></div>
@@ -227,15 +257,17 @@ WSLC     live container inventory</code></pre></div>
       </section>
     </main>
   </div>
-  <dialog id="action-dialog"><form method="dialog" id="action-form"><div class="dialog-top"><div><span class="kicker">MCP OPERATION</span><h3 id="dialog-title">Run operation</h3></div><button class="close-button" value="cancel" aria-label="Close dialog">×</button></div><p id="dialog-description" class="dialog-description"></p><div id="dialog-fields" class="dialog-fields"></div><div class="dialog-actions"><button class="secondary-button" value="cancel">Cancel</button><button class="primary-button" id="dialog-submit" value="default">Execute operation</button></div></form></dialog>
-  <dialog id="workspace-dialog" class="workspace-dialog"><div class="workspace-shell"><header class="workspace-header"><div class="workspace-heading"><div class="workspace-icon" id="workspace-icon">▣</div><div><span class="kicker" id="workspace-kicker">CONTAINER WORKSPACE</span><h2 id="workspace-title">Container details</h2><p id="workspace-subtitle" class="workspace-subtitle"></p></div></div><button class="close-button" id="workspace-close" aria-label="Close workspace">×</button></header><nav class="workspace-tabs" aria-label="Container workspace tabs"><button class="workspace-tab active" data-workspace-tab="inspect">Inspect</button><button class="workspace-tab" data-workspace-tab="logs">Logs</button><button class="workspace-tab" data-workspace-tab="exec">Exec</button></nav><section class="workspace-body"><div id="workspace-status" class="workspace-status"></div><div id="workspace-inspect" class="workspace-view active"><div class="workspace-view-heading"><div><span class="kicker">RUNTIME SNAPSHOT</span><h3>Resource definition</h3></div><button class="secondary-button" data-workspace-action="refresh-inspect">Refresh</button></div><pre id="inspect-output" class="code-output"></pre></div><div id="workspace-logs" class="workspace-view"><div class="workspace-view-heading"><div><span class="kicker">STDOUT / STDERR</span><h3>Recent logs</h3></div><div class="workspace-tools"><label class="tail-control">Tail <select id="logs-tail"><option value="50">50</option><option value="100" selected>100</option><option value="250">250</option><option value="500">500</option></select></label><button class="secondary-button" data-workspace-action="refresh-logs">Refresh</button></div></div><pre id="logs-output" class="log-output"></pre></div><div id="workspace-exec" class="workspace-view"><div class="workspace-view-heading"><div><span class="kicker">INTERACTIVE COMMAND</span><h3>Run inside container</h3></div><span class="exec-hint">Output stays in this workspace</span></div><form id="exec-form" class="exec-form"><div class="command-field"><span class="prompt-mark">$</span><input id="exec-command" autocomplete="off" value="echo hello" aria-label="Command to execute"></div><button class="primary-button" type="submit">Run command</button></form><pre id="exec-output" class="code-output exec-output"></pre></div></section></div></dialog>
-  <dialog id="ct-dialog" class="ct-dialog"><div class="ct-dialog-body"><h3 id="ct-dialog-title"></h3><div id="ct-dialog-content" class="ct-dialog-content"></div><div id="ct-dialog-actions" class="ct-dialog-actions"></div></div></dialog>
+  <dialog id="action-dialog" aria-labelledby="dialog-title"><form method="dialog" id="action-form"><div class="dialog-top"><div><span class="kicker">MCP OPERATION</span><h3 id="dialog-title">Run operation</h3></div><button class="close-button" value="cancel" aria-label="Close dialog">×</button></div><p id="dialog-description" class="dialog-description"></p><div id="dialog-active-device" class="dialog-device-target" role="note"></div><div id="dialog-fields" class="dialog-fields"></div><div class="dialog-actions"><button class="secondary-button" value="cancel">Cancel</button><button class="primary-button" id="dialog-submit" value="default">Execute operation</button></div></form></dialog>
+  <dialog id="workspace-dialog" class="workspace-dialog"><div class="workspace-shell"><header class="workspace-header"><div class="workspace-heading"><div class="workspace-icon" id="workspace-icon">▣</div><div><span class="kicker" id="workspace-kicker">CONTAINER WORKSPACE</span><h2 id="workspace-title">Container details</h2><p id="workspace-subtitle" class="workspace-subtitle"></p><div id="workspace-active-device" class="dialog-device-target" role="note"></div></div></div><button class="close-button" id="workspace-close" aria-label="Close workspace">×</button></header><nav class="workspace-tabs" aria-label="Container workspace tabs"><button class="workspace-tab active" data-workspace-tab="inspect">Inspect</button><button class="workspace-tab" data-workspace-tab="logs">Logs</button><button class="workspace-tab" data-workspace-tab="exec">Exec</button></nav><section class="workspace-body"><div id="workspace-status" class="workspace-status"></div><div id="workspace-inspect" class="workspace-view active"><div class="workspace-view-heading"><div><span class="kicker">RUNTIME SNAPSHOT</span><h3>Resource definition</h3></div><button class="secondary-button" data-workspace-action="refresh-inspect">Refresh</button></div><pre id="inspect-output" class="code-output"></pre></div><div id="workspace-logs" class="workspace-view"><div class="workspace-view-heading"><div><span class="kicker">STDOUT / STDERR</span><h3>Recent logs</h3></div><div class="workspace-tools"><label class="tail-control">Tail <select id="logs-tail"><option value="50">50</option><option value="100" selected>100</option><option value="250">250</option><option value="500">500</option></select></label><button class="secondary-button" data-workspace-action="refresh-logs">Refresh</button></div></div><pre id="logs-output" class="log-output"></pre></div><div id="workspace-exec" class="workspace-view"><div class="workspace-view-heading"><div><span class="kicker">INTERACTIVE COMMAND</span><h3>Run inside container</h3></div><span class="exec-hint">Output stays in this workspace</span></div><form id="exec-form" class="exec-form"><div class="command-field"><span class="prompt-mark">$</span><input id="exec-command" autocomplete="off" value="echo hello" aria-label="Command to execute"></div><button class="primary-button" type="submit">Run command</button></form><pre id="exec-output" class="code-output exec-output"></pre></div></section></div></dialog>
+  <dialog id="ct-dialog" class="ct-dialog" aria-labelledby="ct-dialog-title"><div class="ct-dialog-body"><h3 id="ct-dialog-title"></h3><div id="ct-dialog-content" class="ct-dialog-content"></div><div id="ct-dialog-actions" class="ct-dialog-actions"></div></div></dialog>
   <div id="ct-context-menu" class="ct-context-menu" hidden></div>
-  <dialog id="im-dialog" class="im-dialog"><div class="im-dialog-body"><h3 id="im-dialog-title"></h3><div id="im-dialog-content" class="im-dialog-content"></div><div id="im-dialog-actions" class="im-dialog-actions"></div></div></dialog>
-  <dialog id="im-build-dialog" class="im-dialog im-build-dialog">
+  <dialog id="im-dialog" class="im-dialog" aria-labelledby="im-dialog-title"><div class="im-dialog-body"><h3 id="im-dialog-title"></h3><div id="im-dialog-content" class="im-dialog-content"></div><div id="im-dialog-actions" class="im-dialog-actions"></div></div></dialog>
+  <dialog id="im-build-dialog" class="im-dialog im-build-dialog" aria-labelledby="im-build-dialog-title">
     <div class="im-dialog-body">
-      <div class="im-dialog-head"><h3>Build from Dockerfile</h3></div>
+      <div class="im-dialog-head"><h3 id="im-build-dialog-title">Build from Dockerfile</h3></div>
+      <div id="im-build-active-device" class="dialog-device-target" role="note"></div>
       <div class="im-build-scroll">
+        <div class="device-local-notice" id="im-build-device-local-notice" hidden>Not available on a Remote Device in this version</div>
         <div class="im-form-row im-context-row">
           <div class="im-field im-field-grow">
             <label for="im-build-context">Build Context</label>
@@ -295,6 +327,40 @@ WSLC     live container inventory</code></pre></div>
         <button class="secondary-button" id="im-folder-cancel">Cancel</button>
         <button class="primary-button" id="im-folder-select">Select folder</button>
       </div>
+    </div>
+  </dialog>
+  <dialog id="manage-devices-dialog" class="device-dialog" aria-labelledby="manage-devices-title">
+    <div class="device-dialog-body">
+      <div class="dialog-top"><div><span class="kicker">DEVICE REGISTRY</span><h3 id="manage-devices-title">Manage Devices</h3></div><button type="button" class="close-button" id="manage-devices-close" aria-label="Close">×</button></div>
+      <p class="dialog-description">Manage paired Windows Devices. The Local Device is managed on this PC and cannot be edited or removed.</p>
+      <p class="switcher-note switcher-note-warn" id="manage-gateway-note" hidden>Console Gateway unavailable — remote devices and device management are unavailable. Local Device remains available.</p>
+      <div id="manage-device-error" class="device-error" role="alert" hidden></div>
+      <div id="manage-device-list" class="manage-device-list"></div>
+      <div class="dialog-actions"><button type="button" class="secondary-button" id="manage-add-device">Add Windows Device</button><button type="button" class="primary-button" id="manage-devices-done">Done</button></div>
+    </div>
+  </dialog>
+  <dialog id="device-form-dialog" class="device-dialog" aria-labelledby="device-form-title">
+    <form id="device-form" class="device-form" novalidate>
+      <div class="device-dialog-body">
+        <div class="dialog-top"><div><span class="kicker">PAIR WINDOWS DEVICE</span><h3 id="device-form-title">Add Windows Device</h3></div><button type="button" class="close-button" id="device-form-close" aria-label="Close dialog">×</button></div>
+        <p class="dialog-description" id="device-form-description">Pair a Windows Device running the Companion Agent using its pairing code and fingerprint.</p>
+        <div id="device-form-error" class="device-error" role="alert" hidden></div>
+        <div class="device-field" id="device-display-name-row"><label for="device-display-name">Display name</label><input id="device-display-name" name="displayName" type="text" autocomplete="off" required></div>
+        <div class="device-field" id="device-host-row"><label for="device-host">Host or IP address</label><input id="device-host" name="host" type="text" autocomplete="off" required></div>
+        <div class="device-field" id="device-port-row"><label for="device-port">Port</label><input id="device-port" name="port" type="number" min="1" max="65535" value="5443"></div>
+        <div class="device-field" id="device-pairing-code-row"><label for="device-pairing-code">Pairing code</label><input id="device-pairing-code" name="pairingCode" type="text" autocomplete="off" required></div>
+        <div class="device-field" id="device-fingerprint-row"><label for="device-fingerprint">Fingerprint</label><input id="device-fingerprint" name="fingerprint" type="text" autocomplete="off" required></div>
+        <div class="dialog-actions"><button type="button" class="secondary-button" id="device-form-cancel">Cancel</button><button type="submit" class="primary-button" id="device-form-submit">Add Device</button></div>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="device-remove-dialog" class="device-dialog" aria-labelledby="device-remove-title">
+    <div class="device-dialog-body">
+      <div class="dialog-top"><div><span class="kicker">REMOVE REMOTE DEVICE</span><h3 id="device-remove-title">Remove Device</h3></div><button type="button" class="close-button" id="device-remove-close" aria-label="Close dialog">×</button></div>
+      <p class="dialog-description" id="device-remove-message"></p>
+      <div id="device-remove-active-device" class="dialog-device-target" role="note"></div>
+      <div id="device-remove-error" class="device-error" role="alert" hidden></div>
+      <div class="dialog-actions"><button type="button" class="secondary-button" id="device-remove-cancel">Cancel</button><button type="button" class="primary-button device-danger" id="device-remove-confirm">Remove Device</button></div>
     </div>
   </dialog>
   <script src="/app.js"></script>
