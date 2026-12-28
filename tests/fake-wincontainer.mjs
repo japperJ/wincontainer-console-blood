@@ -34,16 +34,47 @@ const TOOL_RESULTS = {
 };
 
 function json(res, status, value, headers = {}) {
+  if (res.writableEnded || res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
   res.end(JSON.stringify(value));
+}
+
+function createHold(match) {
+  let arrivedResolve;
+  const arrived = new Promise((resolve) => { arrivedResolve = resolve; });
+  let releaseResolve;
+  const released = new Promise((resolve) => { releaseResolve = resolve; });
+  return {
+    match,
+    remaining: 1,
+    arrived,
+    released,
+    markArrived(record) { arrivedResolve(record); },
+    release() { releaseResolve(); },
+  };
 }
 
 export async function startFakeWincontainer(options = {}) {
   const requests = [];
   const mcpCalls = [];
+  const holds = [];
   let nextSession = 1;
   const activeSessions = new Map();
-  const tools = { ...TOOL_RESULTS };
+  const containers = options.containers ?? CONTAINERS;
+  const images = options.images ?? IMAGES;
+  const networks = options.networks ?? NETWORKS;
+  const volumes = options.volumes ?? VOLUMES;
+  const wslcVersion = options.wslcVersion ?? '2.9.4.0';
+  const tools = {
+    ...TOOL_RESULTS,
+    health_check: options.healthCheck ?? { json: { ok: options.healthy !== false } },
+    get_version: { text: `wslc ${wslcVersion}` },
+    list_containers: { ndjson: containers },
+    list_images: { ndjson: images },
+    list_networks: { ndjson: networks },
+    list_volumes: { ndjson: volumes },
+    ...(options.toolResults ?? {}),
+  };
 
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -58,6 +89,13 @@ export async function startFakeWincontainer(options = {}) {
       body: bodyText,
     };
     requests.push(record);
+
+    const hold = holds.find((item) => item.remaining > 0 && item.match(record));
+    if (hold) {
+      hold.remaining -= 1;
+      hold.markArrived(record);
+      await hold.released;
+    }
 
     if (url.pathname === '/mcp') {
       let payload;
@@ -107,15 +145,15 @@ export async function startFakeWincontainer(options = {}) {
     }
 
     const path = url.pathname;
-    if (path === '/api/health') return json(res, 200, { ok: true, wslcAvailable: true, wslcVersion: '2.9.4.0', appVersion: '1.0.0' });
+    if (path === '/api/health') return json(res, 200, { ok: options.healthy !== false, wslcAvailable: true, wslcVersion, appVersion: '1.0.0' });
     if (path === '/api/info') return json(res, 200, { version: '1.0.0', os: 'windows' });
-    if (path === '/api/runtime/version') return json(res, 200, { version: 'wslc 2.9.4.0' });
-    if (path === '/api/containers' && req.method === 'GET') return json(res, 200, { output: CONTAINERS.map((row) => JSON.stringify(row)).join('\n') + '\n' });
-    if (path === '/api/images' && req.method === 'GET') return json(res, 200, { output: IMAGES.map((row) => JSON.stringify(row)).join('\n') + '\n' });
-    if (path === '/api/networks' && req.method === 'GET') return json(res, 200, { output: NETWORKS.map((row) => JSON.stringify(row)).join('\n') + '\n' });
-    if (path === '/api/volumes' && req.method === 'GET') return json(res, 200, { output: VOLUMES.map((row) => JSON.stringify(row)).join('\n') + '\n' });
+    if (path === '/api/runtime/version') return json(res, 200, { version: `wslc ${wslcVersion}` });
+    if (path === '/api/containers' && req.method === 'GET') return json(res, 200, { output: containers.map((row) => JSON.stringify(row)).join('\n') + '\n' });
+    if (path === '/api/images' && req.method === 'GET') return json(res, 200, { output: images.map((row) => JSON.stringify(row)).join('\n') + '\n' });
+    if (path === '/api/networks' && req.method === 'GET') return json(res, 200, { output: networks.map((row) => JSON.stringify(row)).join('\n') + '\n' });
+    if (path === '/api/volumes' && req.method === 'GET') return json(res, 200, { output: volumes.map((row) => JSON.stringify(row)).join('\n') + '\n' });
     if (path === '/api/images/pull' && req.method === 'POST') return json(res, 200, { output: 'pulled nginx:latest\n' });
-    if (path === '/api/images/build' && req.method === 'POST') return json(res, 200, { output: 'built image\n' });
+    if (path === '/api/images/build' && req.method === 'POST') return json(res, 200, { success: true, output: 'built image\n' });
     if (path === '/api/images/sha256%3Anginx/inspect') return json(res, 200, { output: JSON.stringify({ Id: 'sha256:nginx', RepoTags: ['nginx:latest'] }) });
     if (path === '/api/images/sha256:nginx/inspect') return json(res, 200, { output: JSON.stringify({ Id: 'sha256:nginx', RepoTags: ['nginx:latest'] }) });
     if (path === '/api/images/sha256%3Anginx' && req.method === 'DELETE') return json(res, 200, { output: 'deleted\n' });
@@ -132,9 +170,30 @@ export async function startFakeWincontainer(options = {}) {
       if (req.method === 'DELETE') return json(res, 200, { output: 'removed\n' });
     }
     if (path === '/api/containers/run' && req.method === 'POST') return json(res, 200, { output: 'started container\n' });
-    if (path === '/api/compose/projects' && req.method === 'GET') return json(res, 200, { projects: [{ name: 'demo', status: 'running' }] });
-    if (path === '/api/compose/projects' && req.method === 'POST') return json(res, 200, { name: 'imported', status: 'saved' });
-    if (path === '/api/compose/projects/demo/review' && req.method === 'POST') return json(res, 200, { name: 'demo', reviewToken: 'review-token-1', warnings: [] });
+    if (path === '/api/compose/projects' && req.method === 'GET') return json(res, 200, {
+      projects: [{
+        name: 'demo',
+        projectName: 'demo',
+        status: 'running',
+        sourcePath: 'compose.yaml',
+        configHash: 'demo1234hash',
+        services: [{ service: 'web', image: 'nginx:latest', containerName: 'api-web', state: 'running' }],
+      }],
+    });
+    if (path === '/api/compose/projects' && req.method === 'POST') return json(res, 200, { name: 'imported', project: { projectName: 'imported' }, status: 'saved' });
+    if (path === '/api/compose/projects/demo/review' && req.method === 'POST') return json(res, 200, {
+      name: 'demo',
+      projectName: 'demo',
+      reviewToken: 'review-token-1',
+      warnings: [],
+      canApply: true,
+      hasBlockers: false,
+      expiresAt: '2026-12-28T12:00:00Z',
+      configHash: 'demo1234hash',
+      services: [{ service: 'web', image: 'nginx:latest', containerName: 'api-web' }],
+      rows: [],
+      plan: { operation: 'Down' },
+    });
     if (path === '/api/compose/projects/demo/up' && req.method === 'POST') return json(res, 200, { name: 'demo', status: 'up', ok: true });
     if (path === '/api/compose/projects/demo/restart' && req.method === 'POST') return json(res, 200, { name: 'demo', status: 'restarted', ok: true });
     if (path === '/api/compose/projects/demo/down' && req.method === 'POST') return json(res, 200, { name: 'demo', status: 'down', ok: true });
@@ -151,8 +210,28 @@ export async function startFakeWincontainer(options = {}) {
     requests,
     mcpCalls,
     setTool(name, spec) { tools[name] = spec; },
+    holdNext(method, path, options = {}) {
+      const match = (record) => {
+        if (record.method !== String(method).toUpperCase()) return false;
+        if (typeof path === 'function') return !!path(record);
+        if (options.prefix) return record.path.startsWith(path);
+        return record.path === path;
+      };
+      const hold = createHold(match);
+      if (options.count) hold.remaining = options.count;
+      holds.push(hold);
+      return {
+        arrived: hold.arrived,
+        release() {
+          hold.remaining = 0;
+          hold.release();
+        },
+      };
+    },
     clear() { requests.length = 0; mcpCalls.length = 0; },
     async stop() {
+      holds.forEach((hold) => { hold.remaining = 0; hold.release(); });
+      server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
     },
   };

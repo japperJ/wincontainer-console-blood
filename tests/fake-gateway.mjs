@@ -31,8 +31,38 @@ export async function startFakeGateway(options = {}) {
   ];
   let activeDeviceId = options.activeDeviceId ?? 'local';
   let nextPairDeviceId = null;
+  let gatewayDown = !!options.down;
   const errors = [];
   const deviceErrors = new Map();
+  const probeSpecs = new Map(Object.entries(options.probes ?? {}));
+
+  function probeBody(id) {
+    const spec = probeSpecs.get(id) ?? {};
+    const body = { deviceId: id, state: spec.state ?? 'ready' };
+    if (spec.wincontainerVersion !== undefined) body.wincontainerVersion = spec.wincontainerVersion;
+    else if (!spec.omitVersion) body.wincontainerVersion = '1.0.0';
+    if (spec.containerCount !== undefined) body.containerCount = spec.containerCount;
+    else if (!spec.omitVersion) body.containerCount = 2;
+    return body;
+  }
+
+  async function sendProbe(res, id) {
+    const spec = probeSpecs.get(id);
+    const delayMs = spec?.delayMs ?? options.probeDelayMs ?? 0;
+    if (delayMs > 0) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, delayMs);
+        timer.unref?.();
+        res.on('close', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    if (res.writableEnded || res.destroyed) return;
+    if (spec?.error) {
+      json(res, spec.error.status ?? 502, spec.error.body ?? { error: 'Remote device is offline.', code: 'device-offline' });
+      return;
+    }
+    json(res, 200, probeBody(id));
+  }
 
   const backends = new Map();
   for (const device of devices) {
@@ -67,7 +97,7 @@ export async function startFakeGateway(options = {}) {
       const deviceId = decodeURIComponent(dataMatch[1]);
       const restPath = dataMatch[2] || '/';
       record(req, url, bodyText, { deviceId, dataPlane: true });
-      if (options.down) return json(res, 502, { error: 'Gateway is shutting down', code: 'device-offline' });
+      if (gatewayDown) return json(res, 502, { error: 'Gateway is shutting down', code: 'device-offline' });
       if (!findDevice(deviceId) || findDevice(deviceId).kind === 'local') {
         return json(res, 404, { error: 'The requested device is not in the registry.', code: 'device-not-found' });
       }
@@ -103,7 +133,7 @@ export async function startFakeGateway(options = {}) {
     }
 
     record(req, url, bodyText, { management: true });
-    if (options.down) {
+    if (gatewayDown) {
       return json(res, 503, { error: 'Gateway down', code: 'console-gateway-unavailable' });
     }
 
@@ -114,6 +144,7 @@ export async function startFakeGateway(options = {}) {
     }
 
     if (path === '/api/devices' && req.method === 'GET') {
+      if (!findDevice(activeDeviceId)) activeDeviceId = 'local';
       return json(res, 200, {
         activeDeviceId,
         devices: devices.map((device) => ({ ...device })),
@@ -156,10 +187,7 @@ export async function startFakeGateway(options = {}) {
       else devices.push(device);
       if (options.backend) backends.set(id, options.backend);
       else if (options.backends?.[id]) backends.set(id, options.backends[id]);
-      return json(res, 200, {
-        device,
-        test: { deviceId: id, state: 'ready', wincontainerVersion: '1.0.0', containerCount: 2 },
-      });
+      return json(res, 200, { device, test: probeBody(id) });
     }
 
     const testMatch = path.match(/^\/api\/devices\/([^/]+)\/test$/);
@@ -174,7 +202,8 @@ export async function startFakeGateway(options = {}) {
       }
       const scripted = deviceErrors.get(id);
       if (scripted) return json(res, scripted.status, scripted.body);
-      return json(res, 200, { deviceId: id, state: 'ready', wincontainerVersion: '1.0.0', containerCount: 2 });
+      await sendProbe(res, id);
+      return;
     }
 
     const deviceMatch = path.match(/^\/api\/devices\/([^/]+)$/);
@@ -193,14 +222,41 @@ export async function startFakeGateway(options = {}) {
         if (activeDeviceId === id) activeDeviceId = 'local';
         return json(res, 200, { removedDeviceId: id, activeDeviceId });
       }
-      const body = parseJson(bodyText) ?? {};
-      if (body.displayName !== undefined) device.displayName = body.displayName;
-      if (body.host !== undefined) device.host = body.host;
-      if (body.port !== undefined) device.port = body.port;
-      return json(res, 200, {
-        device: { ...device },
-        test: { deviceId: id, state: 'ready', wincontainerVersion: '1.0.0', containerCount: 2 },
-      });
+      const body = parseJson(bodyText);
+      if (!body || typeof body !== 'object' || Array.isArray(body)
+        || !['displayName', 'host', 'port'].some((key) => body[key] !== undefined)) {
+        return json(res, 400, { error: 'The edit device request is invalid.', code: 'invalid-request' });
+      }
+      if (body.displayName !== undefined && (typeof body.displayName !== 'string' || body.displayName.trim() === '')) {
+        return json(res, 400, { error: 'The edit device request is invalid.', code: 'invalid-request' });
+      }
+      if (body.host !== undefined && (typeof body.host !== 'string' || body.host.trim() === '')) {
+        return json(res, 400, { error: 'The edit device request is invalid.', code: 'invalid-request' });
+      }
+      if (body.port !== undefined && (!Number.isInteger(body.port) || body.port < 1 || body.port > 65535)) {
+        return json(res, 400, { error: 'The edit device request is invalid.', code: 'invalid-request' });
+      }
+      const nextDisplayName = body.displayName !== undefined ? body.displayName : device.displayName;
+      const nextHost = body.host !== undefined ? body.host : device.host;
+      const nextPort = body.port !== undefined ? body.port : (device.port ?? 5443);
+      const addressChanged = nextHost !== device.host || nextPort !== (device.port ?? 5443);
+      if (!addressChanged) {
+        device.displayName = nextDisplayName;
+        device.host = nextHost;
+        device.port = nextPort;
+        return json(res, 200, { device: { ...device }, test: probeBody(id) });
+      }
+      const spec = probeSpecs.get(id);
+      if (spec?.error && (spec.error.status === 409 || spec.error.body?.code === 'identity-changed')) {
+        return json(res, 409, spec.error.body ?? { error: 'The presented certificate does not match the pinned identity.', code: 'identity-changed' });
+      }
+      device.displayName = nextDisplayName;
+      device.host = nextHost;
+      device.port = nextPort;
+      if (spec?.error) {
+        return json(res, 200, { device: { ...device }, test: { deviceId: id, state: spec.error.body?.code ?? 'device-offline' } });
+      }
+      return json(res, 200, { device: { ...device }, test: probeBody(id) });
     }
 
     return json(res, 404, { error: `unhandled stub gateway route ${req.method} ${path}`, code: 'not-found' });
@@ -218,8 +274,13 @@ export async function startFakeGateway(options = {}) {
     get activeDeviceId() { return activeDeviceId; },
     clear() { requests.length = 0; },
     setDeviceError(deviceId, error) { deviceErrors.set(deviceId, error); },
-    setNextPairDeviceId(deviceId) { nextPairDeviceId = deviceId; },
     clearDeviceError(deviceId) { deviceErrors.delete(deviceId); },
+    setProbe(deviceId, spec) {
+      if (spec == null) probeSpecs.delete(deviceId);
+      else probeSpecs.set(deviceId, spec);
+    },
+    setDown(value) { gatewayDown = !!value; },
+    setNextPairDeviceId(deviceId) { nextPairDeviceId = deviceId; },
     failNext(method, path, status, body) { errors.push({ method, path, status, body }); },
     async stop() {
       server.closeAllConnections?.();

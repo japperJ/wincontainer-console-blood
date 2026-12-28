@@ -4,6 +4,35 @@
   function fixtureMode() { return typeof isFixtureMode === 'function' && isFixtureMode(); }
   function fixtureBlocked() { if (!fixtureMode()) return false; if (typeof guardFixtureMutation === 'function') return guardFixtureMutation(); return true; }
   function applyFixtureUI() { if (typeof applyFixtureModeUI === 'function') applyFixtureModeUI(); }
+  function remoteDevice() { return typeof isRemoteActiveDevice === 'function' && isRemoteActiveDevice(); }
+  function deviceLocalNotice() { return typeof DEVICE_LOCAL_NOTICE === 'string' ? DEVICE_LOCAL_NOTICE : 'Not available on a Remote Device in this version'; }
+  function deviceLocalBlocked() { if (!remoteDevice()) return false; if (typeof guardDeviceLocalAction === 'function') return guardDeviceLocalAction(); return true; }
+  function applyImagesDeviceLocalUI(remote) {
+    const isRemote = remote !== undefined ? !!remote : remoteDevice();
+    const fixture = fixtureMode();
+    ['im-device-local-notice', 'im-detail-device-local-notice', 'im-build-device-local-notice'].forEach((id) => {
+      const notice = document.getElementById(id);
+      if (notice) notice.hidden = !isRemote;
+    });
+    const buildBtn = document.getElementById('im-build-open');
+    if (buildBtn) buildBtn.disabled = fixture || isRemote;
+    document.querySelectorAll('#im-list [data-im-update]').forEach((btn) => { btn.disabled = fixture || isRemote; });
+    const detailUpdate = document.getElementById('im-detail-update');
+    if (detailUpdate) detailUpdate.disabled = fixture || isRemote;
+    const detailDelete = document.getElementById('im-detail-delete');
+    if (detailDelete) detailDelete.disabled = fixture;
+    updateBuildControls();
+  }
+  window.applyImagesDeviceLocalUI = applyImagesDeviceLocalUI;
+
+  function activeDeviceLabelSafe() {
+    return typeof activeDeviceName === 'function' ? activeDeviceName() : 'This PC';
+  }
+
+  function renderDialogActiveDevice(id) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = `Active Device: ${activeDeviceLabelSafe()}`;
+  }
 
   const IM_POLL_MS = 10000;
   const IM_BUILD_POLL_MS = 500;
@@ -16,6 +45,7 @@
     loaded: false,
     error: null,
     refreshInFlight: false,
+    epoch: 0,
     busy: false,
     pollTimer: null,
     detail: { open: false, token: 0, inspectJson: '', layers: [], layersCountText: '' },
@@ -30,6 +60,8 @@
     tag: '',
     argsValues: [],
     progressText: '',
+    outcome: null,
+    hasResult: false,
   };
 
   const folder = { path: '', parent: null, dirs: [], token: 0, loading: false };
@@ -85,13 +117,13 @@
   }
 
   async function loadImages(quiet) {
-    while (im.refreshInFlight) {
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    }
+    if (im.refreshInFlight) return;
+    const epoch = im.epoch;
     im.refreshInFlight = true;
     if (!quiet) setStatus('Loading images...');
     try {
       const data = await imApi('/api/images/list');
+      if (epoch !== im.epoch) return;
       mergeImages(data.images || []);
       if (!quiet) setStatus(countStatus());
       if (im.detail.open && im.selected) {
@@ -101,6 +133,7 @@
       renderList();
       renderDetailHeader();
     } catch (e) {
+      if (epoch !== im.epoch || isCancelledError(e)) return;
       im.error = e.message;
       im.loaded = true;
       if (isOfflineError(e) || (typeof state !== 'undefined' && state.offline)) im.images = [];
@@ -109,7 +142,7 @@
       renderDetailHeader();
       if (!quiet && !isOfflineError(e)) toast(e.message, 'error');
     } finally {
-      im.refreshInFlight = false;
+      if (epoch === im.epoch) im.refreshInFlight = false;
     }
   }
 
@@ -169,6 +202,8 @@
 
   function renderDetailHeader() {
     const title = document.getElementById('im-detail-title');
+    const deviceEl = document.getElementById('im-detail-active-device');
+    if (deviceEl) deviceEl.textContent = `Active Device: ${activeDeviceLabelSafe()}`;
     if (!title) return;
     title.textContent = im.selected ? (im.selected.FullTag || im.selected.ID) : '';
   }
@@ -276,6 +311,14 @@
 
   // ---- dialogs ----
 
+  let activeImDialogCancel = null;
+
+  function closeImDialog() {
+    const cancel = activeImDialogCancel;
+    activeImDialogCancel = null;
+    if (cancel) cancel();
+  }
+
   function showImDialog(opts) {
     return new Promise((resolve) => {
       const dlg = document.getElementById('im-dialog');
@@ -283,18 +326,22 @@
       const content = document.getElementById('im-dialog-content');
       const actions = document.getElementById('im-dialog-actions');
       if (!dlg || !title || !content || !actions) { resolve(null); return; }
+      if (activeImDialogCancel) activeImDialogCancel();
       title.textContent = opts.title || '';
-      content.innerHTML = opts.html || '';
+      content.innerHTML = `<div class="dialog-device-target" role="note">Active Device: ${esc(activeDeviceLabelSafe())}</div>` + (opts.html || '');
       actions.innerHTML = '';
       let resolved = false;
       const done = (value) => {
         if (resolved) return;
         resolved = true;
+        if (activeImDialogCancel === cancel) activeImDialogCancel = null;
         dlg.removeEventListener('cancel', onCancel);
         try { dlg.close(); } catch (e) { /* ignore */ }
         resolve(value);
       };
+      const cancel = () => done(null);
       const onCancel = (event) => { event.preventDefault(); done(null); };
+      activeImDialogCancel = cancel;
       const buttons = opts.buttons || [{ label: 'OK', value: 'ok', primary: true }];
       buttons.forEach((b) => {
         const btn = document.createElement('button');
@@ -398,6 +445,7 @@
 
   async function recreateForImage(img) {
     if (fixtureBlocked()) return;
+    if (deviceLocalBlocked()) return;
     if (!img) return;
     im.busy = true;
     setStatus(`Recreating containers using ${img.FullTag}...`);
@@ -410,7 +458,7 @@
       const failed = results.filter((r) => !r.success);
       if (failed.length) toast(`${failed.length} container(s) failed to recreate`, 'error');
     } catch (e) {
-      toast(e.message, 'error');
+      toast(typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e) ? deviceLocalNotice() : e.message, 'error');
     }
     im.busy = false;
     await loadImages(false);
@@ -445,18 +493,50 @@
   function updateBuildControls() {
     const els = buildEls();
     if (!els.dialog) return;
-    const disabled = build.building || fixtureMode();
-    [els.context, els.browse, els.dockerfile, els.tag, els.args, els.target, els.labels, els.noCache, els.pull, els.submit, els.close].forEach((el) => {
+    const disabled = build.building || fixtureMode() || remoteDevice();
+    [els.context, els.browse, els.dockerfile, els.tag, els.args, els.target, els.labels, els.noCache, els.pull, els.submit].forEach((el) => {
       if (el) el.disabled = disabled;
     });
+    if (els.close) els.close.disabled = fixtureMode();
     if (els.progressWrap) els.progressWrap.hidden = !build.building;
     if (els.cancel) {
       els.cancel.hidden = !build.building;
-      els.cancel.disabled = build.cancelling || fixtureMode();
+      els.cancel.disabled = build.cancelling || fixtureMode() || remoteDevice();
     }
     if (els.progressText) {
       els.progressText.textContent = build.cancelling ? 'Cancelling image build...' : (build.progressText || '');
     }
+    updateBackgroundBuildIndicator();
+  }
+
+  function updateBackgroundBuildIndicator() {
+    const box = document.getElementById('background-build-indicator');
+    if (!box) return;
+    const dialog = document.getElementById('im-build-dialog');
+    const dialogOpen = !!(dialog && dialog.open);
+    const running = build.building && !dialogOpen;
+    const outcome = (!build.building && !dialogOpen && build.outcome) ? build.outcome : null;
+    const show = running || !!outcome;
+    box.hidden = !show;
+    box.classList.toggle('running', running);
+    box.classList.toggle('success', !!outcome && outcome.kind === 'success');
+    box.classList.toggle('error', !!outcome && outcome.kind === 'error');
+    const text = document.getElementById('background-build-indicator-text');
+    if (text) {
+      if (running) text.textContent = build.cancelling ? `Cancelling image build ${build.tag}...` : (build.progressText || `Building image ${build.tag}...`);
+      else if (outcome) text.textContent = outcome.text;
+      else text.textContent = '';
+    }
+    const openBtn = document.getElementById('background-build-open');
+    if (openBtn) openBtn.hidden = !show;
+    const dismissBtn = document.getElementById('background-build-dismiss');
+    if (dismissBtn) dismissBtn.hidden = !outcome;
+  }
+
+  function recordBuildOutcome(kind, text) {
+    build.hasResult = true;
+    build.outcome = { kind, text };
+    updateBackgroundBuildIndicator();
   }
 
   function showBuildStatus(kind, title, message) {
@@ -483,9 +563,16 @@
 
   function openBuildDialog() {
     if (fixtureBlocked()) return;
+    if (deviceLocalBlocked()) return;
     const els = buildEls();
     if (!els.dialog) return;
-    if (build.building) return;
+    renderDialogActiveDevice('im-build-active-device');
+    if (build.building || build.hasResult) {
+      build.outcome = null;
+      if (!els.dialog.open) els.dialog.showModal();
+      updateBuildControls();
+      return;
+    }
     if (els.context) els.context.value = '';
     if (els.dockerfile) els.dockerfile.value = '';
     if (els.tag) els.tag.value = '';
@@ -500,16 +587,22 @@
     build.argsValues = [];
     build.tag = '';
     build.progressText = '';
+    build.outcome = null;
+    build.hasResult = false;
     hideBuildStatus();
     showBuildOutput('');
+    if (!els.dialog.open) els.dialog.showModal();
     updateBuildControls();
-    els.dialog.showModal();
   }
 
   function closeBuildDialog() {
-    if (build.building) return;
     const els = buildEls();
     if (els.dialog && els.dialog.open) els.dialog.close();
+    if (!build.building) {
+      build.hasResult = false;
+      build.outcome = null;
+    }
+    updateBackgroundBuildIndicator();
   }
 
   function readBuildForm() {
@@ -600,6 +693,7 @@
     let parsed = null;
     try { parsed = JSON.parse(body); } catch (e) { parsed = null; }
     const vals = build.argsValues;
+    const displayTag = build.tag || 'image';
     finishBuild();
 
     if (statusCode === 200 && parsed && typeof parsed === 'object') {
@@ -609,17 +703,21 @@
       showBuildOutput(displayOutput || '(no output)');
       if (result.success) {
         showBuildStatus('success', 'Build succeeded', `Built image ${tag}.`);
+        recordBuildOutcome('success', `Build succeeded: ${tag}`);
         if (typeof addActivity === 'function') addActivity(`Built image ${tag}`);
-        loadImages(false);
+        if (!remoteDevice()) loadImages(false);
         return;
       }
       const fk = result.failureKind || 'build_failed';
       if (fk === 'policy_blocked') {
         showBuildStatus('error', 'Blocked by policy', IM_POLICY_GUIDANCE);
+        recordBuildOutcome('error', `Build blocked by policy: ${displayTag}`);
       } else if (fk === 'timeout') {
         showBuildStatus('error', 'Build timed out', `${IM_TIMEOUT_GUIDANCE} Partial output is shown below.`);
+        recordBuildOutcome('error', `Build timed out: ${displayTag}`);
       } else {
         showBuildStatus('error', 'Build failed', `The image build failed with exit code ${result.exitCode}. See the output below for details.`);
+        recordBuildOutcome('error', `Build failed: ${displayTag}`);
       }
       return;
     }
@@ -627,6 +725,7 @@
       const msg = redactBuildValues((parsed && (parsed.error || parsed.message)) || 'Check the image build request and try again.', vals);
       showBuildStatus('error', 'Validation error', msg);
       showBuildOutput('');
+      recordBuildOutcome('error', `Build validation failed: ${displayTag}`);
       return;
     }
     if (statusCode === 403) {
@@ -645,32 +744,45 @@
       }
       showBuildStatus('error', title, message);
       showBuildOutput(msg);
+      recordBuildOutcome('error', `Build failed: ${displayTag}`);
       return;
     }
     if (statusCode === 0) {
       showBuildStatus('error', 'Connection error', 'Could not reach the Wincontainer service or read its response. Check that the service is running and try again.');
       showBuildOutput('');
+      recordBuildOutcome('error', `Build connection error: ${displayTag}`);
       return;
     }
     const msg = redactBuildValues((parsed && (parsed.error || parsed.message)) || body || '', vals);
     showBuildStatus('error', 'Build failed', msg ? 'The image build request failed. See the output below for details.' : 'The image build request failed.');
     showBuildOutput(msg);
+    recordBuildOutcome('error', `Build failed: ${displayTag}`);
   }
 
   async function pollBuildStatus(token) {
     if (token !== build.pollToken || !build.building) return;
     let data;
     try {
-      data = await imApi('/api/images/build/status');
+      data = await imApi('/api/images/build/status', { deviceId: 'local', backgroundRead: true, backgroundBuild: true });
     } catch (e) {
       if (token !== build.pollToken || !build.building) return;
       finishBuild();
-      showBuildStatus('error', 'Connection error', 'Could not reach the Wincontainer service or read its response. Check that the service is running and try again.');
+      if (typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e)) {
+        showBuildStatus('error', 'Not available', deviceLocalNotice());
+        recordBuildOutcome('error', `Build unavailable: ${build.tag || 'image'}`);
+      } else {
+        showBuildStatus('error', 'Connection error', 'Could not reach the Wincontainer service or read its response. Check that the service is running and try again.');
+        recordBuildOutcome('error', `Build connection error: ${build.tag || 'image'}`);
+      }
       showBuildOutput('');
       return;
     }
     if (token !== build.pollToken || !build.building) return;
     if (data.running || data.idle) {
+      if (data.running && data.progress) {
+        build.progressText = String(data.progress);
+        updateBuildControls();
+      }
       build.timer = setTimeout(() => pollBuildStatus(token), data.running ? IM_BUILD_POLL_MS : 300);
       return;
     }
@@ -679,6 +791,7 @@
 
   async function submitBuild() {
     if (fixtureBlocked()) return;
+    if (deviceLocalBlocked()) return;
     if (build.building) return;
     const raw = readBuildForm();
     const parsed = parseBuildForm(raw);
@@ -695,13 +808,19 @@
     build.building = true;
     build.cancelling = false;
     build.progressText = `Building image ${request.tag}...`;
+    build.outcome = null;
+    build.hasResult = false;
     hideBuildStatus();
     showBuildOutput('');
     updateBuildControls();
     try {
-      await imApi('/api/images/build/start', { method: 'POST', body: JSON.stringify(request) });
+      await imApi('/api/images/build/start', { method: 'POST', body: JSON.stringify(request), deviceId: 'local' });
     } catch (e) {
       finishBuild();
+      if (typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e)) {
+        showBuildStatus('error', 'Not available', deviceLocalNotice());
+        return;
+      }
       const title = e.status === 400 ? 'Validation error' : (e.status === 409 ? 'Build failed' : 'Connection error');
       showBuildStatus('error', title, redactBuildValues(e.message, build.argsValues));
       return;
@@ -719,11 +838,17 @@
     const token = ++build.pollToken;
     if (build.timer) { clearTimeout(build.timer); build.timer = null; }
     try {
-      await imApi('/api/images/build/cancel', { method: 'POST', body: '{}' });
+      await imApi('/api/images/build/cancel', { method: 'POST', body: '{}', deviceId: 'local', backgroundBuild: true });
     } catch (e) {
       if (token !== build.pollToken) return;
       finishBuild();
-      showBuildStatus('error', 'Connection error', 'Could not reach the Wincontainer service or read its response. Check that the service is running and try again.');
+      if (typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e)) {
+        showBuildStatus('error', 'Not available', deviceLocalNotice());
+        recordBuildOutcome('error', `Build unavailable: ${build.tag || 'image'}`);
+      } else {
+        showBuildStatus('error', 'Connection error', 'Could not reach the Wincontainer service or read its response. Check that the service is running and try again.');
+        recordBuildOutcome('error', `Build connection error: ${build.tag || 'image'}`);
+      }
       showBuildOutput('');
       return;
     }
@@ -731,12 +856,22 @@
     finishBuild();
     showBuildOutput('');
     showBuildStatus('info', 'Build cancelled', 'The image build was cancelled before it completed.');
+    recordBuildOutcome('info', `Build cancelled: ${build.tag || 'image'}`);
   }
 
   // ---- folder picker ----
 
   async function folderLoad(path) {
     const token = ++folder.token;
+    if (remoteDevice()) {
+      folder.loading = false;
+      folder.dirs = [];
+      folder.path = path || '';
+      folder.parent = null;
+      folder.error = deviceLocalNotice();
+      renderFolder();
+      return;
+    }
     folder.loading = true;
     renderFolder();
     try {
@@ -778,8 +913,8 @@
     const upBtn = document.getElementById('im-folder-up');
     const selectBtn = document.getElementById('im-folder-select');
     if (pathEl) pathEl.textContent = folder.loading ? 'Loading...' : (folder.path || 'Drives');
-    if (upBtn) upBtn.disabled = folder.loading || !folder.parent || fixtureMode();
-    if (selectBtn) selectBtn.disabled = folder.loading || !folder.path || fixtureMode();
+    if (upBtn) upBtn.disabled = folder.loading || !folder.parent || fixtureMode() || remoteDevice();
+    if (selectBtn) selectBtn.disabled = folder.loading || !folder.path || fixtureMode() || remoteDevice();
     if (!listEl) return;
     if (folder.error) {
       listEl.innerHTML = `<div class="im-folder-error">${esc(folder.error)}</div>`;
@@ -794,6 +929,7 @@
 
   function openFolderPicker() {
     if (fixtureBlocked()) return;
+    if (deviceLocalBlocked()) return;
     const contextInput = document.getElementById('im-build-context');
     const dlg = document.getElementById('im-folder-dialog');
     if (!dlg) return;
@@ -816,6 +952,7 @@
 
   function selectFolder() {
     if (fixtureBlocked()) return;
+    if (deviceLocalBlocked()) return;
     if (!folder.path) return;
     const input = document.getElementById('im-build-context');
     if (input) input.value = folder.path;
@@ -867,8 +1004,24 @@
     document.getElementById('im-build-submit')?.addEventListener('click', submitBuild);
     document.getElementById('im-build-cancel')?.addEventListener('click', cancelBuild);
     document.getElementById('im-build-close')?.addEventListener('click', closeBuildDialog);
-    document.getElementById('im-build-dialog')?.addEventListener('cancel', (e) => { if (build.building) e.preventDefault(); });
-    document.getElementById('im-build-dialog')?.addEventListener('click', (e) => { if (e.target === e.currentTarget && !build.building) e.currentTarget.close(); });
+    document.getElementById('im-build-dialog')?.addEventListener('cancel', (e) => { e.preventDefault(); closeBuildDialog(); });
+    document.getElementById('im-build-dialog')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) closeBuildDialog(); });
+    document.getElementById('background-build-open')?.addEventListener('click', () => {
+      if (remoteDevice()) {
+        const message = build.building
+          ? 'The Local Device image build is still running in the background. Switch to This PC to monitor it.'
+          : (build.outcome ? `${build.outcome.text}. Switch to This PC to view details.` : 'Switch to This PC to view the Local Device image build.');
+        if (typeof toast === 'function') toast(message, 'info');
+        return;
+      }
+      if (!build.building && !build.hasResult) return;
+      openBuildDialog();
+    });
+    document.getElementById('background-build-dismiss')?.addEventListener('click', () => {
+      build.outcome = null;
+      build.hasResult = false;
+      updateBackgroundBuildIndicator();
+    });
 
     document.getElementById('im-folder-up')?.addEventListener('click', () => { if (folder.parent) folderLoad(folder.parent); });
     document.getElementById('im-folder-cancel')?.addEventListener('click', closeFolderPicker);
@@ -899,6 +1052,70 @@
       startPolling();
       loadImages(false);
     }
+  }
+
+  function stopBuildPollTimer() {
+    if (build.timer) {
+      clearTimeout(build.timer);
+      build.timer = null;
+    }
+    build.pollToken += 1;
+  }
+
+  function closeBuildDialogs() {
+    const buildDlg = document.getElementById('im-build-dialog');
+    if (buildDlg && buildDlg.open) { try { buildDlg.close(); } catch (e) { /* ignore */ } }
+    const folderDlg = document.getElementById('im-folder-dialog');
+    if (folderDlg && folderDlg.open) { try { folderDlg.close(); } catch (e) { /* ignore */ } }
+    folder.token += 1;
+  }
+
+  function suspend() {
+    stopPolling();
+    closeImDialog();
+    closeBuildDialogs();
+    updateBackgroundBuildIndicator();
+    if (im.detail.open) {
+      im.detail.open = false;
+      im.detail.token += 1;
+      im.selected = null;
+      im.detail.inspectJson = '';
+      im.detail.layers = [];
+      im.detail.layersCountText = '';
+      renderVisibility();
+    }
+  }
+
+  function clear() {
+    im.epoch += 1;
+    im.refreshInFlight = false;
+    im.images = [];
+    im.loaded = false;
+    im.error = null;
+    im.busy = false;
+    im.detail.open = false;
+    im.detail.token += 1;
+    im.detail.inspectJson = '';
+    im.detail.layers = [];
+    im.detail.layersCountText = '';
+    im.selected = null;
+    const list = document.getElementById('im-list');
+    if (list) list.innerHTML = '';
+    const status = document.getElementById('im-status');
+    if (status) status.textContent = '';
+    const detailTitle = document.getElementById('im-detail-title');
+    if (detailTitle) detailTitle.textContent = '';
+    const inspect = document.getElementById('im-inspect-json');
+    if (inspect) inspect.textContent = '';
+    const layers = document.getElementById('im-layers');
+    if (layers) layers.innerHTML = '';
+    const layersBlock = document.getElementById('im-layers-block');
+    if (layersBlock) layersBlock.hidden = true;
+    renderVisibility();
+  }
+
+  if (typeof registerConsoleLifecycle === 'function') {
+    registerConsoleLifecycle({ suspend, clear });
   }
 
   if (document.readyState === 'loading') {

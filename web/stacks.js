@@ -1,5 +1,5 @@
 (function(){
-  const stackState={items:[],loading:false,error:null,review:null,busy:false,outcome:null};
+  const stackState={items:[],loading:false,error:null,review:null,busy:false,outcome:null,epoch:0};
   const escStack=value=>String(value??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 
   function fixtureMode(){return typeof isFixtureMode==='function'&&isFixtureMode()}
@@ -37,22 +37,29 @@
   }
 
   async function loadStacks(){
+    const epoch=stackState.epoch;
     stackState.loading=true;
     renderStacks();
     try{
       const data=await api('/api/stacks');
+      if(epoch!==stackState.epoch)return;
       stackState.items=data.projects||[];
       stackState.error=null;
     }catch(error){
+      if(epoch!==stackState.epoch||(typeof isCancelledError==='function'&&isCancelledError(error)))return;
       stackState.items=[];
       stackState.error=error.message;
     }finally{
-      stackState.loading=false;
-      renderStacks();
+      if(epoch===stackState.epoch){
+        stackState.loading=false;
+        renderStacks();
+      }
     }
   }
 
   function reviewOutcomeClass(outcome){return String(outcome||'').toLowerCase().replace(/[^a-z-]/g,'')}
+
+  function activeDeviceLabel(){return typeof activeDeviceName==='function'?activeDeviceName():'This PC'}
 
   function renderStackReview(){
     const panel=stackEl('stack-review-panel');
@@ -68,7 +75,7 @@
     const plan=review.plan?`<pre class="stack-plan">${escStack(JSON.stringify(review.plan,null,2))}</pre>`:'';
     const outcome=stackState.outcome?renderStackOutcome(stackState.outcome):'';
     panel.innerHTML=`<div class="stack-review-head"><div><span class="kicker">COMPATIBILITY REVIEW / ${escStack(String(ctx.operation).toUpperCase())}</span><h3>${escStack(ctx.name)}</h3></div><span class="stack-hash">${escStack((review.configHash||'').slice(0,12)||'--')}</span></div>
-      <div class="stack-review-meta">Operation: ${escStack(ctx.operation)} · Profiles: ${escStack((ctx.profiles||[]).join(', ')||'none')} · Expires: ${escStack(review.expiresAt||'—')}<br>Review token is single-use and expires after 10 minutes.</div>
+      <div class="stack-review-meta">Active Device: ${escStack(activeDeviceLabel())}<br>Operation: ${escStack(ctx.operation)} · Profiles: ${escStack((ctx.profiles||[]).join(', ')||'none')} · Expires: ${escStack(review.expiresAt||'—')}<br>Review token is single-use and expires after 10 minutes.</div>
       <h4 style="margin:14px 0 6px;font-size:13px">Services</h4><div class="stack-services">${services||'<span class="stack-status">No services listed</span>'}</div>
       <h4 style="margin:14px 0 6px;font-size:13px">Compatibility review</h4>${rowHtml}${plan}
       <div class="stack-review-actions">
@@ -91,22 +98,28 @@
   async function requestStackAction(name,operation){
     if(fixtureBlocked())return;
     if(stackState.busy)return;
+    const epoch=stackState.epoch;
     stackState.busy=true;
     stackState.outcome=null;
     stackState.review={name,operation,profiles:stackProfilesInput(name),review:null};
     renderStackReview();
     try{
-      const review=await api('/api/stacks/review',{method:'POST',body:JSON.stringify({name,operation,profiles:stackState.review.profiles})});
-      stackState.review={name,operation,profiles:stackState.review.profiles,review};
+      const profiles=stackState.review?stackState.review.profiles:[];
+      const review=await api('/api/stacks/review',{method:'POST',backgroundRead:true,body:JSON.stringify({name,operation,profiles})});
+      if(epoch!==stackState.epoch)return;
+      stackState.review={name,operation,profiles,review};
       renderStackReview();
     }catch(error){
+      if(epoch!==stackState.epoch)return;
       stackState.review=null;
       renderStackReview();
       toast(error.message,'error');
       addActivity(`Review ${operation} failed for ${name}`,'error');
     }finally{
-      stackState.busy=false;
-      if(stackState.review)renderStackReview();
+      if(epoch===stackState.epoch){
+        stackState.busy=false;
+        if(stackState.review)renderStackReview();
+      }
     }
   }
 
@@ -114,10 +127,12 @@
     if(fixtureBlocked())return;
     const ctx=stackState.review;
     if(!ctx||!ctx.review||stackState.busy)return;
+    const epoch=stackState.epoch;
     stackState.busy=true;
     renderStackReview();
     try{
       const outcome=await api('/api/stacks/apply',{method:'POST',body:JSON.stringify({name:ctx.name,operation:ctx.operation,reviewToken:ctx.review.reviewToken,profiles:ctx.profiles||[]})});
+      if(epoch!==stackState.epoch)return;
       stackState.outcome=outcome;
       stackState.review={...ctx,review:ctx.review};
       toast(`${ctx.operation} applied for ${ctx.name}`,'success');
@@ -125,11 +140,14 @@
       await loadStacks();
       if(typeof refresh==='function')await refresh();
     }catch(error){
+      if(epoch!==stackState.epoch)return;
       toast(error.message,'error');
       addActivity(`${ctx.operation} failed for ${ctx.name}`,'error');
     }finally{
-      stackState.busy=false;
-      renderStackReview();
+      if(epoch===stackState.epoch){
+        stackState.busy=false;
+        renderStackReview();
+      }
     }
   }
 
@@ -153,7 +171,7 @@
         const imported=project.projectName;
         stackState.outcome=null;
         stackState.review={name:imported,operation:'Up',profiles:[],review:null};
-        const review=await api('/api/stacks/review',{method:'POST',body:JSON.stringify({name:imported,operation:'Up',profiles:[]})});
+        const review=await api('/api/stacks/review',{method:'POST',backgroundRead:true,body:JSON.stringify({name:imported,operation:'Up',profiles:[]})});
         stackState.review={name:imported,operation:'Up',profiles:[],review};
         renderStackReview();
       }
@@ -168,6 +186,30 @@
     if(!stackState.items.length&&!stackState.loading)loadStacks();
     else renderStacks();
     renderStackReview();
+  }
+
+  function clearStacks(){
+    stackState.epoch+=1;
+    stackState.items=[];
+    stackState.loading=false;
+    stackState.error=null;
+    stackState.review=null;
+    stackState.busy=false;
+    stackState.outcome=null;
+    const grid=stackEl('stacks-list');
+    if(grid)grid.innerHTML='';
+    const review=stackEl('stack-review-panel');
+    if(review){review.hidden=true;review.innerHTML='';}
+    const status=stackEl('stack-import-status');
+    if(status)status.textContent='';
+    const yaml=stackEl('stack-import-yaml');
+    if(yaml)yaml.value='';
+    const name=stackEl('stack-import-name');
+    if(name)name.value='';
+  }
+
+  if(typeof registerConsoleLifecycle==='function'){
+    registerConsoleLifecycle({suspend(){},clear:clearStacks});
   }
 
   document.addEventListener('click',event=>{
