@@ -77,6 +77,26 @@ internal sealed class GatewayProcess : IAsyncDisposable
         return new CliResult(_process.ExitCode, await _standardOutput, await _standardError);
     }
 
+    public async Task<CliResult> StopAsync(int timeoutMilliseconds = 10_000)
+    {
+        try
+        {
+            if (!_process.HasExited)
+            {
+                _process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        using var timeout = new CancellationTokenSource(timeoutMilliseconds);
+        await _process.WaitForExitAsync(timeout.Token);
+        var standardOutput = await _standardOutput.WaitAsync(timeout.Token);
+        var standardError = await _standardError.WaitAsync(timeout.Token);
+        return new CliResult(_process.ExitCode, standardOutput, standardError);
+    }
+
     public async ValueTask DisposeAsync()
     {
         try
@@ -274,6 +294,8 @@ internal sealed class StubCompanionServer : IAsyncDisposable
     public string PairErrorMessage { get; set; } = "Pairing failed.";
 
     public int ApiHealthStatusCode { get; set; } = 200;
+
+    public bool ApiHealthOk { get; set; } = true;
 
     public string ApiHealthErrorCode { get; set; } = "upstream-unavailable";
 
@@ -509,7 +531,7 @@ internal sealed class StubCompanionServer : IAsyncDisposable
 
                 return (200, JsonSerializer.Serialize(new
                 {
-                    ok = true,
+                    ok = ApiHealthOk,
                     wslcAvailable = true,
                     wslcVersion = WslcVersion,
                     appVersion = "WinContainers WSLC"
