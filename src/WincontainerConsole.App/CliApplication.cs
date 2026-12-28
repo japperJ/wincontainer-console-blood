@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using WincontainerConsole.Agent;
 using WincontainerConsole.Core;
+using WincontainerConsole.Gateway;
 
 namespace WincontainerConsole;
 
@@ -13,11 +14,23 @@ internal static class CliApplication
         "       wincontainer-console-host agent pair [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
         "       wincontainer-console-host agent unpair [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
         "       wincontainer-console-host agent renew-cert [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
-        "       wincontainer-console-host agent reset [--state-dir <path>] [--port <port>] [--upstream <url>]";
+        "       wincontainer-console-host agent reset [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
+        "       wincontainer-console-host gateway [run] [--state-dir <path>] [--port <port>] [--bind <address>]";
 
     public static async Task<int> RunAsync(string[] args)
     {
-        if (args.Length == 0 || args[0] != "agent")
+        if (args.Length == 0)
+        {
+            Console.Error.WriteLine(Usage);
+            return 2;
+        }
+
+        if (args[0] == "gateway")
+        {
+            return await RunGatewayAsync(args);
+        }
+
+        if (args[0] != "agent")
         {
             Console.Error.WriteLine(Usage);
             return 2;
@@ -146,6 +159,98 @@ internal static class CliApplication
         {
             Console.Error.WriteLine(exception.Message);
             return 1;
+        }
+    }
+
+    private static async Task<int> RunGatewayAsync(string[] args)
+    {
+        var index = 1;
+        var command = "run";
+        if (index < args.Length && !args[index].StartsWith("--", StringComparison.Ordinal))
+        {
+            command = args[index++];
+        }
+
+        if (command != "run")
+        {
+            Console.Error.WriteLine($"Unknown gateway command '{command}'.");
+            Console.Error.WriteLine(Usage);
+            return 2;
+        }
+
+        string? stateDirectory = null;
+        string? port = null;
+        string? bind = null;
+        while (index < args.Length)
+        {
+            var option = args[index++];
+            if (index >= args.Length)
+            {
+                Console.Error.WriteLine($"Missing value for option '{option}'.");
+                return 2;
+            }
+
+            var value = args[index++];
+            switch (option)
+            {
+                case "--state-dir":
+                    stateDirectory = value;
+                    break;
+                case "--port":
+                    port = value;
+                    break;
+                case "--bind":
+                    bind = value;
+                    break;
+                default:
+                    Console.Error.WriteLine($"Unknown option '{option}'.");
+                    return 2;
+            }
+        }
+
+        GatewaySettings settings;
+        try
+        {
+            settings = GatewaySettings.Resolve(new GatewayCliOverrides(stateDirectory, port, bind));
+        }
+        catch (GatewaySettingsException exception)
+        {
+            Console.Error.WriteLine(exception.Message);
+            return 2;
+        }
+
+        using var shutdown = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            shutdown.Cancel();
+        };
+        Console.CancelKeyPress += cancelHandler;
+
+        try
+        {
+            var host = new GatewayHost(settings);
+            await host.RunAsync(shutdown.Token);
+            return 0;
+        }
+        catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
+        {
+            return 0;
+        }
+        catch (GatewayPortInUseException exception)
+        {
+            Console.Error.WriteLine(
+                $"Port {exception.Port} is already in use. Stop the process using that port or choose a different port with --port or WINCONTAINER_GATEWAY_PORT.");
+            return 3;
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine(exception.Message);
+            return 1;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
         }
     }
 

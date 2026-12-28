@@ -196,7 +196,7 @@ internal sealed class AgentProcess : IAsyncDisposable
             arguments.Add(upstream);
         }
 
-        var process = StartProcess(arguments, environment);
+        var process = HostProcess.Start(arguments, environment);
         var agent = new AgentProcess(process, port, stateDirectory);
         try
         {
@@ -215,7 +215,7 @@ internal sealed class AgentProcess : IAsyncDisposable
         IReadOnlyDictionary<string, string?>? environment = null,
         int timeoutMilliseconds = 15_000)
     {
-        var process = StartProcess(arguments, environment);
+        var process = HostProcess.Start(arguments, environment);
         using (process)
         {
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
@@ -308,9 +308,13 @@ internal sealed class AgentProcess : IAsyncDisposable
         throw new TimeoutException($"Agent did not become healthy on port {Port} within 15 seconds.");
     }
 
-    private static Process StartProcess(
+}
+
+internal static class HostProcess
+{
+    public static Process Start(
         IReadOnlyList<string> arguments,
-        IReadOnlyDictionary<string, string?>? environment)
+        IReadOnlyDictionary<string, string?>? environment = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -330,6 +334,9 @@ internal sealed class AgentProcess : IAsyncDisposable
         startInfo.Environment.Remove("WINCONTAINER_AGENT_STATE_DIR");
         startInfo.Environment.Remove("WINCONTAINER_AGENT_PORT");
         startInfo.Environment.Remove("WINCONTAINER_AGENT_UPSTREAM");
+        startInfo.Environment.Remove("WINCONTAINER_GATEWAY_STATE_DIR");
+        startInfo.Environment.Remove("WINCONTAINER_GATEWAY_PORT");
+        startInfo.Environment.Remove("WINCONTAINER_GATEWAY_BIND");
 
         if (environment is not null)
         {
@@ -346,7 +353,7 @@ internal sealed class AgentProcess : IAsyncDisposable
             }
         }
 
-        return Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start agent process.");
+        return Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start host process.");
     }
 }
 
