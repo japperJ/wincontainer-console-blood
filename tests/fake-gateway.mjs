@@ -187,7 +187,7 @@ export async function startFakeGateway(options = {}) {
       else devices.push(device);
       if (options.backend) backends.set(id, options.backend);
       else if (options.backends?.[id]) backends.set(id, options.backends[id]);
-      return json(res, 200, { device, test: probeBody(id) });
+      return json(res, existing >= 0 ? 200 : 201, { device, test: probeBody(id) });
     }
 
     const testMatch = path.match(/^\/api\/devices\/([^/]+)\/test$/);
@@ -214,7 +214,7 @@ export async function startFakeGateway(options = {}) {
         return json(res, 404, { error: 'The requested device is not in the registry.', code: 'device-not-found' });
       }
       if (device.kind === 'local') {
-        return json(res, 400, { error: 'The local device cannot be changed.', code: 'local-device-immutable' });
+        return json(res, 403, { error: 'The local device cannot be edited or removed.', code: 'local-device-immutable' });
       }
       if (req.method === 'DELETE') {
         devices.splice(devices.indexOf(device), 1);
@@ -244,7 +244,7 @@ export async function startFakeGateway(options = {}) {
         device.displayName = nextDisplayName;
         device.host = nextHost;
         device.port = nextPort;
-        return json(res, 200, { device: { ...device }, test: probeBody(id) });
+        return json(res, 200, { device: { ...device } });
       }
       const spec = probeSpecs.get(id);
       if (spec?.error && (spec.error.status === 409 || spec.error.body?.code === 'identity-changed')) {

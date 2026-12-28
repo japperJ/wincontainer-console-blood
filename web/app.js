@@ -32,8 +32,11 @@ const fields={
 };
 const $=s=>document.querySelector(s);const $$=s=>[...document.querySelectorAll(s)];
 const GATEWAY_UNAVAILABLE_MESSAGE='Console Gateway unavailable — remote devices and device management are unavailable. Local Device remains available.';
+function managementErrorMessage(error,fallback){if(error&&error.code==='console-gateway-unavailable')return GATEWAY_UNAVAILABLE_MESSAGE;return (error&&error.message)||fallback||'The device request failed.'}
 const SWITCH_BLOCKED_MESSAGE='Switching is blocked while a foreground operation is in progress.';
 const PROBE_STATE_LABELS={checking:'Checking…',ready:'Ready','device-offline':'Offline','identity-changed':'Identity changed','pairing-revoked':'Pairing revoked','wincontainer-not-running':'Wincontainer not running','incompatible-companion':'Incompatible companion','console-gateway-unavailable':'Gateway unavailable','probe-timeout':'Offline','request-timeout':'Offline'};
+const PROBE_STATE_EXPLANATIONS={'device-offline':'The Remote Device could not be reached.','identity-changed':'The certificate key does not match the pinned key; re-pairing is required.','pairing-revoked':'The pairing is no longer valid; re-pair the device.','wincontainer-not-running':'Wincontainer is not running on the Remote Device.','incompatible-companion':'The Companion Agent version is not compatible with this Console.','console-gateway-unavailable':GATEWAY_UNAVAILABLE_MESSAGE};
+function probeExplanation(probe){if(!probe||probe.state==='ready'||probe.state==='checking')return '';return probe.message||PROBE_STATE_EXPLANATIONS[probe.state]||''}
 function activeDeviceId(){return (state.activeDevice&&state.activeDevice.id)||ACTIVE_DEVICE_ID}
 function activeDeviceName(){return (state.activeDevice&&state.activeDevice.displayName)||ACTIVE_DEVICE_NAME}
 function activeDeviceTarget(){return `Active Device: ${activeDeviceName()}`}
@@ -57,8 +60,8 @@ function probeLabel(entry){if(!entry)return 'Not checked';if(PROBE_STATE_LABELS[
 function probeErrorState(error){if(!error)return 'device-offline';if(error.code==='probe-timeout'||error.code==='request-timeout')return 'probe-timeout';if(error.code==='console-gateway-unavailable')return 'console-gateway-unavailable';if(error.data&&error.data.state)return error.data.state;const known=['device-offline','identity-changed','pairing-revoked','wincontainer-not-running','incompatible-companion'];if(known.includes(error.code))return error.code;if(Number(error.status)===503)return 'console-gateway-unavailable';return 'device-offline'}
 function activeDeviceState(){if(state.switching)return {label:'Switching…',cls:'busy'};if(isFixtureMode())return {label:'Read-only demo',cls:'connected'};if(state.offline)return {label:'Offline',cls:'offline'};if(!state.snapshot)return {label:'Connecting…',cls:'busy'};if(state.snapshot.healthy===false)return {label:'Degraded',cls:'degraded'};return {label:'Connected',cls:'connected'}}
 function deviceItemState(device){const active=device.id===activeDeviceId();if(active){const status=activeDeviceState();return {label:status.label,cls:status.cls}}if(isFixtureDevice(device))return {label:'Read-only demo',cls:'connected'};if(device.kind==='local')return {label:'Available locally',cls:'connected'};const probe=state.probes[device.id];if(!probe)return {label:'Not checked',cls:'degraded'};const label=probeLabel(probe);const cls=probe.state==='ready'?'connected':probe.state==='checking'?'busy':'offline';return {label,cls}}
-function probeMeta(probe){if(!probe)return '';if(probe.state==='checking')return 'Checking device status…';const parts=[];if(probe.wincontainerVersion)parts.push(`Wincontainer ${probe.wincontainerVersion}`);if(typeof probe.containerCount==='number')parts.push(`${probe.containerCount} container${probe.containerCount===1?'':'s'}`);if(probe.message&&probe.state!=='ready')parts.push(probe.message);return parts.join(' · ')}
-function deviceItemMeta(device,isActive){const parts=[];if(isActive){if(state.offline){parts.push(state.offline.message||'Device is offline')}else if(state.switching){parts.push('Clearing previous device data…')}else if(state.snapshot){if(state.snapshot.version)parts.push(state.snapshot.version);if(Array.isArray(state.snapshot.containers))parts.push(`${state.snapshot.containers.length} container${state.snapshot.containers.length===1?'':'s'}`)}}else if(device.kind==='remote'){const probe=state.probes[device.id];if(probe){if(probe.state==='checking')return 'Checking device status…';if(probe.wincontainerVersion)parts.push(`Wincontainer ${probe.wincontainerVersion}`);if(typeof probe.containerCount==='number')parts.push(`${probe.containerCount} container${probe.containerCount===1?'':'s'}`);if(probe.message&&probe.state!=='ready')parts.push(probe.message)}}return parts.join(' · ')}
+function probeMeta(probe){if(!probe)return '';if(probe.state==='checking')return 'Checking device status…';const parts=[];if(probe.wincontainerVersion)parts.push(`Wincontainer ${probe.wincontainerVersion}`);if(typeof probe.containerCount==='number')parts.push(`${probe.containerCount} container${probe.containerCount===1?'':'s'}`);if(probeExplanation(probe))parts.push(probeExplanation(probe));return parts.join(' · ')}
+function deviceItemMeta(device,isActive){const parts=[];if(isActive){if(state.offline){parts.push(state.offline.message||'Device is offline')}else if(state.switching){parts.push('Clearing previous device data…')}else if(state.snapshot){if(state.snapshot.version)parts.push(state.snapshot.version);if(Array.isArray(state.snapshot.containers))parts.push(`${state.snapshot.containers.length} container${state.snapshot.containers.length===1?'':'s'}`)}}else if(device.kind==='remote'){const probe=state.probes[device.id];if(probe){if(probe.state==='checking')return 'Checking device status…';if(probe.wincontainerVersion)parts.push(`Wincontainer ${probe.wincontainerVersion}`);if(typeof probe.containerCount==='number')parts.push(`${probe.containerCount} container${probe.containerCount===1?'':'s'}`);if(probeExplanation(probe))parts.push(probeExplanation(probe))}}return parts.join(' · ')}
 function switchBlocked(){return state.pendingMutations>0}
 const FIXTURE_DISABLED_SELECTORS=['[data-action]','[data-im-delete]','[data-im-update]','[data-ct-row-action]','[data-ct-group-action]','[data-stack-action]','[data-stack-apply]','[data-stack-profiles]','[data-tpl-pull]','[data-tpl-create]','[data-tpl-create-all]','#ct-detail-start','#ct-detail-stop','#ct-detail-delete','#ct-access-toggle','#ct-shell-selector','#ct-shell-command','#ct-shell-run','#ct-files-import','#ct-files-import-input','#ct-files-refresh','#ct-file-edit','#ct-file-save','#ct-file-delete','#ct-file-export','#im-build-open','#im-detail-delete','#im-detail-update','#im-build-context','#im-build-browse','#im-build-dockerfile','#im-build-tag','#im-build-args','#im-build-target','#im-build-labels','#im-build-nocache','#im-build-pull','#im-build-cancel','#im-build-submit','#im-folder-up','#im-folder-select','#stack-import-name','#stack-import-yaml','#stack-import-button','#dialog-submit','#dialog-fields input','#dialog-fields textarea','#dialog-fields select','#exec-command','#exec-form button[type="submit"]'];
 function applyFixtureModeUI(){const on=isFixtureMode();const banner=$('#fixture-banner');if(banner)banner.hidden=!on;document.body.classList.toggle('fixture-mode',on);if(on){FIXTURE_DISABLED_SELECTORS.forEach(selector=>{$$(selector).forEach(element=>{if(element.matches('button,input,textarea,select'))element.disabled=true;element.setAttribute('aria-disabled','true')})})}applyDeviceLocalUI()}
@@ -123,7 +126,7 @@ const probeGeneration=state.probeGeneration=(state.probeGeneration||0)+1;
   if(probeGeneration!==state.probeGeneration||!state.devices.some(item=>item.id===device.id))return;
    const probeState=probeErrorState(error);
    if(probeState==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=(error&&error.message)||''}
-   state.probes[device.id]={deviceId:device.id,state:probeState,message:(error&&error.message)||'Device could not be reached.'};
+   state.probes[device.id]={deviceId:device.id,state:probeState,message:managementErrorMessage(error,'Device could not be reached.')};
   }
   renderSwitcher();
  }));
@@ -357,7 +360,8 @@ function openDeviceForm(mode='add',device=null){
  if(!dialog.open)dialog.showModal();
  if(name)name.focus();
 }
-function closeDeviceForm(){const dialog=$('#device-form-dialog');if(dialog&&dialog.open)dialog.close()}
+function clearDeviceFormSecrets(){['device-pairing-code','device-fingerprint'].forEach(id=>{const input=$(`#${id}`);if(input)input.value=''})}
+function closeDeviceForm(){const dialog=$('#device-form-dialog');if(dialog&&dialog.open)dialog.close();clearDeviceFormSecrets()}
 async function testRemoteDevice(deviceId){
  if(isFixtureMode()||state.gatewayUnavailable||state.testingDevices[deviceId])return;
  const device=state.devices.find(item=>item.id===deviceId);if(!device)return;
@@ -365,10 +369,11 @@ async function testRemoteDevice(deviceId){
  try{
   const result=await fetchJson(`${API_BASE}/api/devices/${encodeURIComponent(deviceId)}/test`,{method:'POST',management:true,timeoutMs:3000,timeoutCode:'probe-timeout'});
   const test={...(result||{}),deviceId,state:(result&&result.state)||'ready'};
+  if(test.state==='console-gateway-unavailable'&&!test.message)test.message=GATEWAY_UNAVAILABLE_MESSAGE;
   state.deviceTests[deviceId]=test;state.probes[deviceId]=test;
-  if(test.state==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=test.message||''}
+  if(test.state==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=test.message||GATEWAY_UNAVAILABLE_MESSAGE}
  }catch(error){
-  const test={deviceId,state:probeErrorState(error),message:(error&&error.message)||'Device could not be reached.'};
+  const test={deviceId,state:probeErrorState(error),message:managementErrorMessage(error,'Device could not be reached.')};
   state.deviceTests[deviceId]=test;state.probes[deviceId]=test;
   if(test.state==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=test.message}
  }finally{delete state.testingDevices[deviceId];renderSwitcher()}
@@ -412,8 +417,8 @@ async function confirmRemoveDevice(){
   }
   toast('Windows Device removed.');
  }catch(error){
-  showError((error&&error.message)||'The device could not be removed.');
-  if(error&&error.code==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=error.message||'';renderSwitcher()}
+  showError(managementErrorMessage(error,'The device could not be removed.'));
+  if(error&&error.code==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=managementErrorMessage(error);renderSwitcher()}
  }finally{if(confirmButton)confirmButton.disabled=isFixtureMode()||state.gatewayUnavailable}
 }
 function openRemoveDevice(device){const dialog=$('#device-remove-dialog');if(!dialog||!device)return;dialog.dataset.deviceId=device.id;const msg=$('#device-remove-message');if(msg)msg.textContent=`Remove ${device.displayName} from this Console? Only the local device record and credentials are removed; the Windows Device itself is not changed.`;const err=$('#device-remove-error');if(err){err.hidden=true;err.textContent=''}setDeviceTarget('device-remove-active-device');if(!dialog.open)dialog.showModal()}
@@ -452,18 +457,35 @@ async function submitDeviceForm(){
  }else{
   body={displayName,host,port:port??5443,pairingCode,fingerprint};
  }
+ const priorProbes={...state.probes};const priorTests={...state.deviceTests};
  form.dataset.submitting='true';if(submit)submit.disabled=true;
  try{
   const result=await api(mode==='edit'?`/api/devices/${encodeURIComponent(deviceId)}`:'/api/devices',{method:mode==='edit'?'PUT':'POST',body:JSON.stringify(body),management:true});
   closeDeviceForm();
   await loadDevices();
-  if(mode==='edit'&&result&&result.test){state.probes[deviceId]={...result.test,deviceId,state:result.test.state||'ready'}}
+  if(!state.gatewayUnavailable){
+   for(const device of state.devices){
+    if(device.kind!=='remote')continue;
+    if(priorProbes[device.id])state.probes[device.id]=priorProbes[device.id];
+    if(priorTests[device.id])state.deviceTests[device.id]=priorTests[device.id];
+   }
+   const test=result&&result.test;
+   if(test){
+    const targetId=String(test.deviceId||(mode==='edit'?deviceId:'')||(result.device&&result.device.id)||'');
+    if(targetId&&state.devices.some(device=>device.id===targetId)){
+     const deviceTest={...test,deviceId:targetId,state:test.state||'ready'};
+     if(deviceTest.state==='console-gateway-unavailable'&&!deviceTest.message)deviceTest.message=GATEWAY_UNAVAILABLE_MESSAGE;
+     state.probes[targetId]=deviceTest;
+     state.deviceTests[targetId]=deviceTest;
+     if(deviceTest.state==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=deviceTest.message||GATEWAY_UNAVAILABLE_MESSAGE}
+    }
+   }
+  }
   renderSwitcher();
-  await probeInactiveRemoteDevices();
   toast(mode==='edit'?'Device updated.':'Windows Device added.');
  }catch(error){
-  showError((error&&error.message)||'The device request failed.');
-  if(error&&error.code==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=error.message||'';renderSwitcher()}
+  showError(managementErrorMessage(error,'The device request failed.'));
+  if(error&&error.code==='console-gateway-unavailable'){state.gatewayUnavailable=true;state.gatewayMessage=managementErrorMessage(error);renderSwitcher()}
  }finally{delete form.dataset.submitting;if(submit)submit.disabled=isFixtureMode()||state.gatewayUnavailable}
 }
 function initDeviceSwitcherUi(){
@@ -485,6 +507,7 @@ function initDeviceSwitcherUi(){
  $('#manage-device-list')?.addEventListener('click',event=>{const action=event.target.closest('[data-manage-action]');if(!action)return;const device=state.devices.find(item=>item.id===action.dataset.deviceId);if(!device)return;if(action.dataset.manageAction==='edit')openDeviceForm('edit',device);else if(action.dataset.manageAction==='remove')openRemoveDevice(device);else if(action.dataset.manageAction==='test')testRemoteDevice(device.id)});
  $('#device-form-close')?.addEventListener('click',closeDeviceForm);
  $('#device-form-cancel')?.addEventListener('click',closeDeviceForm);
+ $('#device-form-dialog')?.addEventListener('close',clearDeviceFormSecrets);
  $('#device-form')?.addEventListener('submit',event=>{event.preventDefault();submitDeviceForm()});
  $('#device-remove-close')?.addEventListener('click',closeRemoveDevice);
  $('#device-remove-cancel')?.addEventListener('click',closeRemoveDevice);
