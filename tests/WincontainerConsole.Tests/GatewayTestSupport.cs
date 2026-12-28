@@ -188,6 +188,20 @@ internal sealed class GatewayClient : IDisposable
 
     public Task<GatewayResponse> DeleteAsync(string path) => SendAsync(HttpMethod.Delete, path, null);
 
+    public async Task<GatewayResponse> SendAsync(HttpRequestMessage request)
+    {
+        using var response = await _http.SendAsync(request);
+        var text = await response.Content.ReadAsStringAsync();
+        return new GatewayResponse(response.StatusCode, text);
+    }
+
+    public Task<HttpResponseMessage> SendStreamingAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken = default)
+    {
+        return _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+    }
+
     public void Dispose() => _http.Dispose();
 
     private async Task<GatewayResponse> SendAsync(HttpMethod method, string path, object? body)
@@ -312,6 +326,10 @@ internal sealed class StubCompanionServer : IAsyncDisposable
     public int DelayMilliseconds { get; set; }
 
     public bool Hang { get; set; }
+
+    public Func<StubRequest, StubReply>? Responder { get; set; }
+
+    public Func<StubRequest, Stream, CancellationToken, Task>? Streamer { get; set; }
 
     public X509Certificate2 CurrentCertificate
     {
@@ -453,6 +471,18 @@ internal sealed class StubCompanionServer : IAsyncDisposable
                 if (DelayMilliseconds > 0)
                 {
                     await Task.Delay(DelayMilliseconds, _shutdown.Token);
+                }
+
+                if (Streamer is not null)
+                {
+                    await Streamer(request, stream, _shutdown.Token);
+                    return;
+                }
+
+                if (Responder is not null)
+                {
+                    await WriteReplyAsync(stream, Responder(request), _shutdown.Token);
+                    return;
                 }
 
                 var (status, body) = Handle(request);
@@ -641,25 +671,108 @@ internal sealed class StubCompanionServer : IAsyncDisposable
         return -1;
     }
 
-    private static async Task WriteResponseAsync(Stream stream, int status, string body, CancellationToken cancellationToken)
+    internal static async Task StartChunkedResponseAsync(
+        Stream stream,
+        int status,
+        IReadOnlyDictionary<string, string> headers,
+        CancellationToken cancellationToken)
     {
-        var reason = status switch
+        var builder = new StringBuilder()
+            .Append($"HTTP/1.1 {status} {ReasonPhrase(status)}\r\n");
+        foreach (var (name, value) in headers)
         {
-            200 => "OK",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            404 => "Not Found",
-            409 => "Conflict",
-            410 => "Gone",
-            502 => "Bad Gateway",
-            503 => "Service Unavailable",
-            _ => "Status"
-        };
-        var bodyBytes = Encoding.UTF8.GetBytes(body);
-        var headers = Encoding.ASCII.GetBytes(
-            $"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
-        await stream.WriteAsync(headers, cancellationToken);
+            if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            builder.Append($"{name}: {value}\r\n");
+        }
+
+        builder.Append("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(builder.ToString()), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+    }
+
+    internal static async Task WriteChunkAsync(Stream stream, string text, CancellationToken cancellationToken)
+    {
+        var bytes = Encoding.UTF8.GetBytes(text);
+        await stream.WriteAsync(Encoding.ASCII.GetBytes($"{bytes.Length:x}\r\n"), cancellationToken);
+        await stream.WriteAsync(bytes, cancellationToken);
+        await stream.WriteAsync("\r\n"u8.ToArray(), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+    }
+
+    internal static async Task EndChunkedResponseAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        await stream.WriteAsync("0\r\n\r\n"u8.ToArray(), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+    }
+
+    internal static async Task WriteReplyAsync(Stream stream, StubReply reply, CancellationToken cancellationToken)
+    {
+        var bodyBytes = Encoding.UTF8.GetBytes(reply.Body);
+        var builder = new StringBuilder()
+            .Append($"HTTP/1.1 {reply.StatusCode} {ReasonPhrase(reply.StatusCode)}\r\n");
+        var hasContentType = false;
+        if (reply.Headers is not null)
+        {
+            foreach (var (name, value) in reply.Headers)
+            {
+                if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasContentType = true;
+                }
+
+                if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                builder.Append($"{name}: {value}\r\n");
+            }
+        }
+
+        if (!hasContentType && reply.ContentType is not null)
+        {
+            builder.Append($"Content-Type: {reply.ContentType}\r\n");
+        }
+
+        builder.Append($"Content-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(builder.ToString()), cancellationToken);
         await stream.WriteAsync(bodyBytes, cancellationToken);
         await stream.FlushAsync(cancellationToken);
     }
+
+    private static Task WriteResponseAsync(Stream stream, int status, string body, CancellationToken cancellationToken) =>
+        WriteReplyAsync(stream, new StubReply(status, body), cancellationToken);
+
+    private static string ReasonPhrase(int status) => status switch
+    {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        207 => "Multi-Status",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        410 => "Gone",
+        422 => "Unprocessable Content",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Status"
+    };
 }
+
+internal sealed record StubReply(
+    int StatusCode,
+    string Body,
+    string? ContentType = "application/json",
+    IReadOnlyDictionary<string, string>? Headers = null);

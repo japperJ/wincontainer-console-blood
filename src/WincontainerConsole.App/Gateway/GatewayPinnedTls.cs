@@ -131,6 +131,7 @@ internal static class GatewayPinnedHttpClientFactory
         {
             UseProxy = false,
             AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.None,
             UseCookies = false,
             ConnectTimeout = connectTimeout,
             SslOptions = new SslClientAuthenticationOptions
