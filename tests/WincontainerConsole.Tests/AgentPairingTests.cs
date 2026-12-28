@@ -149,7 +149,8 @@ public sealed class AgentPairingTests
     {
         var stateDirectory = TestPaths.NewTempDirectory(nameof(Protected_routes_require_token_and_repair_revokes_old_token_immediately));
         var agentPort = TestPaths.GetFreeTcpPort();
-        await using var agent = await AgentProcess.StartAsync(agentPort, stateDirectory);
+        var upstream = $"http://127.0.0.1:{TestPaths.GetFreeTcpPort()}";
+        await using var agent = await AgentProcess.StartAsync(agentPort, stateDirectory, upstream);
         try
         {
             using var client = TestPaths.CreateAgentHttpClient();
@@ -182,7 +183,17 @@ public sealed class AgentPairingTests
                 AssertStructuredError(await invalid.Content.ReadAsStringAsync(), "unauthorized");
 
                 using var valid = await SendAsync(client, HttpMethod.Get, agentPort, path, firstToken);
-                Assert.Equal(HttpStatusCode.NotFound, valid.StatusCode);
+                var validBody = await valid.Content.ReadAsStringAsync();
+                if (path == "/agent/unknown")
+                {
+                    Assert.Equal(HttpStatusCode.NotFound, valid.StatusCode);
+                    AssertStructuredError(validBody, "not-found");
+                }
+                else
+                {
+                    Assert.Equal(HttpStatusCode.BadGateway, valid.StatusCode);
+                    AssertStructuredError(validBody, "upstream-unavailable");
+                }
             }
 
             var secondCode = await IssuePairingCodeAsync(stateDirectory, agentPort);
@@ -205,7 +216,8 @@ public sealed class AgentPairingTests
 
             using (var newToken = await SendAsync(client, HttpMethod.Get, agentPort, "/api/containers", secondToken))
             {
-                Assert.Equal(HttpStatusCode.NotFound, newToken.StatusCode);
+                Assert.Equal(HttpStatusCode.BadGateway, newToken.StatusCode);
+                AssertStructuredError(await newToken.Content.ReadAsStringAsync(), "upstream-unavailable");
             }
 
             var stateText = await File.ReadAllTextAsync(Path.Combine(stateDirectory, "state.json"));
@@ -369,7 +381,8 @@ public sealed class AgentPairingTests
     {
         var stateDirectory = TestPaths.NewTempDirectory(nameof(Certificate_renewal_preserves_device_id_pairing_and_active_token));
         var agentPort = TestPaths.GetFreeTcpPort();
-        await using var agent = await AgentProcess.StartAsync(agentPort, stateDirectory);
+        var upstream = $"http://127.0.0.1:{TestPaths.GetFreeTcpPort()}";
+        await using var agent = await AgentProcess.StartAsync(agentPort, stateDirectory, upstream);
         try
         {
             using var client = TestPaths.CreateAgentHttpClient();
@@ -401,7 +414,8 @@ public sealed class AgentPairingTests
 
             using (var accepted = await SendAsync(client, HttpMethod.Get, agentPort, "/api/containers", token))
             {
-                Assert.Equal(HttpStatusCode.NotFound, accepted.StatusCode);
+                Assert.Equal(HttpStatusCode.BadGateway, accepted.StatusCode);
+                AssertStructuredError(await accepted.Content.ReadAsStringAsync(), "upstream-unavailable");
             }
 
             using var state = JsonDocument.Parse(stateBefore);
@@ -424,7 +438,8 @@ public sealed class AgentPairingTests
     {
         var stateDirectory = TestPaths.NewTempDirectory(nameof(Agent_process_logs_and_cli_outputs_never_expose_pairing_code_or_device_token));
         var agentPort = TestPaths.GetFreeTcpPort();
-        var agent = await AgentProcess.StartAsync(agentPort, stateDirectory);
+        var upstream = $"http://127.0.0.1:{TestPaths.GetFreeTcpPort()}";
+        var agent = await AgentProcess.StartAsync(agentPort, stateDirectory, upstream);
         var stopped = false;
         try
         {
@@ -440,7 +455,8 @@ public sealed class AgentPairingTests
 
             using (var authorized = await SendAsync(client, HttpMethod.Get, agentPort, "/api/containers", token))
             {
-                Assert.Equal(HttpStatusCode.NotFound, authorized.StatusCode);
+                Assert.Equal(HttpStatusCode.BadGateway, authorized.StatusCode);
+                AssertStructuredError(await authorized.Content.ReadAsStringAsync(), "upstream-unavailable");
             }
 
             var status = await RunLifecycleCliAsync("status", stateDirectory, agentPort);
