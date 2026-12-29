@@ -7,6 +7,7 @@ priv const ROUTE_LOGS: u32 = 3
 priv const ROUTE_EXEC: u32 = 4
 priv const ROUTE_ACTION: u32 = 5
 priv const ROUTE_TEMPLATES: u32 = 6
+priv const ROUTE_TEMPLATE_DETAIL: u32 = 49
 priv const ROUTE_DIAGNOSTICS: u32 = 7
 priv const ROUTE_INDEX: u32 = 8
 priv const ROUTE_CSS: u32 = 9
@@ -49,6 +50,10 @@ priv const ROUTE_DEVICE_ADD: u32 = 45
 priv const ROUTE_DEVICE_UPDATE: u32 = 46
 priv const ROUTE_DEVICE_DELETE: u32 = 47
 priv const ROUTE_DEVICE_TEST: u32 = 48
+priv const ROUTE_GATEWAY_STARTUP_TASK: u32 = 50
+priv const ROUTE_GATEWAY_STARTUP_TASK_INSTALL: u32 = 51
+priv const ROUTE_DEVICE_AGENT_UPDATE_STATUS: u32 = 52
+priv const ROUTE_DEVICE_AGENT_UPDATE_START: u32 = 53
 
 priv const SUPPORTED_TOOLS: str = "|wincontainer_health_check|wincontainer_get_version|wincontainer_list_containers|wincontainer_list_images|wincontainer_list_networks|wincontainer_list_volumes|wincontainer_inspect_container|wincontainer_inspect_image|wincontainer_inspect_volume|wincontainer_get_container_logs|wincontainer_exec_command|wincontainer_pull_image|wincontainer_load_image|wincontainer_remove_image|wincontainer_create_network|wincontainer_remove_network|wincontainer_create_volume|wincontainer_remove_volume|wincontainer_run_container|wincontainer_start_container|wincontainer_stop_container|wincontainer_restart_container|wincontainer_remove_container|wincontainer_rename_container|wincontainer_start_image_upload|wincontainer_upload_image_chunk|wincontainer_finish_image_upload|wincontainer_redeploy_web_only|"
 pub const CORS_ALLOW_ORIGIN: str = "*"
@@ -117,6 +122,10 @@ priv fn is_device_independent(rid: u32) -> bool {
     || rid == ROUTE_DEVICE_UPDATE
     || rid == ROUTE_DEVICE_DELETE
     || rid == ROUTE_DEVICE_TEST
+    || rid == ROUTE_GATEWAY_STARTUP_TASK
+    || rid == ROUTE_GATEWAY_STARTUP_TASK_INSTALL
+    || rid == ROUTE_DEVICE_AGENT_UPDATE_STATUS
+    || rid == ROUTE_DEVICE_AGENT_UPDATE_START
 }
 
 priv fn is_device_local_only(rid: u32) -> bool {
@@ -151,6 +160,8 @@ pub fn is_fixture_mutation(rid: u32) -> bool {
     || rid == ROUTE_DEVICE_UPDATE
     || rid == ROUTE_DEVICE_DELETE
     || rid == ROUTE_DEVICE_TEST
+    || rid == ROUTE_GATEWAY_STARTUP_TASK_INSTALL
+    || rid == ROUTE_DEVICE_AGENT_UPDATE_START
 }
 
 pub fn is_fixture_static(rid: u32) -> bool {
@@ -196,6 +207,131 @@ pub fn gateway_registry() -> Option<std.json.Value> needs { std.sys.Env, http.Cl
     }
     let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
     .Some(parsed)
+}
+
+pub fn gateway_version() -> Option<std.json.Value> needs { std.sys.Env, http.Client } {
+    let url = "${gateway_base_url()}/api/gateway/version"
+    let request = try { http.ClientRequest.get(url).with_header("Accept", "application/json")? } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let response = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    if response.status >= 300 { return .None }
+    let text = try { response.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(parsed)
+}
+
+pub fn handle_gateway_startup_task(rid: u32) -> http.Response needs { std.sys.Env, http.Client } {
+    let url = "${gateway_base_url()}/api/gateway/startup-task"
+    let base_req = if rid == ROUTE_GATEWAY_STARTUP_TASK {
+        http.ClientRequest.get(url)
+    } else {
+        http.ClientRequest.post(url)
+    }
+    let request = try {
+        base_req.with_header("Accept", "application/json")?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return gateway_unavailable(),
+    }
+    let upstream = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return gateway_unavailable(),
+    }
+    let status = upstream.status
+    let body_text = try { upstream.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return gateway_unavailable(),
+    }
+    structured_upstream_response(status, body_text, "The Console Gateway returned HTTP ${status}")
+}
+
+priv fn execute_device_agent_update(request: http.ClientRequest) -> http.Response needs { http.Client } {
+    let upstream = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return gateway_unavailable(),
+    }
+    let status = upstream.status
+    let body_text = try { upstream.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return gateway_unavailable(),
+    }
+    match parse_upstream_body(body_text) {
+        .Empty => {
+            if status >= 300 {
+                with_cors(json_error(status, "The Console Gateway returned HTTP ${status}"))
+            } else {
+                with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
+            }
+        },
+        .Invalid => with_cors(json_error(502, "The Console Gateway returned an invalid response")),
+        .Parsed { value } => with_cors(http.Response.json(status, value)),
+    }
+}
+
+pub fn handle_device_agent_update(rid: u32, req: http.Request) -> http.Response needs { std.sys.Env, http.Client } {
+    let device_id = encode_path_segment(decode_path_value(req.param(0) ?? ""))
+    let url = "${gateway_base_url()}/api/devices/${device_id}/update"
+    if rid == ROUTE_DEVICE_AGENT_UPDATE_STATUS {
+        let request = try {
+            http.ClientRequest.get(url).with_header("Accept", "application/json")?
+        } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => return gateway_unavailable(),
+        }
+        return execute_device_agent_update(request)
+    }
+    if req.body_bytes().len() > 65536 {
+        return with_cors(json_error_code(400, "invalid-request", "A valid JSON request body is required."))
+    }
+    let raw = std.text.from_utf8_lossy(req.body_bytes())
+    let release_tag: Option<str> = .None
+    if !raw.trim().is_empty() {
+        let parsed = match json_body(req) {
+            .Some(value) => value,
+            .None => return with_cors(json_error_code(400, "invalid-request", "A valid JSON request body is required.")),
+        }
+        if !(parsed is .Object) {
+            return with_cors(json_error_code(400, "invalid-request", "A valid JSON request body is required."))
+        }
+        let value = field_value(parsed, "releaseTag")
+        if !value.is_null() {
+            match value.as_str() {
+                .Some(tag) => release_tag = .Some(tag.clone()),
+                .None => return with_cors(json_error_code(400, "invalid-request", "A valid JSON request body is required.")),
+            }
+        }
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    match release_tag {
+        .Some(tag) => ob.push("releaseTag", jstr(tag)),
+        .None => (),
+    }
+    let body_text = std.json.encode(ob.finish())
+    let accepted = try {
+        http.ClientRequest.post(url).with_header("Accept", "application/json")?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return gateway_unavailable(),
+    }
+    let prepared = try {
+        accepted.with_text_body(body_text).with_header("Content-Type", "application/json")?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return gateway_unavailable(),
+    }
+    execute_device_agent_update(prepared)
 }
 
 pub fn known_remote_devices_refresh(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, registry: std.json.Value) {
@@ -441,6 +577,7 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         b.add(.Post, "/api/exec", ROUTE_EXEC)?
         b.add(.Post, "/api/action", ROUTE_ACTION)?
         b.add(.Get, "/api/templates", ROUTE_TEMPLATES)?
+        b.add(.Get, "/api/templates/detail", ROUTE_TEMPLATE_DETAIL)?
         b.add(.Get, "/api/diagnostics", ROUTE_DIAGNOSTICS)?
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/index.html", ROUTE_INDEX_HTML)?
@@ -483,6 +620,10 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         b.add(.Put, "/api/devices/{id}", ROUTE_DEVICE_UPDATE)?
         b.add(.Delete, "/api/devices/{id}", ROUTE_DEVICE_DELETE)?
         b.add(.Post, "/api/devices/{id}/test", ROUTE_DEVICE_TEST)?
+        b.add(.Get, "/api/devices/{id}/update", ROUTE_DEVICE_AGENT_UPDATE_STATUS)?
+        b.add(.Post, "/api/devices/{id}/update", ROUTE_DEVICE_AGENT_UPDATE_START)?
+        b.add(.Get, "/api/gateway/startup-task", ROUTE_GATEWAY_STARTUP_TASK)?
+        b.add(.Post, "/api/gateway/startup-task", ROUTE_GATEWAY_STARTUP_TASK_INSTALL)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -498,6 +639,12 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             }
             if rid == ROUTE_DEVICES || rid == ROUTE_DEVICES_ACTIVE || rid == ROUTE_DEVICE_ADD || rid == ROUTE_DEVICE_UPDATE || rid == ROUTE_DEVICE_DELETE || rid == ROUTE_DEVICE_TEST {
                 return handle_device_registry(mcp_states, known_remote_devices, rid, req)
+            }
+            if rid == ROUTE_GATEWAY_STARTUP_TASK || rid == ROUTE_GATEWAY_STARTUP_TASK_INSTALL {
+                return handle_gateway_startup_task(rid)
+            }
+            if rid == ROUTE_DEVICE_AGENT_UPDATE_STATUS || rid == ROUTE_DEVICE_AGENT_UPDATE_START {
+                return handle_device_agent_update(rid, req)
             }
             return serve_static(rid)
         }
@@ -585,6 +732,14 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             return upstream_unavailable(device)
         }
         if rid == ROUTE_TEMPLATES { return handle_live_templates(mcp_states, device) }
+        if rid == ROUTE_TEMPLATE_DETAIL {
+            let pairs = query_pairs(req)
+            let id = query_str(pairs, "id") ?? ""
+            if id.is_empty() {
+                return with_cors(json_error(400, "A template id is required"))
+            }
+            return handle_live_template_detail(mcp_states, device, id)
+        }
         if rid == ROUTE_DIAGNOSTICS { return handle_diagnostics(mcp_states, known_remote_devices, device) }
         if rid == ROUTE_STACKS { return handle_stacks(device) }
         if rid == ROUTE_STACKS_REVIEW { return handle_stack_review(device, req) }

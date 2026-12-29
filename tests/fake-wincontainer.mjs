@@ -12,6 +12,118 @@ const IMAGES = [
 const NETWORKS = [{ ID: 'net-bridge', Name: 'bridge', Driver: 'bridge' }];
 const VOLUMES = [{ Name: 'console-data', Driver: 'guest' }];
 
+const TEMPLATE_CATALOG = { identity: 'wincontainer.first-party', revision: 'fake-revision-1' };
+const TEMPLATE_SUMMARIES = [
+  { id: 'demo', name: 'Demo', description: 'Demo template', category: 'web', verification: { status: 'unknown' }, installability: { status: 'installable', reason: '' } },
+  { id: 'postgres', name: 'Postgres', description: 'PostgreSQL database', category: 'database', verification: { status: 'unknown' }, installability: { status: 'installable', reason: '' } },
+  { id: 'mysql', name: 'MySQL', description: 'MySQL database without a published install definition', category: 'database', verification: { status: 'unknown' }, installability: { status: 'not_installable', reason: 'No versioned installable definition was found for this template.' } },
+];
+const TEMPLATE_DETAILS = {
+  demo: {
+    id: 'demo',
+    name: 'Demo',
+    description: 'Demo template',
+    category: 'web',
+    website: 'https://example.test/demo',
+    documentationUrls: ['https://example.test/demo/docs'],
+    setupNotes: ['Review the install parameters before starting.'],
+    access: { urls: ['http://localhost:18080'], ports: [{ service: 'web', host: 18080, container: 80, protocol: 'tcp' }] },
+    verification: { status: 'unknown' },
+    installability: { status: 'installable', reason: '' },
+    install: {
+      schemaVersion: 1,
+      image: `nginx:latest@sha256:${'a'.repeat(64)}`,
+      service: { name: 'web', containerName: 'demo-web', ports: [{ container: 80, protocol: 'tcp' }], volumes: [] },
+      parameters: [
+        { name: 'container_name', label: 'Container name', type: 'string', target: 'container_name', required: false, default: 'demo-web', maxLength: 63 },
+        { name: 'port', label: 'Host port', type: 'port', target: 'host_port', required: false, default: '18080', servicePort: 80 },
+      ],
+      requiredSecrets: [],
+      readiness: { kind: 'http', port: 80, path: '/', expectedStatus: 200 },
+    },
+  },
+  postgres: {
+    id: 'postgres',
+    name: 'Postgres',
+    description: 'PostgreSQL database',
+    category: 'database',
+    website: 'https://www.postgresql.org/',
+    documentationUrls: ['https://www.postgresql.org/docs/'],
+    setupNotes: ['Set POSTGRES_PASSWORD before starting.'],
+    access: { urls: [], ports: [{ service: 'db', host: 15432, container: 5432, protocol: 'tcp' }] },
+    verification: { status: 'unknown' },
+    installability: { status: 'installable', reason: '' },
+    install: {
+      schemaVersion: 1,
+      image: `postgres:17@sha256:${'b'.repeat(64)}`,
+      service: { name: 'db', containerName: 'postgres-db', ports: [{ container: 5432, protocol: 'tcp' }], volumes: [{ name: 'postgres-data', containerPath: '/var/lib/postgresql/data' }] },
+      parameters: [
+        { name: 'container_name', label: 'Container name', type: 'string', target: 'container_name', required: false, default: 'postgres-db', maxLength: 63 },
+        { name: 'port', label: 'Host port', type: 'port', target: 'host_port', required: false, default: '15432', servicePort: 5432 },
+      ],
+      requiredSecrets: ['POSTGRES_PASSWORD'],
+      readiness: { kind: 'tcp', port: 5432 },
+    },
+  },
+  mysql: {
+    id: 'mysql',
+    name: 'MySQL',
+    description: 'MySQL database without a published install definition',
+    category: 'database',
+    website: '',
+    documentationUrls: [],
+    setupNotes: [],
+    access: { urls: [], ports: [] },
+    verification: { status: 'unknown' },
+    installability: { status: 'not_installable', reason: 'No versioned installable definition was found for this template.' },
+  },
+};
+const LEGACY_TEMPLATE_SUMMARIES = [
+  { id: 'demo', name: 'Demo', description: 'Demo template', category: 'web', services: [{ containerName: 'demo', image: 'nginx:latest' }] },
+];
+const LEGACY_TEMPLATE_DETAIL = {
+  id: 'demo',
+  name: 'Demo',
+  description: 'Demo template',
+  category: 'web',
+  website: 'https://example.test/demo',
+  metadata: {
+    verification: 'verified',
+    access: { urls: ['http://localhost:8080'], ports: [] },
+    credentials: [{ service: 'demo', name: 'API_TOKEN', provenance: 'generated', insecure_demo_default: false }],
+    volumes: [],
+    setup_notes: ['Legacy setup note'],
+    documentation_urls: ['https://example.test/docs'],
+  },
+  services: [{ containerName: 'demo', image: 'nginx:latest', ports: ['8080:80'], volumes: [], env: ['DEMO=1'] }],
+};
+function templateEnvelope(tool, inner, { success = true, failure = null, guidance = null } = {}) {
+  return {
+    session: { id: 'fake-session' },
+    tool,
+    success,
+    result: success ? JSON.stringify(inner) : null,
+    guidance,
+    validation: null,
+    failure,
+  };
+}
+function searchTemplatesEnvelope() {
+  return templateEnvelope('search_templates', { catalog: TEMPLATE_CATALOG, count: TEMPLATE_SUMMARIES.length, templates: TEMPLATE_SUMMARIES });
+}
+function getTemplateEnvelope(args) {
+  const templateId = args?.templateId ?? '';
+  const template = TEMPLATE_DETAILS[templateId];
+  if (!template) {
+    return templateEnvelope('get_template', null, {
+      success: false,
+      failure: { reason: 'template_not_found', templateId },
+      guidance: 'Use search_templates to list the stable IDs in the current catalog.',
+    });
+  }
+  return templateEnvelope('get_template', { catalog: TEMPLATE_CATALOG, template });
+}
+
 const TOOL_RESULTS = {
   health_check: { json: { ok: true } },
   get_version: { text: 'wslc 2.9.4.0' },
@@ -29,8 +141,6 @@ const TOOL_RESULTS = {
   remove_container: { text: 'removed c-running' },
   pull_image: { text: 'pulled nginx:latest' },
   list_stacks: { ndjson: [] },
-  search_templates: { json: { catalog: { identity: 'test', revision: 1 }, templates: [{ id: 'demo', name: 'Demo', description: 'Demo template', category: 'web', services: [{ containerName: 'demo', image: 'nginx:latest' }] }] } },
-  get_template: { json: { catalog: { identity: 'test', revision: 1 }, template: { id: 'demo', name: 'Demo', description: 'Demo template', category: 'web', services: [{ containerName: 'demo', image: 'nginx:latest' }] } } },
 };
 
 function json(res, status, value, headers = {}) {
@@ -65,14 +175,22 @@ export async function startFakeWincontainer(options = {}) {
   const networks = options.networks ?? NETWORKS;
   const volumes = options.volumes ?? VOLUMES;
   const wslcVersion = options.wslcVersion ?? '2.9.4.0';
+  const appVersion = options.appVersion ?? 'WinContainers WSLC';
+  const legacyTemplates = options.templateMode === 'legacy' || options.legacyTemplates === true;
   const tools = {
     ...TOOL_RESULTS,
-    health_check: options.healthCheck ?? { json: { ok: options.healthy !== false } },
+    health_check: options.healthCheck ?? { json: { ok: options.healthy !== false, wslcVersion: `wslc ${wslcVersion}`, appVersion } },
     get_version: { text: `wslc ${wslcVersion}` },
     list_containers: { ndjson: containers },
     list_images: { ndjson: images },
     list_networks: { ndjson: networks },
     list_volumes: { ndjson: volumes },
+    search_templates: legacyTemplates
+      ? { json: { catalog: { identity: 'test', revision: 1 }, templates: LEGACY_TEMPLATE_SUMMARIES } }
+      : { json: searchTemplatesEnvelope() },
+    get_template: legacyTemplates
+      ? { json: { catalog: { identity: 'test', revision: 1 }, template: LEGACY_TEMPLATE_DETAIL } }
+      : (args) => ({ json: getTemplateEnvelope(args) }),
     ...(options.toolResults ?? {}),
   };
 
@@ -119,7 +237,8 @@ export async function startFakeWincontainer(options = {}) {
         const name = payload.params?.name ?? '';
         const args = payload.params?.arguments ?? {};
         mcpCalls.push({ method: 'tools/call', session: sessionHeader, id: payload.id, name, args, headers: record.headers });
-        const spec = tools[name];
+        const rawSpec = tools[name];
+        const spec = typeof rawSpec === 'function' ? rawSpec(args) : rawSpec;
         if (!spec) {
           return json(res, 200, {
             jsonrpc: '2.0', id: payload.id,
@@ -145,8 +264,8 @@ export async function startFakeWincontainer(options = {}) {
     }
 
     const path = url.pathname;
-    if (path === '/api/health') return json(res, 200, { ok: options.healthy !== false, wslcAvailable: true, wslcVersion, appVersion: '1.0.0' });
-    if (path === '/api/info') return json(res, 200, { version: '1.0.0', os: 'windows' });
+    if (path === '/api/health') return json(res, 200, { ok: options.healthy !== false, wslcAvailable: true, wslcVersion: `wslc ${wslcVersion}`, appVersion });
+    if (path === '/api/info') return json(res, 200, { version: appVersion, os: 'windows' });
     if (path === '/api/runtime/version') return json(res, 200, { version: `wslc ${wslcVersion}` });
     if (path === '/api/containers' && req.method === 'GET') return json(res, 200, { output: containers.map((row) => JSON.stringify(row)).join('\n') + '\n' });
     if (path === '/api/images' && req.method === 'GET') return json(res, 200, { output: images.map((row) => JSON.stringify(row)).join('\n') + '\n' });

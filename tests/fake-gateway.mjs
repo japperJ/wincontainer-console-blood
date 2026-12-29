@@ -36,15 +36,177 @@ export async function startFakeGateway(options = {}) {
   let activeDeviceId = options.activeDeviceId ?? 'local';
   let nextPairDeviceId = null;
   let gatewayDown = !!options.down;
+  let startupTaskInstalled = options.startupTaskInstalled ?? false;
+  let startupTaskStateOverride = options.startupTaskState ?? null;
+  let startupTaskInstallCount = 0;
+  const updateJobs = new Map();
+  const updateScenarios = new Map();
+  const updateDefaults = {
+    autoAdvance: options.updateAutoAdvance ?? true,
+    steps: options.updateSteps ?? ['queued', 'downloading', 'sending', 'restarting', 'completed'],
+    initialStatus: options.updateInitialStatus ?? 'queued',
+    version: options.updateVersion ?? '3.2.0',
+    currentVersion: options.updateCurrentVersion ?? '3.1.4',
+  };
+  for (const [deviceId, job] of Object.entries(options.updateJobs ?? {})) {
+    updateJobs.set(deviceId, { deviceId, ...job });
+  }
+
+  function cloneJob(job) {
+    if (!job) return undefined;
+    return JSON.parse(JSON.stringify(job));
+  }
+
+  function updateScenarioFor(deviceId) {
+    return updateScenarios.get(deviceId) ?? {};
+  }
+
+  function applyUpdateFailure(job, scenario) {
+    job.status = 'failed';
+    job.error = scenario.failError ?? 'Remote Agent update failed.';
+    job.code = scenario.failCode ?? 'update-failed';
+    job.completedAt = new Date().toISOString();
+  }
+
+  function advanceUpdateJob(deviceId, job, scenario = updateScenarioFor(deviceId)) {
+    const steps = Array.isArray(scenario.steps) ? scenario.steps : updateDefaults.steps;
+    const index = steps.indexOf(job.status);
+    if (index < 0 || index >= steps.length - 1) return false;
+    const nextStatus = steps[index + 1];
+    job.updatedAt = new Date().toISOString();
+    if (nextStatus === 'failed') {
+      applyUpdateFailure(job, scenario);
+    } else {
+      job.status = nextStatus;
+      if (nextStatus === 'completed') {
+        job.completedAt = new Date().toISOString();
+        job.currentVersion = job.version;
+        const device = findDevice(deviceId);
+        if (device) device.agentVersion = job.version;
+      }
+    }
+    return true;
+  }
+
+  function updateJobPayload(job) {
+    const copy = cloneJob(job);
+    if (!copy) return undefined;
+    for (const key of Object.keys(copy)) {
+      if (copy[key] === null || copy[key] === undefined) delete copy[key];
+    }
+    return copy;
+  }
+
+  function handleDeviceUpdate(req, res, deviceId, bodyText) {
+    const device = findDevice(deviceId);
+    if (device && device.kind === 'local') {
+      return json(res, 400, {
+        error: 'The local device cannot be updated through the remote update endpoint.',
+        code: 'local-device-unsupported',
+      });
+    }
+    if (!device) return notFound(res);
+    const scenario = updateScenarioFor(deviceId);
+    if (req.method === 'GET') {
+      if (scenario.getError) {
+        const getError = scenario.getError;
+        if (getError.once) delete scenario.getError;
+        return json(res, getError.status ?? 500, getError.body ?? { error: 'Update status lookup failed.', code: 'update-failed' });
+      }
+      const job = updateJobs.get(deviceId);
+      if (!job) return json(res, 200, { deviceId, status: 'idle' });
+      const autoAdvance = scenario.autoAdvance ?? updateDefaults.autoAdvance;
+      if (autoAdvance && ['queued', 'downloading', 'sending', 'restarting'].includes(job.status)) {
+        advanceUpdateJob(deviceId, job, scenario);
+      }
+      return json(res, 200, updateJobPayload(job));
+    }
+    const parsed = bodyText.trim() === '' ? {} : parseJson(bodyText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return json(res, 400, { error: 'A valid JSON request body is required.', code: 'invalid-request' });
+    }
+    if (parsed.releaseTag !== undefined && parsed.releaseTag !== null && typeof parsed.releaseTag !== 'string') {
+      return json(res, 400, { error: 'A valid JSON request body is required.', code: 'invalid-request' });
+    }
+    const rawTag = typeof parsed.releaseTag === 'string' ? parsed.releaseTag.trim() : '';
+    const requestedTag = rawTag === '' || rawTag.toLowerCase() === 'latest' ? 'latest' : rawTag;
+    if (requestedTag !== 'latest' && !/^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$/.test(requestedTag)) {
+      return json(res, 400, {
+        error: "The release tag must be 'latest' or a semantic version tag such as v1.2.3.",
+        code: 'invalid-release-tag',
+      });
+    }
+    const recorded = requests[requests.length - 1];
+    if (recorded && recorded.method === 'POST' && recorded.path.endsWith(`/api/devices/${encodeURIComponent(deviceId)}/update`)) {
+      recorded.releaseTag = requestedTag;
+    }
+    const existing = updateJobs.get(deviceId);
+    if (existing && ['queued', 'downloading', 'sending', 'restarting'].includes(existing.status)) {
+      return json(res, 409, { error: 'An update is already in progress for this device.', code: 'update-in-progress' });
+    }
+    const version = scenario.version ?? updateDefaults.version ?? '3.2.0';
+    const releaseTag = requestedTag === 'latest' ? `v${version}` : requestedTag;
+    const normalizedVersion = releaseTag.replace(/^v/, '');
+    const now = new Date().toISOString();
+    const job = {
+      jobId: randomUUID(),
+      deviceId,
+      status: scenario.initialStatus ?? updateDefaults.initialStatus ?? 'queued',
+      requestedTag,
+      releaseTag,
+      version: normalizedVersion,
+      currentVersion: scenario.currentVersion ?? updateDefaults.currentVersion ?? '3.1.4',
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (job.status === 'failed') applyUpdateFailure(job, scenario);
+    if (job.status === 'completed') {
+      job.completedAt = now;
+      job.currentVersion = job.version;
+      device.agentVersion = job.version;
+    }
+    updateJobs.set(deviceId, job);
+    return json(res, 202, updateJobPayload(job));
+  }
+
+  function startupTaskPayload() {
+    const state = startupTaskStateOverride ?? (startupTaskInstalled ? 'installed' : 'not-installed');
+    return {
+      installed: state === 'installed' ? true : state === 'not-installed' ? false : null,
+      state,
+      taskName: 'Wincontainer Console Gateway',
+      message: state === 'installed'
+        ? 'The per-user Wincontainer Console Gateway startup task is installed.'
+        : state === 'not-installed'
+          ? 'The per-user Wincontainer Console Gateway startup task is not installed.'
+          : 'The Wincontainer Console Gateway startup task status is unknown.',
+      executablePath: 'C:\\Program Files\\Wincontainer\\Console\\wincontainer-console-host.exe',
+      executableExists: true,
+      runnerPath: 'C:\\Users\\test\\AppData\\Local\\Wincontainer\\ConsoleGateway\\run-console-gateway.ps1',
+      runnerExists: state === 'installed',
+    };
+  }
+  const gatewayVersion = Object.hasOwn(options, 'gatewayVersion')
+    ? options.gatewayVersion
+    : { product: 'Wincontainer Console', version: '3.1.4', protocolVersion: '1' };
   const errors = [];
   const deviceErrors = new Map();
   const probeSpecs = new Map(Object.entries(options.probes ?? {}));
 
   function probeBody(id) {
     const spec = probeSpecs.get(id) ?? {};
+    const legacy = spec.legacyProbe === true;
     const body = { deviceId: id, state: spec.state ?? 'ready' };
     if (spec.wincontainerVersion !== undefined) body.wincontainerVersion = spec.wincontainerVersion;
     else if (!spec.omitVersion) body.wincontainerVersion = '1.0.0';
+    if (spec.wslcVersion !== undefined) body.wslcVersion = spec.wslcVersion;
+    else if (!spec.omitVersion && !legacy) body.wslcVersion = 'wslc 2.9.4.0';
+    const reportedGatewayVersion = gatewayVersion && typeof gatewayVersion === 'object' && typeof gatewayVersion.version === 'string'
+      ? gatewayVersion.version
+      : null;
+    if (spec.gatewayVersion !== undefined) body.gatewayVersion = spec.gatewayVersion;
+    else if (!spec.omitVersion && !legacy && reportedGatewayVersion) body.gatewayVersion = reportedGatewayVersion;
+    if (spec.agentVersion !== undefined) body.agentVersion = spec.agentVersion;
     if (spec.containerCount !== undefined) body.containerCount = spec.containerCount;
     else if (!spec.omitVersion) body.containerCount = 2;
     return body;
@@ -144,7 +306,26 @@ export async function startFakeGateway(options = {}) {
     const scripted = errors.findIndex((entry) => entry.method === req.method && entry.path === path);
     if (scripted >= 0) {
       const [entry] = errors.splice(scripted, 1);
+      if (entry.raw !== undefined) {
+        res.writeHead(entry.status, { 'Content-Type': entry.contentType ?? 'text/html; charset=utf-8', ...(entry.headers ?? {}) });
+        res.end(entry.raw);
+        return;
+      }
       return json(res, entry.status, entry.body);
+    }
+
+    if (path === '/api/gateway/version' && req.method === 'GET') {
+      if (!gatewayVersion) return notFound(res);
+      return json(res, 200, gatewayVersion);
+    }
+
+    if (path === '/api/gateway/startup-task' && (req.method === 'GET' || req.method === 'POST')) {
+      if (req.method === 'POST') {
+        startupTaskInstalled = true;
+        startupTaskStateOverride = null;
+        startupTaskInstallCount += 1;
+      }
+      return json(res, 200, startupTaskPayload());
     }
 
     if (path === '/api/devices' && req.method === 'GET') {
@@ -192,6 +373,11 @@ export async function startFakeGateway(options = {}) {
       if (options.backend) backends.set(id, options.backend);
       else if (options.backends?.[id]) backends.set(id, options.backends[id]);
       return json(res, existing >= 0 ? 200 : 201, { device, test: probeBody(id) });
+    }
+
+    const updateMatch = path.match(/^\/api\/devices\/([^/]+)\/update$/);
+    if (updateMatch && (req.method === 'GET' || req.method === 'POST')) {
+      return handleDeviceUpdate(req, res, decodeURIComponent(updateMatch[1]), bodyText);
     }
 
     const testMatch = path.match(/^\/api\/devices\/([^/]+)\/test$/);
@@ -276,6 +462,12 @@ export async function startFakeGateway(options = {}) {
     devices,
     defaultRemoteId: DEFAULT_REMOTE_ID,
     get activeDeviceId() { return activeDeviceId; },
+    get startupTaskInstalled() { return startupTaskInstalled; },
+    get startupTaskInstallCount() { return startupTaskInstallCount; },
+    setStartupTaskState(state) {
+      startupTaskStateOverride = state;
+      startupTaskInstalled = state === 'installed';
+    },
     clear() { requests.length = 0; },
     setDeviceError(deviceId, error) { deviceErrors.set(deviceId, error); },
     clearDeviceError(deviceId) { deviceErrors.delete(deviceId); },
@@ -283,9 +475,25 @@ export async function startFakeGateway(options = {}) {
       if (spec == null) probeSpecs.delete(deviceId);
       else probeSpecs.set(deviceId, spec);
     },
+    setUpdateJob(deviceId, job) {
+      if (job == null) updateJobs.delete(deviceId);
+      else updateJobs.set(deviceId, { deviceId, ...job });
+    },
+    getUpdateJob(deviceId) { return updateJobPayload(updateJobs.get(deviceId)); },
+    setUpdateScenario(deviceId, scenario) {
+      if (scenario == null) updateScenarios.delete(deviceId);
+      else updateScenarios.set(deviceId, { ...scenario });
+    },
+    advanceUpdate(deviceId) {
+      const job = updateJobs.get(deviceId);
+      if (!job) return undefined;
+      advanceUpdateJob(deviceId, job, updateScenarioFor(deviceId));
+      return updateJobPayload(job);
+    },
     setDown(value) { gatewayDown = !!value; },
     setNextPairDeviceId(deviceId) { nextPairDeviceId = deviceId; },
     failNext(method, path, status, body) { errors.push({ method, path, status, body }); },
+    failNextRaw(method, path, status, raw, contentType = 'text/html; charset=utf-8') { errors.push({ method, path, status, raw, contentType }); },
     async stop() {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));

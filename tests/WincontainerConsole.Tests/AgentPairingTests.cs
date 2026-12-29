@@ -169,7 +169,8 @@ public sealed class AgentPairingTests
             {
                 Assert.Equal(HttpStatusCode.OK, health.StatusCode);
                 using var payload = JsonDocument.Parse(await health.Content.ReadAsStringAsync());
-                Assert.Equal(2, payload.RootElement.EnumerateObject().Count());
+                Assert.Equal(3, payload.RootElement.EnumerateObject().Count());
+                Assert.Equal(ConsoleBuildInfo.Version, payload.RootElement.GetProperty("version").GetString());
             }
 
             foreach (var path in new[] { "/api/containers", "/mcp", "/agent/unknown" })

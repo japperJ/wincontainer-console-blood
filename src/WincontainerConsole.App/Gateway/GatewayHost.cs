@@ -22,13 +22,37 @@ internal sealed class GatewayPortInUseException : Exception
 internal sealed class GatewayHost
 {
     private readonly GatewaySettings _settings;
+    private readonly GatewayStartupTaskService _startupTaskService;
+    private readonly IGatewayReleaseSource? _releaseSource;
+    private readonly IGatewayUpdateTransport? _updateTransport;
+    private readonly GatewayUpdateOptions? _updateOptions;
 
     public GatewayHost(GatewaySettings settings)
+        : this(settings, new GatewayStartupTaskService(settings.StateDirectory))
+    {
+    }
+
+    internal GatewayHost(
+        GatewaySettings settings,
+        GatewayStartupTaskService startupTaskService,
+        IGatewayReleaseSource? releaseSource = null,
+        IGatewayUpdateTransport? updateTransport = null,
+        GatewayUpdateOptions? updateOptions = null)
     {
         _settings = settings;
+        _startupTaskService = startupTaskService;
+        _releaseSource = releaseSource;
+        _updateTransport = updateTransport;
+        _updateOptions = updateOptions;
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        await using var app = await StartApplicationAsync(cancellationToken);
+        await app.WaitForShutdownAsync(cancellationToken);
+    }
+
+    internal async Task<WebApplication> StartApplicationAsync(CancellationToken cancellationToken)
     {
         var registry = new DeviceRegistryStore(_settings.StateDirectory);
         registry.Initialize();
@@ -47,6 +71,29 @@ internal sealed class GatewayHost
 
         var app = builder.Build();
         var dataPlane = new GatewayDataPlane(registry);
+        var ownsReleaseSource = false;
+        var releaseSource = _releaseSource;
+        if (releaseSource is null)
+        {
+            releaseSource = new GitHubGatewayReleaseSource();
+            ownsReleaseSource = true;
+        }
+
+        var updateTransport = _updateTransport ?? new PinnedGatewayUpdateTransport();
+        var updateService = new GatewayUpdateService(
+            registry,
+            _settings.StateDirectory,
+            releaseSource,
+            updateTransport,
+            _updateOptions);
+        app.Lifetime.ApplicationStopping.Register(() =>
+        {
+            updateService.Dispose();
+            if (ownsReleaseSource && releaseSource is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        });
 
         app.Use(async (context, next) =>
         {
@@ -61,6 +108,41 @@ internal sealed class GatewayHost
 
         app.MapGet(GatewayProtocol.DevicesPath, () =>
             Results.Json(registry.GetDeviceList(), GatewayProtocol.JsonOptions));
+
+        app.MapGet(GatewayProtocol.GatewayVersionPath, () =>
+            Results.Json(
+                new GatewayVersionResponse(
+                    ConsoleBuildInfo.Product,
+                    ConsoleBuildInfo.Version,
+                    GatewayProtocol.ProtocolVersion),
+                GatewayProtocol.JsonOptions));
+
+        app.MapGet(GatewayProtocol.StartupTaskPath, () =>
+            Results.Json(_startupTaskService.GetStatus(), GatewayProtocol.JsonOptions));
+
+        app.MapPost(GatewayProtocol.StartupTaskPath, () =>
+        {
+            try
+            {
+                return Results.Json(_startupTaskService.Install(), GatewayProtocol.JsonOptions);
+            }
+            catch (GatewayStartupTaskException exception)
+            {
+                return Results.Json(
+                    new GatewayError(exception.Message, GatewayProtocol.StartupTaskInstallFailedCode),
+                    GatewayProtocol.JsonOptions,
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
+            catch (Exception)
+            {
+                return Results.Json(
+                    new GatewayError(
+                        "The Gateway could not install the startup task.",
+                        GatewayProtocol.StartupTaskInstallFailedCode),
+                    GatewayProtocol.JsonOptions,
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
+        });
 
         app.MapPut(GatewayProtocol.ActiveDevicePath, async (HttpContext context) =>
         {
@@ -96,6 +178,23 @@ internal sealed class GatewayHost
         app.MapPost(GatewayProtocol.DevicesPath + "/{id}/test", async (string id, HttpContext context) =>
             ToResult(await deviceService.TestDeviceAsync(id, context.RequestAborted)));
 
+        app.MapPost(GatewayProtocol.DevicesPath + "/{id}/update", async (string id, HttpContext context) =>
+        {
+            var (request, invalid, _) = await ReadOptionalJsonAsync<DeviceUpdateRequest>(context);
+            if (invalid)
+            {
+                return ToResult(GatewayApiResult.Error(
+                    StatusCodes.Status400BadRequest,
+                    "invalid-request",
+                    "A valid JSON request body is required."));
+            }
+
+            return ToResult(updateService.StartUpdate(id, request));
+        });
+
+        app.MapGet(GatewayProtocol.DevicesPath + "/{id}/update", (string id) =>
+            ToResult(updateService.GetLatestUpdate(id)));
+
         app.MapPost(GatewayProtocol.DevicesPath, async (HttpContext context) =>
         {
             var (request, invalid) = await ReadJsonAsync<PairDeviceRequest>(context);
@@ -116,22 +215,84 @@ internal sealed class GatewayHost
         }
         catch (Exception exception) when (IsAddressInUse(exception))
         {
+            updateService.Dispose();
+            if (ownsReleaseSource && releaseSource is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+
             await app.DisposeAsync();
             throw new GatewayPortInUseException(_settings.ListenPort, exception);
         }
         catch
         {
+            updateService.Dispose();
+            if (ownsReleaseSource && releaseSource is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+
             await app.DisposeAsync();
             throw;
         }
 
+        return app;
+    }
+
+    private static async Task<(T? Value, bool Invalid, bool Empty)> ReadOptionalJsonAsync<T>(HttpContext context)
+        where T : class
+    {
+        using var memory = new MemoryStream();
+        var buffer = new byte[4096];
+        while (true)
+        {
+            var read = await context.Request.Body.ReadAsync(buffer, context.RequestAborted);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (memory.Length + read > 64 * 1024)
+            {
+                return (null, true, false);
+            }
+
+            memory.Write(buffer, 0, read);
+        }
+
+        if (memory.Length == 0)
+        {
+            return (null, false, true);
+        }
+
+        var bytes = memory.GetBuffer().AsSpan(0, (int)memory.Length);
+        var whitespaceOnly = true;
+        foreach (var value in bytes)
+        {
+            if (value is not (0x20 or 0x09 or 0x0A or 0x0D))
+            {
+                whitespaceOnly = false;
+                break;
+            }
+        }
+
+        if (whitespaceOnly)
+        {
+            return (null, false, true);
+        }
+
         try
         {
-            await app.WaitForShutdownAsync(cancellationToken);
+            var deserialized = JsonSerializer.Deserialize<T>(bytes, GatewayProtocol.JsonOptions);
+            return (deserialized, deserialized is null, false);
         }
-        finally
+        catch (JsonException)
         {
-            await app.DisposeAsync();
+            return (null, true, false);
+        }
+        catch (NotSupportedException)
+        {
+            return (null, true, false);
         }
     }
 

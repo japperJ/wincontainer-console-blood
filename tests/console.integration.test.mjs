@@ -33,6 +33,7 @@ test('device-independent routes stay available and device-scoped routes require 
       ['POST', '/api/exec'],
       ['POST', '/api/action'],
       ['GET', '/api/templates'],
+      ['GET', '/api/templates/detail?id=demo'],
       ['GET', '/api/diagnostics'],
       ['GET', '/api/stacks'],
       ['POST', '/api/stacks/review'],
@@ -89,7 +90,7 @@ test('device-independent routes stay available and device-scoped routes require 
     ]);
     const routes = [
       ['GET', '/api/snapshot'], ['GET', '/api/inspect?id=c-running&type=container'], ['GET', '/api/logs?id=c-running'],
-      ['POST', '/api/exec'], ['POST', '/api/action'], ['GET', '/api/templates'],
+      ['POST', '/api/exec'], ['POST', '/api/action'], ['GET', '/api/templates'], ['GET', '/api/templates/detail?id=demo'],
       ['GET', '/api/stacks'], ['POST', '/api/stacks/review'], ['POST', '/api/stacks/apply'], ['POST', '/api/stacks/import'],
       ['GET', '/api/containers/list'], ['POST', '/api/containers/c-running/start'], ['POST', '/api/containers/c-running/stop'],
       ['DELETE', '/api/containers/c-running'], ['POST', '/api/containers/c-running/exec'],
@@ -255,6 +256,187 @@ test('device-independent routes stay available and device-scoped routes require 
   });
 });
 
+test('Gateway startup task routes proxy local task status and install without a device header', async (t) => {
+  const gateway = await startFakeGateway({ startupTaskState: 'not-installed' });
+  const consoleServer = await startConsole({
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+    WINCONTAINERS_SERVICE_TOKEN: 'local-secret-only',
+  });
+  t.after(async () => { await consoleServer.stop(); await gateway.stop(); });
+
+  const initial = await apiRequest(consoleServer.baseUrl, '/api/gateway/startup-task', { device: null });
+  assert.equal(initial.status, 200, initial.text);
+  assert.equal(initial.json?.installed, false);
+  assert.equal(initial.json?.state, 'not-installed');
+  assert.equal(initial.json?.taskName, 'Wincontainer Console Gateway');
+  assert.match(initial.json?.message ?? '', /not installed/i);
+  assert.equal(initial.json?.runnerExists, false);
+  assert.equal(initial.headers.get(FIXTURE_HEADER), null);
+
+  const remoteHeader = await apiRequest(consoleServer.baseUrl, '/api/gateway/startup-task', { device: gateway.defaultRemoteId });
+  assert.equal(remoteHeader.status, 200, remoteHeader.text);
+  assert.equal(remoteHeader.json?.state, 'not-installed');
+
+  const install = await apiRequest(consoleServer.baseUrl, '/api/gateway/startup-task', { method: 'POST', device: null });
+  assert.equal(install.status, 200, install.text);
+  assert.equal(install.json?.installed, true);
+  assert.equal(install.json?.state, 'installed');
+  assert.equal(install.json?.runnerExists, true);
+  assert.equal(gateway.startupTaskInstallCount, 1);
+
+  const refreshed = await apiRequest(consoleServer.baseUrl, '/api/gateway/startup-task', { device: null });
+  assert.equal(refreshed.status, 200, refreshed.text);
+  assert.equal(refreshed.json?.installed, true);
+  assert.equal(refreshed.json?.state, 'installed');
+
+  const repeatInstall = await apiRequest(consoleServer.baseUrl, '/api/gateway/startup-task', { method: 'POST', device: null });
+  assert.equal(repeatInstall.status, 200, repeatInstall.text);
+  assert.equal(repeatInstall.json?.installed, true);
+  assert.equal(gateway.startupTaskInstallCount, 2, 'Console must forward repeated installs so the Gateway can repair idempotently');
+
+  gateway.failNext('POST', '/api/gateway/startup-task', 500, {
+    error: 'The Gateway startup task could not be registered: Access is denied.',
+    code: 'startup-task-install-failed',
+  });
+  const failed = await apiRequest(consoleServer.baseUrl, '/api/gateway/startup-task', { method: 'POST', device: null });
+  assert.equal(failed.status, 500, failed.text);
+  assert.equal(failed.json?.code, 'startup-task-install-failed');
+  assert.equal(failed.json?.error, 'The Gateway startup task could not be registered: Access is denied.');
+  assert.equal(gateway.startupTaskInstalled, true, 'Failed repair must not invent an installed state in the Gateway');
+
+  gateway.setStartupTaskState('unknown');
+  const unknown = await apiRequest(consoleServer.baseUrl, '/api/gateway/startup-task', { device: null });
+  assert.equal(unknown.status, 200, unknown.text);
+  assert.equal(unknown.json?.installed, null);
+  assert.equal(unknown.json?.state, 'unknown');
+  assert.equal(unknown.json?.taskName, 'Wincontainer Console Gateway');
+  assert.equal(typeof unknown.json?.message, 'string');
+
+  const paths = gateway.requests.map((request) => `${request.method} ${request.path}`);
+  assert.equal(paths.filter((entry) => entry === 'GET /api/gateway/startup-task').length, 4);
+  assert.equal(paths.filter((entry) => entry === 'POST /api/gateway/startup-task').length, 3);
+  for (const request of gateway.requests) {
+    assert.equal(request.headers.authorization, undefined, 'Console must not send credentials to the Gateway');
+    assert.equal(request.headers.cookie, undefined);
+    assert.equal(request.headers['x-wincontainer-device'], undefined, 'Device header must stay between the browser and Console');
+    assert.doesNotMatch(request.body ?? '', /local-secret-only/);
+  }
+});
+
+test('Remote Agent update routes proxy to the Gateway, validate request bodies, and never leak credentials or raw upstream HTML', async (t) => {
+  const gateway = await startFakeGateway();
+  const consoleServer = await startConsole({
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+    WINCONTAINERS_SERVICE_TOKEN: 'local-secret-only',
+  });
+  t.after(async () => { await consoleServer.stop(); await gateway.stop(); });
+  const remoteId = gateway.defaultRemoteId;
+  const updatePath = `/api/devices/${remoteId}/update`;
+  gateway.clear();
+
+  const initial = await apiRequest(consoleServer.baseUrl, updatePath, { device: null });
+  assert.equal(initial.status, 200, initial.text);
+  assert.equal(initial.headers.get(FIXTURE_HEADER), null);
+  assert.equal(initial.json?.deviceId, remoteId);
+  assert.equal(initial.json?.status, 'idle');
+
+  const localStatus = await apiRequest(consoleServer.baseUrl, '/api/devices/local/update', { device: null });
+  assert.equal(localStatus.status, 400, localStatus.text);
+  assert.equal(localStatus.json?.code, 'local-device-unsupported');
+
+  const localStart = await apiRequest(consoleServer.baseUrl, '/api/devices/local/update', { method: 'POST', device: null, body: { releaseTag: 'latest' } });
+  assert.equal(localStart.status, 400, localStart.text);
+  assert.equal(localStart.json?.code, 'local-device-unsupported');
+
+  const unknownId = '33333333-3333-4333-8333-333333333333';
+  const unknownStatus = await apiRequest(consoleServer.baseUrl, `/api/devices/${unknownId}/update`, { device: null });
+  assert.equal(unknownStatus.status, 404, unknownStatus.text);
+  assert.equal(unknownStatus.json?.code, 'device-not-found');
+
+  const accepted = await apiRequest(consoleServer.baseUrl, updatePath, { method: 'POST', device: null, body: { releaseTag: 'latest' } });
+  assert.equal(accepted.status, 202, accepted.text);
+  assert.equal(accepted.json?.deviceId, remoteId);
+  assert.equal(accepted.json?.status, 'queued');
+  assert.equal(accepted.json?.requestedTag, 'latest');
+  assert.equal(accepted.json?.releaseTag, 'v3.2.0');
+  assert.equal(accepted.json?.version, '3.2.0');
+  assert.equal(typeof accepted.json?.jobId, 'string');
+  const acceptedJobId = accepted.json.jobId;
+
+  const postRequest = gateway.requests.find((request) => request.method === 'POST' && request.path === updatePath);
+  assert.ok(postRequest, 'POST must be forwarded to the Gateway');
+  assert.deepEqual(JSON.parse(postRequest.body), { releaseTag: 'latest' });
+  assert.equal(postRequest.releaseTag, 'latest');
+
+  const busy = await apiRequest(consoleServer.baseUrl, updatePath, { method: 'POST', device: null, body: { releaseTag: 'latest' } });
+  assert.equal(busy.status, 409, busy.text);
+  assert.equal(busy.json?.code, 'update-in-progress');
+
+  const invalidTag = await apiRequest(consoleServer.baseUrl, updatePath, { method: 'POST', device: null, body: { releaseTag: 'v1.2' } });
+  assert.equal(invalidTag.status, 400, invalidTag.text);
+  assert.equal(invalidTag.json?.code, 'invalid-release-tag');
+
+  const upstreamBeforeBadBodies = gateway.requests.length;
+  for (const rawBody of ['{not-json', '[]', '"latest"', '{"releaseTag":42}', JSON.stringify({ releaseTag: 'x'.repeat(70000) })]) {
+    const response = await fetch(`${consoleServer.baseUrl}${updatePath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: rawBody,
+    });
+    const body = await response.text();
+    assert.equal(response.status, 400, rawBody.slice(0, 80));
+    assert.match(body, /"code":"invalid-request"/, rawBody.slice(0, 80));
+    assert.match(body, /"error":"A valid JSON request body is required\."/, rawBody.slice(0, 80));
+  }
+  assert.equal(gateway.requests.length, upstreamBeforeBadBodies, 'invalid Console request bodies must not reach the Gateway');
+
+  const progress = await apiRequest(consoleServer.baseUrl, updatePath, { device: remoteId });
+  assert.equal(progress.status, 200, progress.text);
+  assert.equal(progress.json?.jobId, acceptedJobId);
+  assert.equal(progress.json?.status, 'downloading');
+
+  let job = progress.json;
+  while (job.status !== 'completed') {
+    gateway.advanceUpdate(remoteId);
+    job = gateway.getUpdateJob(remoteId);
+  }
+  const completed = await apiRequest(consoleServer.baseUrl, updatePath, { device: null });
+  assert.equal(completed.status, 200, completed.text);
+  assert.equal(completed.json?.status, 'completed');
+  assert.equal(completed.json?.version, '3.2.0');
+  assert.equal(typeof completed.json?.completedAt, 'string');
+
+  const explicit = await apiRequest(consoleServer.baseUrl, updatePath, { method: 'POST', device: null, body: { releaseTag: 'v1.2.3' } });
+  assert.equal(explicit.status, 202, explicit.text);
+  assert.equal(explicit.json?.requestedTag, 'v1.2.3');
+  assert.equal(explicit.json?.releaseTag, 'v1.2.3');
+  assert.equal(explicit.json?.version, '1.2.3');
+  const explicitRequest = gateway.requests.filter((request) => request.method === 'POST' && request.path === updatePath).at(-1);
+  assert.deepEqual(JSON.parse(explicitRequest.body), { releaseTag: 'v1.2.3' });
+  assert.equal(explicitRequest.releaseTag, 'v1.2.3');
+
+  gateway.setUpdateJob(remoteId, { status: 'completed' });
+  const emptyBodyPost = await apiRequest(consoleServer.baseUrl, updatePath, { method: 'POST', device: null });
+  assert.equal(emptyBodyPost.status, 202, emptyBodyPost.text);
+  assert.equal(emptyBodyPost.json?.requestedTag, 'latest');
+  const emptyRequest = gateway.requests.filter((request) => request.method === 'POST' && request.path === updatePath).at(-1);
+  assert.equal(emptyRequest.body, '{}', 'an empty Console request forwards no releaseTag and lets the Gateway default to latest');
+
+  gateway.failNextRaw('GET', updatePath, 500, '<html><body>secret-upstream-html<script>alert(1)</script></body></html>');
+  const invalidUpstream = await apiRequest(consoleServer.baseUrl, updatePath, { device: null });
+  assert.equal(invalidUpstream.status, 502, invalidUpstream.text);
+  assert.equal(invalidUpstream.json?.error, 'The Console Gateway returned an invalid response');
+  assert.doesNotMatch(invalidUpstream.text, /secret-upstream-html|script|alert/i);
+  assert.match(invalidUpstream.headers.get('content-type') ?? '', /application\/json/i);
+
+  for (const request of gateway.requests) {
+    assert.equal(request.headers.authorization, undefined, 'Console must not send credentials to the Gateway');
+    assert.equal(request.headers.cookie, undefined);
+    assert.equal(request.headers['x-wincontainer-device'], undefined, 'Device header must stay between the browser and Console');
+    assert.doesNotMatch(request.body ?? '', /local-secret-only/);
+  }
+});
+
 test('unreachable Wincontainer returns structured connection errors and never fixture data', async (t) => {
   const closedPort = await getFreePort();
   const consoleServer = await startConsole({
@@ -272,7 +454,7 @@ test('unreachable Wincontainer returns structured connection errors and never fi
   assert.equal(remoteSnapshot.status, 404);
   assert.equal(remoteSnapshot.json?.code, 'device-not-found');
 
-  for (const route of ['/api/snapshot', '/api/containers/list', '/api/images/list', '/api/templates', '/api/stacks', '/api/containers/c-running/inspect']) {
+  for (const route of ['/api/snapshot', '/api/containers/list', '/api/images/list', '/api/templates', '/api/templates/detail?id=demo', '/api/stacks', '/api/containers/c-running/inspect']) {
     const response = await apiRequest(consoleServer.baseUrl, route);
     assert.equal(response.status, 502, route);
     assert.equal(response.json?.code, 'wincontainer-not-running', route);
@@ -297,6 +479,9 @@ test('unreachable Wincontainer returns structured connection errors and never fi
   assert.equal(diagnostics.json?.deviceKind, 'local');
   assert.equal(diagnostics.json?.isLocal, true);
   assert.equal(diagnostics.json?.connectionState, 'wincontainer-not-running');
+  assert.equal(diagnostics.json?.gatewayVersion, null);
+  assert.equal(diagnostics.json?.wincontainerVersion, null);
+  assert.equal(diagnostics.json?.wslcVersion, null);
 });
 
 test('Local Device resolves live MCP lazily and forwards token and Host header', async (t) => {
@@ -355,6 +540,9 @@ test('Local Device resolves live MCP lazily and forwards token and Host header',
   assert.equal(diagnostics.json?.deviceName, 'This PC');
   assert.equal(diagnostics.json?.deviceKind, 'local');
   assert.equal(diagnostics.json?.isLocal, true);
+  assert.equal(diagnostics.json?.gatewayVersion, null, 'Gateway version is unknown when the Gateway is unreachable');
+  assert.equal(diagnostics.json?.wincontainerVersion, 'WinContainers WSLC');
+  assert.equal(diagnostics.json?.wslcVersion, 'wslc 2.9.4.0');
   assert.doesNotMatch(diagnostics.text, /secret-token|Bearer|wincontainer\.internal|authorization|tls/i);
 });
 
@@ -414,6 +602,8 @@ test('live MCP workflows remain available on the Local Device', async (t) => {
   assert.equal(snapshot.status, 200);
   assert.equal(snapshot.json?.healthy, true);
   assert.equal(snapshot.json?.version, 'wslc 2.9.4.0');
+  assert.equal(snapshot.json?.wincontainerVersion, 'WinContainers WSLC');
+  assert.equal(snapshot.json?.wslcVersion, 'wslc 2.9.4.0');
   assert.deepEqual(snapshot.json?.containers?.map((row) => row.Name), ['api-web', 'worker']);
   assert.ok(snapshot.json?.images?.some((row) => row.Repository === 'nginx'));
   assert.ok(snapshot.json?.networks?.some((row) => row.Name === 'bridge'));
@@ -462,10 +652,131 @@ test('live MCP workflows remain available on the Local Device', async (t) => {
   assert.equal(diagnostics.json?.rest?.status?.health, 200);
   assert.equal(diagnostics.json?.rest?.status?.info, 200);
   assert.equal(diagnostics.json?.rest?.status?.version, 200);
+  assert.equal(diagnostics.json?.gatewayVersion, null);
+  assert.equal(diagnostics.json?.wincontainerVersion, 'WinContainers WSLC');
+  assert.equal(diagnostics.json?.wslcVersion, 'wslc 2.9.4.0');
   assert.equal(diagnostics.json?.token, undefined);
   assert.equal(diagnostics.json?.host, undefined);
   assert.equal(diagnostics.json?.tls, undefined);
   assert.doesNotMatch(diagnostics.text, /secret-token|Bearer|authorization/i);
+});
+
+test('live template catalog unwraps Wincontainer envelopes and returns normalized summaries and detail metadata', async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'secret-token',
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  const catalog = await apiRequest(consoleServer.baseUrl, '/api/templates');
+  assert.equal(catalog.status, 200, catalog.text);
+  assert.equal(catalog.json?.source, 'mcp');
+  assert.equal(typeof catalog.json?.fetchedAt, 'string');
+  assert.deepEqual(catalog.json?.templates?.map((row) => row.id), ['demo', 'postgres', 'mysql']);
+  const demoSummary = catalog.json.templates[0];
+  assert.equal(demoSummary.name, 'Demo');
+  assert.equal(demoSummary.description, 'Demo template');
+  assert.equal(demoSummary.category, 'web');
+  assert.deepEqual(demoSummary.services, []);
+  assert.equal(demoSummary.verification?.status, 'unknown');
+  assert.equal(demoSummary.installability?.status, 'installable');
+  const mysqlSummary = catalog.json.templates[2];
+  assert.equal(mysqlSummary.installability?.status, 'not_installable');
+  assert.match(mysqlSummary.installability?.reason ?? '', /No versioned installable definition/);
+  assert.ok(stub.mcpCalls.some((call) => call.name === 'search_templates'));
+
+  const demoDetail = await apiRequest(consoleServer.baseUrl, '/api/templates/detail?id=demo');
+  assert.equal(demoDetail.status, 200, demoDetail.text);
+  assert.equal(demoDetail.json?.id, 'demo');
+  assert.equal(demoDetail.json?.name, 'Demo');
+  assert.equal(demoDetail.json?.description, 'Demo template');
+  assert.equal(demoDetail.json?.category, 'web');
+  assert.equal(demoDetail.json?.website, 'https://example.test/demo');
+  assert.deepEqual(demoDetail.json?.documentationUrls, ['https://example.test/demo/docs']);
+  assert.deepEqual(demoDetail.json?.setupNotes, ['Review the install parameters before starting.']);
+  assert.deepEqual(demoDetail.json?.access?.urls, ['http://localhost:18080']);
+  assert.equal(demoDetail.json?.access?.ports?.[0]?.container, 80);
+  assert.equal(demoDetail.json?.verification?.status, 'unknown');
+  assert.equal(demoDetail.json?.installability?.status, 'installable');
+  assert.deepEqual(demoDetail.json?.services, []);
+  assert.equal(demoDetail.json?.install?.schemaVersion, 1);
+  assert.match(demoDetail.json?.install?.image ?? '', /^nginx:latest@sha256:a{64}$/);
+  assert.equal(demoDetail.json?.install?.service?.name, 'web');
+  assert.equal(demoDetail.json?.install?.service?.containerName, 'demo-web');
+  assert.deepEqual(demoDetail.json?.install?.service?.ports, [{ container: 80, protocol: 'tcp' }]);
+  assert.deepEqual(demoDetail.json?.install?.service?.volumes, []);
+  assert.equal(demoDetail.json?.install?.parameters?.length, 2);
+  assert.equal(demoDetail.json?.install?.parameters?.[0]?.name, 'container_name');
+  assert.equal(demoDetail.json?.install?.parameters?.[0]?.default, 'demo-web');
+  assert.equal(demoDetail.json?.install?.parameters?.[1]?.default, '18080');
+  assert.deepEqual(demoDetail.json?.install?.requiredSecrets, []);
+  assert.deepEqual(demoDetail.json?.install?.readiness, { kind: 'http', port: 80, path: '/', expectedStatus: 200 });
+  const demoCall = stub.mcpCalls.find((call) => call.name === 'get_template' && call.args?.templateId === 'demo');
+  assert.ok(demoCall, 'get_template should be called with templateId');
+  assert.deepEqual(demoCall.args, { templateId: 'demo' });
+
+  const postgresDetail = await apiRequest(consoleServer.baseUrl, '/api/templates/detail?id=postgres');
+  assert.equal(postgresDetail.status, 200, postgresDetail.text);
+  assert.deepEqual(postgresDetail.json?.install?.service?.volumes, [{ name: 'postgres-data', containerPath: '/var/lib/postgresql/data' }]);
+  assert.deepEqual(postgresDetail.json?.install?.requiredSecrets, ['POSTGRES_PASSWORD']);
+  assert.deepEqual(postgresDetail.json?.install?.readiness, { kind: 'tcp', port: 5432 });
+
+  const mysqlDetail = await apiRequest(consoleServer.baseUrl, '/api/templates/detail?id=mysql');
+  assert.equal(mysqlDetail.status, 200, mysqlDetail.text);
+  assert.equal(mysqlDetail.json?.install, undefined);
+  assert.equal(mysqlDetail.json?.installability?.status, 'not_installable');
+  assert.match(mysqlDetail.json?.installability?.reason ?? '', /No versioned installable definition/);
+
+  const missingId = await apiRequest(consoleServer.baseUrl, '/api/templates/detail');
+  assert.equal(missingId.status, 400, missingId.text);
+  assert.equal(typeof missingId.json?.error, 'string');
+
+  const unknown = await apiRequest(consoleServer.baseUrl, '/api/templates/detail?id=does-not-exist');
+  assert.equal(unknown.status, 404, unknown.text);
+  assert.equal(unknown.json?.code, 'template-not-found');
+  assert.match(unknown.json?.error ?? '', /not found/i);
+
+  stub.setTool('search_templates', {
+    json: { tool: 'search_templates', success: false, result: null, failure: { reason: 'catalog_unavailable' }, guidance: 'Try again later.' },
+  });
+  const failedCatalog = await apiRequest(consoleServer.baseUrl, '/api/templates');
+  assert.equal(failedCatalog.status, 502, failedCatalog.text);
+  assert.equal(failedCatalog.json?.code, 'template-upstream-error');
+  assert.match(failedCatalog.json?.error ?? '', /catalog_unavailable/);
+
+  stub.setTool('search_templates', { json: { tool: 'search_templates', success: true, result: '{not valid json' } });
+  const invalidCatalog = await apiRequest(consoleServer.baseUrl, '/api/templates');
+  assert.equal(invalidCatalog.status, 502, invalidCatalog.text);
+  assert.equal(invalidCatalog.json?.code, 'template-response-invalid');
+});
+
+test('legacy bare template responses remain compatible with catalog and detail endpoints', async (t) => {
+  const stub = await startFakeWincontainer({ templateMode: 'legacy' });
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'secret-token',
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  const catalog = await apiRequest(consoleServer.baseUrl, '/api/templates');
+  assert.equal(catalog.status, 200, catalog.text);
+  assert.equal(catalog.json?.templates?.[0]?.id, 'demo');
+  assert.equal(catalog.json?.templates?.[0]?.services?.[0]?.image, 'nginx:latest');
+
+  const detail = await apiRequest(consoleServer.baseUrl, '/api/templates/detail?id=demo');
+  assert.equal(detail.status, 200, detail.text);
+  assert.equal(detail.json?.id, 'demo');
+  assert.equal(detail.json?.services?.[0]?.containerName, 'demo');
+  assert.equal(detail.json?.services?.[0]?.image, 'nginx:latest');
+  assert.deepEqual(detail.json?.services?.[0]?.ports, ['8080:80']);
+  assert.equal(detail.json?.metadata?.verification, 'verified');
+  assert.deepEqual(detail.json?.documentationUrls, ['https://example.test/docs']);
+  assert.deepEqual(detail.json?.setupNotes, ['Legacy setup note']);
+  assert.deepEqual(detail.json?.access?.urls, ['http://localhost:8080']);
+  assert.equal(detail.json?.install, undefined);
 });
 
 test('REST workflows remain available on the Local Device without fixture data', async (t) => {
@@ -486,6 +797,8 @@ test('REST workflows remain available on the Local Device without fixture data',
   assert.equal(snapshot.json?.adapter, 'rest');
   assert.equal(snapshot.json?.healthy, true);
   assert.equal(snapshot.json?.version, 'wslc 2.9.4.0');
+  assert.equal(snapshot.json?.wincontainerVersion, 'WinContainers WSLC');
+  assert.equal(snapshot.json?.wslcVersion, 'wslc 2.9.4.0');
   assert.ok(snapshot.json?.containers?.some((row) => row.Name === 'api-web'));
 
   const containers = await apiRequest(consoleServer.baseUrl, '/api/containers/list');
@@ -746,6 +1059,10 @@ test('Remote Device REST, MCP, diagnostics and structured upstream errors route 
   assert.equal(templates.status, 200, templates.text);
   assert.equal(templates.json?.source, 'mcp');
   assert.equal(templates.json?.templates?.[0]?.id, 'demo');
+  const templateDetail = await remote('/api/templates/detail?id=postgres');
+  assert.equal(templateDetail.status, 200, templateDetail.text);
+  assert.equal(templateDetail.json?.id, 'postgres');
+  assert.deepEqual(templateDetail.json?.install?.requiredSecrets, ['POSTGRES_PASSWORD']);
 
   for (const [method, route] of [
     ['GET', '/api/containers/c-running/access-info'],
@@ -779,6 +1096,9 @@ test('Remote Device REST, MCP, diagnostics and structured upstream errors route 
   assert.equal(diagnostics.json?.rest?.status?.health, 200);
   assert.equal(diagnostics.json?.rest?.status?.info, 200);
   assert.equal(diagnostics.json?.rest?.status?.version, 200);
+  assert.equal(diagnostics.json?.gatewayVersion, '3.1.4');
+  assert.equal(diagnostics.json?.wincontainerVersion, 'WinContainers WSLC');
+  assert.equal(diagnostics.json?.wslcVersion, 'wslc 2.9.4.0');
   assert.equal(diagnostics.json?.token, undefined);
   assert.equal(diagnostics.json?.host, undefined);
   assert.equal(diagnostics.json?.tls, undefined);
@@ -799,6 +1119,9 @@ test('Remote Device REST, MCP, diagnostics and structured upstream errors route 
   assert.equal(offlineDiagnostics.json?.connectionState, 'device-offline');
   assert.equal(offlineDiagnostics.json?.deviceId, deviceId);
   assert.equal(offlineDiagnostics.json?.isLocal, false);
+  assert.equal(offlineDiagnostics.json?.gatewayVersion, '3.1.4');
+  assert.equal(offlineDiagnostics.json?.wincontainerVersion, null, 'Offline Remote Devices do not invent a Wincontainer version');
+  assert.equal(offlineDiagnostics.json?.wslcVersion, null, 'Offline Remote Devices do not invent a WSLC version');
 
   gateway.setDeviceError(deviceId, { status: 403, body: { error: 'Pairing was revoked.', code: 'pairing-revoked' } });
   const revoked = await remote('/api/templates');
@@ -808,6 +1131,9 @@ test('Remote Device REST, MCP, diagnostics and structured upstream errors route 
   const revokedDiagnostics = await remote('/api/diagnostics');
   assert.equal(revokedDiagnostics.status, 200, revokedDiagnostics.text);
   assert.equal(revokedDiagnostics.json?.connectionState, 'pairing-revoked');
+  assert.equal(revokedDiagnostics.json?.gatewayVersion, '3.1.4');
+  assert.equal(revokedDiagnostics.json?.wincontainerVersion, null);
+  assert.equal(revokedDiagnostics.json?.wslcVersion, null);
 
   gateway.setDeviceError(deviceId, { status: 409, body: { error: 'Companion identity changed.', code: 'identity-changed' } });
   const changed = await remote('/api/exec', { method: 'POST', body: { id: 'c-running', command: 'echo hi' } });
@@ -965,6 +1291,10 @@ test('Gateway unreachable returns structured console-gateway-unavailable while L
     ['PUT', `/api/devices/${remoteId}`, { displayName: 'Renamed Remote' }],
     ['DELETE', `/api/devices/${remoteId}`, undefined],
     ['POST', `/api/devices/${remoteId}/test`, {}],
+    ['GET', '/api/gateway/startup-task', undefined],
+    ['POST', '/api/gateway/startup-task', {}],
+    ['GET', `/api/devices/${remoteId}/update`, undefined],
+    ['POST', `/api/devices/${remoteId}/update`, { releaseTag: 'latest' }],
   ]) {
     expectUnavailable(await apiRequest(consoleServer.baseUrl, route, { method, device: null, body }), `${method} ${route}`);
   }
@@ -976,6 +1306,7 @@ test('Gateway unreachable returns structured console-gateway-unavailable while L
     ['POST', '/api/exec', { id: 'c-running', command: 'echo hi' }],
     ['POST', '/api/action', { tool: 'wincontainer_start_container', arguments: { id: 'c-running' } }],
     ['GET', '/api/templates', undefined],
+    ['GET', '/api/templates/detail?id=demo', undefined],
     ['GET', '/api/stacks', undefined],
     ['GET', '/api/containers/list', undefined],
     ['POST', '/api/containers/c-running/start', {}],
@@ -1003,7 +1334,7 @@ test('Gateway unreachable returns structured console-gateway-unavailable while L
   assert.equal(localSnapshot.status, 200, localSnapshot.text);
   assert.equal(localSnapshot.json?.healthy, true);
   assert.equal(localSnapshot.json?.containers?.some((row) => row.Name === 'api-web'), true);
-  for (const route of ['/api/containers/list', '/api/templates', '/api/stacks', '/api/images/list']) {
+  for (const route of ['/api/containers/list', '/api/templates', '/api/templates/detail?id=demo', '/api/stacks', '/api/images/list']) {
     const response = await apiRequest(consoleServer.baseUrl, route, { device: 'local' });
     assert.equal(response.status, 200, `${route}: ${response.text}`);
   }
@@ -1128,6 +1459,8 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
     ['/api/snapshot', (json) => {
       assert.equal(json.healthy, true);
       assert.match(json.version, /fixture/i);
+      assert.equal(json.wincontainerVersion, 'WinContainers WSLC (fixture)');
+      assert.equal(json.wslcVersion, 'wslc 2.9.4.0 (fixture)');
       assert.deepEqual(json.containers?.map((row) => row.Name), ['wincontainer-console', 'worker-preview']);
       assert.deepEqual(json.containers?.map((row) => row.Id), ['demo-7f3a', 'demo-44c1']);
       assert.equal(json.containers?.[0]?.State, 2);
@@ -1166,6 +1499,21 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
       assert.equal(json.adapter, 'fixture');
       assert.equal(typeof json.restBaseUrl, 'string');
       assert.equal(typeof json.toolCount, 'number');
+    }],
+    ['/api/gateway/startup-task', (json) => {
+      assert.equal(json.installed, null);
+      assert.equal(json.state, 'unknown');
+      assert.equal(json.taskName, 'Wincontainer Console Gateway');
+      assert.match(json.message, /fixture/i);
+      assert.equal(json.executablePath, null);
+      assert.equal(json.executableExists, false);
+      assert.equal(json.runnerPath, null);
+      assert.equal(json.runnerExists, false);
+    }],
+    [`/api/devices/${DEMO_DEVICE_ID}/update`, (json) => {
+      assert.equal(json.deviceId, DEMO_DEVICE_ID);
+      assert.equal(json.status, 'idle');
+      assert.match(json.message, /Fixture Mode/i);
     }],
     ['/api/stacks', (json) => {
       assert.ok(Array.isArray(json.projects));
@@ -1222,6 +1570,14 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
     assertFixtureResponse(missing, route);
   }
 
+  const fixtureTemplateDetail = await apiRequest(consoleServer.baseUrl, '/api/templates/detail?id=demo', { device: DEMO_DEVICE_ID });
+  assert.equal(fixtureTemplateDetail.status, 404);
+  assert.equal(fixtureTemplateDetail.json?.code, 'fixture-resource-not-found');
+  assertFixtureResponse(fixtureTemplateDetail, '/api/templates/detail?id=demo');
+  const fixtureTemplateDetailMissingId = await apiRequest(consoleServer.baseUrl, '/api/templates/detail', { device: DEMO_DEVICE_ID });
+  assert.equal(fixtureTemplateDetailMissingId.status, 400);
+  assert.match(fixtureTemplateDetailMissingId.json?.error ?? '', /template id is required/i);
+
   const mutations = [
     ['POST', '/api/exec', { id: 'demo-7f3a', command: 'echo hi' }, DEMO_DEVICE_ID],
     ['POST', '/api/action', { tool: 'wincontainer_start_container', arguments: { id: 'demo-44c1' } }, DEMO_DEVICE_ID],
@@ -1244,6 +1600,8 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
     ['PUT', `/api/devices/${DEMO_DEVICE_ID}`, { displayName: 'Renamed' }, null],
     ['DELETE', `/api/devices/${DEMO_DEVICE_ID}`, undefined, null],
     ['POST', `/api/devices/${DEMO_DEVICE_ID}/test`, {}, null],
+    ['POST', '/api/gateway/startup-task', undefined, null],
+    ['POST', `/api/devices/${DEMO_DEVICE_ID}/update`, { releaseTag: 'latest' }, null],
   ];
   for (const [method, route, body, device] of mutations) {
     const response = await apiRequest(consoleServer.baseUrl, route, { method, body, device });
@@ -1319,6 +1677,9 @@ test('Fixture Mode diagnostics exposes the same documented device identity field
     'deviceKind',
     'isLocal',
     'connectionState',
+    'gatewayVersion',
+    'wincontainerVersion',
+    'wslcVersion',
   ];
   for (const field of documentedFields) {
     assert.ok(Object.hasOwn(live.json, field), `live diagnostics missing ${field}`);

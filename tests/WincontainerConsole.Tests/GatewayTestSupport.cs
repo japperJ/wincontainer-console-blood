@@ -317,6 +317,10 @@ internal sealed class StubCompanionServer : IAsyncDisposable
 
     public string WslcVersion { get; set; } = "1.2.3-test";
 
+    public string? AppVersion { get; set; } = "WinContainers WSLC";
+
+    public string? AgentVersion { get; set; } = ConsoleBuildInfo.Version;
+
     public int ContainersStatusCode { get; set; } = 200;
 
     public int ContainerCount { get; set; }
@@ -511,11 +515,17 @@ internal sealed class StubCompanionServer : IAsyncDisposable
         var path = request.Path.Split('?', 2)[0];
         if (request.Method == "GET" && path == "/agent/health")
         {
-            return (200, JsonSerializer.Serialize(new
+            var health = new Dictionary<string, object?>
             {
-                product = "Wincontainer Companion Agent",
-                protocolVersion = ProtocolVersion
-            }));
+                ["product"] = "Wincontainer Companion Agent",
+                ["protocolVersion"] = ProtocolVersion
+            };
+            if (AgentVersion is not null)
+            {
+                health["version"] = AgentVersion;
+            }
+
+            return (200, JsonSerializer.Serialize(health));
         }
 
         if (request.Method == "POST" && path == "/agent/pair")
@@ -559,13 +569,18 @@ internal sealed class StubCompanionServer : IAsyncDisposable
                     }));
                 }
 
-                return (200, JsonSerializer.Serialize(new
+                var apiHealth = new Dictionary<string, object?>
                 {
-                    ok = ApiHealthOk,
-                    wslcAvailable = true,
-                    wslcVersion = WslcVersion,
-                    appVersion = "WinContainers WSLC"
-                }));
+                    ["ok"] = ApiHealthOk,
+                    ["wslcAvailable"] = true,
+                    ["wslcVersion"] = WslcVersion
+                };
+                if (AppVersion is not null)
+                {
+                    apiHealth["appVersion"] = AppVersion;
+                }
+
+                return (200, JsonSerializer.Serialize(apiHealth));
             }
 
             if (path == "/api/containers")

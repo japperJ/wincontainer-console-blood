@@ -99,6 +99,27 @@ priv fn fixture_registry() -> http.Response {
     fixture_json(200, ob.finish())
 }
 
+priv fn fixture_device_update() -> http.Response {
+    let ob = fixture_object()
+    ob.push("deviceId", jstr(DEMO_DEVICE_ID))
+    ob.push("status", jstr("idle"))
+    ob.push("message", jstr("Fixture Mode does not run remote Agent updates."))
+    fixture_json(200, ob.finish())
+}
+
+priv fn fixture_startup_task() -> http.Response {
+    let ob = fixture_object()
+    ob.push("installed", jnull())
+    ob.push("state", jstr("unknown"))
+    ob.push("taskName", jstr("Wincontainer Console Gateway"))
+    ob.push("message", jstr("Fixture Mode does not inspect the local Gateway startup task."))
+    ob.push("executablePath", jnull())
+    ob.push("executableExists", jbool(false))
+    ob.push("runnerPath", jnull())
+    ob.push("runnerExists", jbool(false))
+    fixture_json(200, ob.finish())
+}
+
 priv fn fixture_health() -> http.Response {
     let ob = fixture_object()
     ob.push("ok", jbool(true))
@@ -109,6 +130,8 @@ priv fn fixture_snapshot() -> http.Response needs { std.sys.Clock } {
     let ob = fixture_object()
     ob.push("healthy", jbool(true))
     ob.push("version", jstr("wslc 2.9.4.0 (fixture)"))
+    ob.push("wincontainerVersion", jstr("WinContainers WSLC (fixture)"))
+    ob.push("wslcVersion", jstr("wslc 2.9.4.0 (fixture)"))
     ob.push("containers", std.json.Value.parse(FIXTURE_CONTAINERS) ?? .Null)
     ob.push("images", std.json.Value.parse(FIXTURE_IMAGES) ?? .Null)
     ob.push("networks", std.json.Value.parse(FIXTURE_NETWORKS) ?? .Null)
@@ -162,8 +185,20 @@ priv fn fixture_templates() -> http.Response needs { std.sys.Clock } {
     fixture_json(200, ob.finish())
 }
 
+priv fn fixture_template_detail(req: http.Request) -> http.Response {
+    let pairs = query_pairs(req)
+    let id = query_str(pairs, "id") ?? ""
+    if id.is_empty() {
+        return fixture_error(400, "fixture-invalid-request", "A template id is required")
+    }
+    fixture_not_found()
+}
+
 priv fn fixture_diagnostics() -> http.Response needs { std.sys.Clock } {
     let ob = fixture_object()
+    ob.push("gatewayVersion", jstr("0.0.0-fixture"))
+    ob.push("wincontainerVersion", jstr("WinContainers WSLC (fixture)"))
+    ob.push("wslcVersion", jstr("wslc 2.9.4.0 (fixture)"))
     ob.push("deviceId", jstr(DEMO_DEVICE_ID))
     ob.push("requestedDeviceId", jstr(DEMO_DEVICE_ID))
     ob.push("activeDeviceId", jstr(DEMO_DEVICE_ID))
@@ -272,6 +307,7 @@ fn fixture_read(rid: u32, req: http.Request) -> http.Response needs { std.sys.Cl
         return fixture_logs(id)
     }
     if rid == ROUTE_TEMPLATES { return fixture_templates() }
+    if rid == ROUTE_TEMPLATE_DETAIL { return fixture_template_detail(req) }
     if rid == ROUTE_DIAGNOSTICS { return fixture_diagnostics() }
     if rid == ROUTE_STACKS { return fixture_stacks() }
     if rid == ROUTE_CONTAINERS_LIST { return fixture_containers_list() }
@@ -304,6 +340,18 @@ pub fn handle_fixture(req: http.Request) -> http.Response needs { std.sys.Fs, st
         return fixture_registry()
     }
     if rid == ROUTE_DEVICES_ACTIVE || rid == ROUTE_DEVICE_ADD || rid == ROUTE_DEVICE_UPDATE || rid == ROUTE_DEVICE_DELETE || rid == ROUTE_DEVICE_TEST {
+        return fixture_read_only()
+    }
+    if rid == ROUTE_GATEWAY_STARTUP_TASK {
+        return fixture_startup_task()
+    }
+    if rid == ROUTE_GATEWAY_STARTUP_TASK_INSTALL {
+        return fixture_read_only()
+    }
+    if rid == ROUTE_DEVICE_AGENT_UPDATE_STATUS {
+        return fixture_device_update()
+    }
+    if rid == ROUTE_DEVICE_AGENT_UPDATE_START {
         return fixture_read_only()
     }
     match fixture_resolve_device(req.header(DEVICE_HEADER)) {

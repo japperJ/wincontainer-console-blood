@@ -52,7 +52,10 @@ public sealed class GatewayPairingTests
             var test = body.GetProperty("test");
             Assert.Equal(companion.DeviceId.ToString("D"), test.GetProperty("deviceId").GetString());
             Assert.Equal("ready", test.GetProperty("state").GetString());
-            Assert.Equal("1.2.3-test", test.GetProperty("wincontainerVersion").GetString());
+            Assert.Equal("WinContainers WSLC", test.GetProperty("wincontainerVersion").GetString());
+            Assert.Equal("1.2.3-test", test.GetProperty("wslcVersion").GetString());
+            Assert.Equal(ConsoleBuildInfo.Version, test.GetProperty("gatewayVersion").GetString());
+            Assert.Equal(ConsoleBuildInfo.Version, test.GetProperty("agentVersion").GetString());
             Assert.Equal(2, test.GetProperty("containerCount").GetInt32());
 
             var listing = await client.GetAsync("/api/devices");
@@ -216,6 +219,9 @@ public sealed class GatewayPairingTests
             var test = body.GetProperty("test");
             Assert.Equal("wincontainer-not-running", test.GetProperty("state").GetString());
             Assert.False(test.TryGetProperty("wincontainerVersion", out _));
+            Assert.False(test.TryGetProperty("wslcVersion", out _));
+            Assert.False(test.TryGetProperty("gatewayVersion", out _));
+            Assert.False(test.TryGetProperty("agentVersion", out _));
             Assert.False(test.TryGetProperty("containerCount", out _));
 
             var listing = await client.GetAsync("/api/devices");

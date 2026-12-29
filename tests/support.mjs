@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const consoleExe = path.join(repoRoot, 'console.exe');
+export const consoleExe = process.env.WINCONTAINER_CONSOLE_TEST_EXE || path.join(repoRoot, 'console.exe');
 
 export async function getFreePort() {
   const server = createServer();
@@ -18,11 +18,13 @@ export async function getFreePort() {
 }
 
 export function buildConsole() {
-  execFileSync('blood', ['build', 'wincontainer_console.main', '-o', 'console.exe'], {
-    cwd: repoRoot,
-    stdio: 'pipe',
-  });
-  if (!existsSync(consoleExe)) throw new Error('console.exe was not built');
+  if (!process.env.WINCONTAINER_CONSOLE_TEST_EXE) {
+    execFileSync('blood', ['build', 'wincontainer_console.main', '-o', 'console.exe'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+  }
+  if (!existsSync(consoleExe)) throw new Error(`${consoleExe} was not built`);
 }
 
 function cleanEnv(extra) {

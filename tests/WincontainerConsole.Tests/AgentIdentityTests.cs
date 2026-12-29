@@ -25,11 +25,13 @@ public sealed class AgentIdentityTests
 
             using var health = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             var properties = health.RootElement.EnumerateObject().ToList();
-            Assert.Equal(2, properties.Count);
+            Assert.Equal(3, properties.Count);
             Assert.Contains(properties, property => property.Name == "product");
             Assert.Contains(properties, property => property.Name == "protocolVersion");
+            Assert.Contains(properties, property => property.Name == "version");
             Assert.Equal("Wincontainer Companion Agent", health.RootElement.GetProperty("product").GetString());
             Assert.Equal("1", health.RootElement.GetProperty("protocolVersion").GetString());
+            Assert.Equal(ConsoleBuildInfo.Version, health.RootElement.GetProperty("version").GetString());
 
             var activeListeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
             Assert.Contains(new IPEndPoint(IPAddress.Any, port), activeListeners);

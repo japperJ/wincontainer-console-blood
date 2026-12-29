@@ -62,7 +62,7 @@ jobs:
 
       - name: Publish self-contained host executable
         shell: pwsh
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\publish-release.ps1
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\publish-release.ps1 -Version $env:RELEASE_TAG
 
       - name: Package release assets
         shell: pwsh
@@ -93,6 +93,10 @@ jobs:
             ```
 
             Verify downloads against `SHA256SUMS.txt`. `wincontainer-console-host.exe` is the standalone self-contained Host executable; it does not configure the agent task or firewall by itself.
+
+            ## Updating existing remote Agents
+
+            After a remote Agent has been installed from a release with remote self-update (older Agents need one manual upgrade using this setup package), later Companion Agent updates can be started from Wincontainer Console **Diagnostics → Remote Agent update**. The Gateway PC needs GitHub access to this private repository (`gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN`). This updates only the remote Companion Agent executable; update Gateway and Console manually as before, and Wincontainer/containers are untouched.
           files: publish/release/*
           draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}

@@ -151,6 +151,22 @@ try {
     $publishScript = Join-Path $repoRoot 'scripts\publish-release.ps1'
     Assert-Check (Test-Path -LiteralPath $publishScript -PathType Leaf) 'scripts/publish-release.ps1 exists'
     if (Test-Path -LiteralPath $publishScript -PathType Leaf) {
+        $publishDryDir = Join-Path $checkTemp 'publish-dry\win-x64'
+        $publishDryRun = Invoke-PowerShellScript -ScriptPath $publishScript -Arguments @('-OutputDirectory', $publishDryDir, '-Version', 'v1.2.3-rc.1', '-DryRun')
+        Assert-Check ($publishDryRun.ExitCode -eq 0) "publish-release.ps1 -Version -DryRun exits 0 (exit $($publishDryRun.ExitCode); stderr: $($publishDryRun.StdErr.Trim()))"
+        if ($publishDryRun.ExitCode -eq 0) {
+            $publishDryPlan = $null
+            try { $publishDryPlan = ConvertFrom-JsonOutput -Text $publishDryRun.StdOut -Context 'publish-release dry-run output' } catch { Assert-Check $false $_.Exception.Message }
+            if ($null -ne $publishDryPlan) {
+                Assert-Check ($publishDryPlan.dryRun -eq $true) 'publish-release dry-run reports dryRun=true'
+                Assert-Check ([string]$publishDryPlan.version -eq '1.2.3-rc.1') 'publish-release dry-run strips the leading v from -Version'
+                Assert-Check (@($publishDryPlan.publishArguments) -contains '-p:ConsoleBuildVersion=1.2.3-rc.1') 'publish-release embeds ConsoleBuildVersion from -Version'
+            }
+        }
+
+        $invalidVersion = Invoke-PowerShellScript -ScriptPath $publishScript -Arguments @('-OutputDirectory', $publishDryDir, '-Version', 'not-a-version', '-DryRun')
+        Assert-Check ($invalidVersion.ExitCode -ne 0) 'publish-release rejects an invalid -Version value'
+
         $publishDir = Join-Path $checkTemp 'publish\win-x64'
         $publish = Invoke-PowerShellScript -ScriptPath $publishScript -Arguments @('-OutputDirectory', $publishDir)
         Assert-Check ($publish.ExitCode -eq 0) "publish-release.ps1 exits 0 (exit $($publish.ExitCode); stderr: $($publish.StdErr.Trim()))"
@@ -209,6 +225,60 @@ try {
                         }
                     }
                     Assert-Check $gatewayReady 'published executable runs Gateway mode and serves the Local Device registry'
+                    if ($gatewayReady) {
+                        $gatewayVersionResponse = $null
+                        try {
+                            $gatewayVersionResponse = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:{0}/api/gateway/version" -f $gatewayPort) -TimeoutSec 2
+                        }
+                        catch {
+                            $gatewayVersionResponse = $null
+                        }
+                        Assert-Check ($null -ne $gatewayVersionResponse -and $gatewayVersionResponse.StatusCode -eq 200) 'published Gateway serves GET /api/gateway/version'
+                        if ($null -ne $gatewayVersionResponse -and $gatewayVersionResponse.StatusCode -eq 200) {
+                            $gatewayVersionJson = $null
+                            try { $gatewayVersionJson = ConvertFrom-JsonOutput -Text $gatewayVersionResponse.Content -Context 'published gateway /api/gateway/version output' } catch { Assert-Check $false $_.Exception.Message }
+                            if ($null -ne $gatewayVersionJson) {
+                                Assert-Check ([string]$gatewayVersionJson.product -eq 'Wincontainer Console') 'published Gateway version product is Wincontainer Console'
+                                Assert-Check ([string]$gatewayVersionJson.protocolVersion -eq '1') 'published Gateway version protocolVersion is 1'
+                                Assert-Check ([string]$gatewayVersionJson.version -eq '0.0.0-dev') 'published Gateway without -Version reports the development fallback version'
+                                Assert-Check (@($gatewayVersionJson.PSObject.Properties).Count -eq 3) 'published Gateway version response contains only product, version, and protocolVersion'
+                            }
+                        }
+                        $gatewayStartupTaskResponse = $null
+                        try {
+                            $gatewayStartupTaskResponse = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:{0}/api/gateway/startup-task" -f $gatewayPort) -TimeoutSec 5
+                        }
+                        catch {
+                            $gatewayStartupTaskResponse = $null
+                        }
+                        Assert-Check ($null -ne $gatewayStartupTaskResponse -and $gatewayStartupTaskResponse.StatusCode -eq 200) 'published Gateway serves read-only GET /api/gateway/startup-task'
+                        if ($null -ne $gatewayStartupTaskResponse -and $gatewayStartupTaskResponse.StatusCode -eq 200) {
+                            $gatewayStartupTaskJson = $null
+                            try { $gatewayStartupTaskJson = ConvertFrom-JsonOutput -Text $gatewayStartupTaskResponse.Content -Context 'published gateway /api/gateway/startup-task output' } catch { Assert-Check $false $_.Exception.Message }
+                            if ($null -ne $gatewayStartupTaskJson) {
+                                $startupTaskProperties = @($gatewayStartupTaskJson.PSObject.Properties.Name)
+                                $expectedStartupTaskProperties = @('installed', 'state', 'taskName', 'message', 'executablePath', 'executableExists', 'runnerPath', 'runnerExists')
+                                Assert-Check (@($expectedStartupTaskProperties | Where-Object { $startupTaskProperties -notcontains $_ }).Count -eq 0) 'published Gateway startup task status includes the full documented field set'
+                                Assert-Check ($startupTaskProperties.Count -eq $expectedStartupTaskProperties.Count) 'published Gateway startup task status contains only documented fields'
+                                Assert-Check ([string]$gatewayStartupTaskJson.taskName -eq 'Wincontainer Console Gateway') 'published Gateway startup task status reports the fixed task name'
+                                $startupTaskState = [string]$gatewayStartupTaskJson.state
+                                Assert-Check (@('installed', 'not-installed', 'unknown') -contains $startupTaskState) 'published Gateway startup task status reports a documented state'
+                                Assert-Check (-not [string]::IsNullOrWhiteSpace([string]$gatewayStartupTaskJson.message)) 'published Gateway startup task status includes a human-readable message'
+                                if ($startupTaskState -eq 'installed') {
+                                    Assert-Check ($gatewayStartupTaskJson.installed -eq $true) 'published Gateway startup task installed state reports installed=true'
+                                }
+                                elseif ($startupTaskState -eq 'not-installed') {
+                                    Assert-Check ($gatewayStartupTaskJson.installed -eq $false) 'published Gateway startup task not-installed state reports installed=false'
+                                }
+                                elseif ($startupTaskState -eq 'unknown') {
+                                    Assert-Check ($null -eq $gatewayStartupTaskJson.installed) 'published Gateway startup task unknown state reports installed=null'
+                                }
+                                Assert-Check ([System.IO.Path]::GetFileName([string]$gatewayStartupTaskJson.executablePath) -ieq 'wincontainer-console-host.exe') 'published Gateway startup task status resolves the running host executable path'
+                                Assert-Check (Test-PathEqual ([string]$gatewayStartupTaskJson.runnerPath) (Join-Path $gatewayState 'run-console-gateway.ps1')) 'published Gateway startup task status reports the state-directory runner path'
+                                Assert-Check ($gatewayStartupTaskJson.runnerExists -eq $false) 'published Gateway startup task status does not claim an unwritten runner exists'
+                            }
+                        }
+                    }
                 }
                 finally {
                     if ($gatewayStarted -and -not $gatewayProcess.HasExited) {
@@ -551,6 +621,7 @@ try {
         Assert-Check ($workflowText -match 'dotnet test WincontainerConsole\.slnx -c Release --no-build') 'release workflow runs .NET tests in Release'
         Assert-Check ($workflowText -match 'tests\\packaging-checks\.ps1') 'release workflow runs packaging checks'
         Assert-Check ($workflowText -match 'scripts\\publish-release\.ps1') 'release workflow publishes the self-contained host'
+        Assert-Check ($workflowText -match 'scripts\\publish-release\.ps1\s+-Version\s+\$env:RELEASE_TAG') 'release workflow passes the release tag to publish-release.ps1 as -Version'
         Assert-Check ($workflowText -match 'scripts\\package-release\.ps1') 'release workflow packages the release assets'
         Assert-Check ($workflowText -match 'softprops/action-gh-release@v2') 'release workflow publishes with softprops/action-gh-release@v2'
         Assert-Check ($workflowText -match 'tag_name:\s*\$\{\{\s*env\.RELEASE_TAG\s*\}\}') 'release workflow sets tag_name from the validated release tag'

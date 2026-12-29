@@ -33,12 +33,12 @@ internal sealed class GatewayProbeService
             return healthCall.Failure;
         }
 
-        if (!IsCompatibleHealth(healthCall.Body!))
+        var (compatible, agentVersion) = ParseAgentHealth(healthCall.Body!);
+        if (!compatible)
         {
             return Result(target.DeviceId, GatewayProtocol.StateIncompatibleCompanion);
         }
 
-        var wincontainerVersion = (string?)null;
         var apiHealthUri = GatewayAddress.BuildUri(target.Host, target.Port, "/api/health");
         var apiHealthCall = await SendProbeRequestAsync(
             client,
@@ -59,8 +59,6 @@ internal sealed class GatewayProbeService
             return Result(target.DeviceId, healthState);
         }
 
-        wincontainerVersion = health;
-
         var containersUri = GatewayAddress.BuildUri(target.Host, target.Port, "/api/containers");
         var containersCall = await SendProbeRequestAsync(
             client,
@@ -76,7 +74,14 @@ internal sealed class GatewayProbeService
         }
 
         var containerCount = TryParseContainerCount(containersCall.Body!);
-        return new DeviceTestResult(target.DeviceId, GatewayProtocol.StateReady, wincontainerVersion, containerCount);
+        return new DeviceTestResult(
+            target.DeviceId,
+            GatewayProtocol.StateReady,
+            health.WincontainerVersion,
+            containerCount,
+            health.WslcVersion,
+            ConsoleBuildInfo.Version,
+            agentVersion);
     }
 
     private static async Task<(string? Body, DeviceTestResult? Failure)> SendProbeRequestAsync(
@@ -138,21 +143,22 @@ internal sealed class GatewayProbeService
             : Result(deviceId, GatewayProtocol.StateDeviceOffline);
     }
 
-    private static bool IsCompatibleHealth(string body)
+    private static (bool Compatible, string? AgentVersion) ParseAgentHealth(string body)
     {
         try
         {
             var health = JsonSerializer.Deserialize<AgentHealth>(body, GatewayProtocol.JsonOptions);
-            return health is not null &&
+            var compatible = health is not null &&
                 string.Equals(health.ProtocolVersion, AgentProtocol.ProtocolVersion, StringComparison.Ordinal);
+            return (compatible, compatible ? NetUsefulVersion(health!.Version) : null);
         }
         catch (JsonException)
         {
-            return false;
+            return (false, null);
         }
     }
 
-    private static string? ParseApiHealth(string body, out string state)
+    private static ApiHealthInfo ParseApiHealth(string body, out string state)
     {
         state = GatewayProtocol.StateReady;
         try
@@ -161,23 +167,24 @@ internal sealed class GatewayProbeService
             if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
                 state = GatewayProtocol.StateWincontainerNotRunning;
-                return null;
+                return ApiHealthInfo.Empty;
             }
 
             var root = document.RootElement;
             if (root.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False)
             {
                 state = GatewayProtocol.StateWincontainerNotRunning;
-                return null;
+                return ApiHealthInfo.Empty;
             }
 
-            var version = GetUsefulVersion(root, "wslcVersion") ?? GetUsefulVersion(root, "version");
-            return version;
+            return new ApiHealthInfo(
+                GetUsefulVersion(root, "appVersion"),
+                GetUsefulVersion(root, "wslcVersion") ?? GetUsefulVersion(root, "version"));
         }
         catch (JsonException)
         {
             state = GatewayProtocol.StateWincontainerNotRunning;
-            return null;
+            return ApiHealthInfo.Empty;
         }
     }
 
@@ -188,7 +195,12 @@ internal sealed class GatewayProbeService
             return null;
         }
 
-        var text = value.GetString()?.Trim();
+        return NetUsefulVersion(value.GetString());
+    }
+
+    private static string? NetUsefulVersion(string? value)
+    {
+        var text = value?.Trim();
         if (string.IsNullOrEmpty(text) ||
             string.Equals(text, "unavailable", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(text, "not available", StringComparison.OrdinalIgnoreCase) ||
@@ -198,6 +210,11 @@ internal sealed class GatewayProbeService
         }
 
         return text;
+    }
+
+    private sealed record ApiHealthInfo(string? WincontainerVersion, string? WslcVersion)
+    {
+        public static ApiHealthInfo Empty { get; } = new(null, null);
     }
 
     internal static int? TryParseContainerCount(string body)
