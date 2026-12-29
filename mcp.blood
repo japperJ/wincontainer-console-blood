@@ -521,6 +521,29 @@ priv fn snapshot_object(healthy: bool, version: str, wincontainer_version: str, 
     with_cors(http.Response.json(200, ob.finish()))
 }
 
+priv fn rest_health_snapshot(device: DeviceContext) -> std.json.Value needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    match rest_get(device, "/api/health") {
+        .Some(found) => if found.status < 400 {
+            match rest_json(found) {
+                .Some(health) => health,
+                .None => empty_object(),
+            }
+        } else {
+            empty_object()
+        },
+        .None => empty_object(),
+    }
+}
+
+pub fn snapshot_wincontainer_version(mcp_health: std.json.Value, rest_health: std.json.Value) -> str {
+    let from_mcp = useful_version(field_str(mcp_health, "appVersion"))
+    if !from_mcp.is_empty() {
+        from_mcp
+    } else {
+        useful_version(field_str(rest_health, "appVersion"))
+    }
+}
+
 priv fn handle_live_snapshot(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client, std.sys.Clock } {
     let health_call = mcp_call_or_response(states, device, "wincontainer_health_check", empty_object())
     if health_call.response is .Some(response) { return response }
@@ -533,7 +556,13 @@ priv fn handle_live_snapshot(states: std.sync.Shared<std.sync.Mutex<Map<str, Mcp
         .Str { value } => value.clone(),
         _ => version_value.encode(),
     }
-    let wincontainer_version = useful_version(field_str(health, "appVersion"))
+    let mcp_wincontainer_version = useful_version(field_str(health, "appVersion"))
+    let fallback_health = if mcp_wincontainer_version.is_empty() {
+        rest_health_snapshot(device)
+    } else {
+        empty_object()
+    }
+    let wincontainer_version = snapshot_wincontainer_version(health, fallback_health)
     let health_wslc_version = useful_version(field_str(health, "wslcVersion"))
     let reported_wslc_version = match version_value {
         .Str { value } => useful_version(value),
