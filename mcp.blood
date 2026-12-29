@@ -10,22 +10,14 @@ priv struct McpPostResult {
     priv session: str,
 }
 
-priv fn mcp_endpoint() -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var("WINCONTAINER_MCP_URL") {
-        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
-        .None => .None,
-    }
+pub enum McpFailure {
+    Transport,
+    Http { status: u16, body: str },
+    Protocol { message: str },
 }
 
-priv fn mcp_token() -> str needs { std.sys.Env } {
-    std.sys.Env.var("WINCONTAINERS_SERVICE_TOKEN") ?? ""
-}
-
-priv fn forward_host_header() -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var("WINCONTAINER_HOST_HEADER") {
-        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
-        .None => .None,
-    }
+priv fn is_success_status(status: u16) -> bool {
+    status >= 200 && status < 300
 }
 
 priv fn mcp_tool_name(tool: str) -> str {
@@ -40,6 +32,7 @@ priv fn mcp_tool_name(tool: str) -> str {
 priv struct McpPostArgs {
     priv endpoint: str,
     priv token: str,
+    priv host_header: Option<str>,
     priv session: str,
     priv body: str,
 }
@@ -62,26 +55,67 @@ priv fn mcp_bearer(move req: http.ClientRequest, token: str) -> Option<http.Clie
     }
 }
 
-priv fn mcp_post(args: McpPostArgs) -> Option<McpPostResult> needs { http.Client, std.sys.Env } {
+priv fn mcp_post(args: McpPostArgs) -> Result<McpPostResult, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let req = http.ClientRequest.post(args.endpoint).with_json_body(args.body)
-    let req = mcp_header(move req, "Content-Type", "application/json")?
-    let req = mcp_header(move req, "Accept", "application/json, text/event-stream")?
-    let req = if args.session.is_empty() { req } else { mcp_header(move req, "Mcp-Session-Id", args.session)? }
-    let req = if args.token.is_empty() { req } else { mcp_bearer(move req, args.token)? }
-    let req = match forward_host_header() {
-        .Some(host) => mcp_header(move req, "Host", host)?,
+    let req = match mcp_header(move req, "Content-Type", "application/json") {
+        .Some(value) => value,
+        .None => return .Err(.Transport),
+    }
+    let req = match mcp_header(move req, "Accept", "application/json, text/event-stream") {
+        .Some(value) => value,
+        .None => return .Err(.Transport),
+    }
+    let req = if args.session.is_empty() { req } else {
+        match mcp_header(move req, "Mcp-Session-Id", args.session) {
+            .Some(value) => value,
+            .None => return .Err(.Transport),
+        }
+    }
+    let req = if args.token.is_empty() { req } else {
+        match mcp_bearer(move req, args.token) {
+            .Some(value) => value,
+            .None => return .Err(.Transport),
+        }
+    }
+    let use_raw = match args.host_header {
+        .Some(_) => true,
+        .None => false,
+    }
+    let req = match args.host_header {
+        .Some(host) => match mcp_header(move req, "Host", host) {
+            .Some(value) => value,
+            .None => return .Err(.Transport),
+        },
         .None => req,
     }
-    let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
-    if resp.status >= 300 { return .None }
+    if use_raw {
+        let raw = match raw_http_exchange(req) {
+            .Some(found) => found,
+            .None => return .Err(.Transport),
+        }
+        let new_session = raw_header_value(raw.headers, "mcp-session-id") ?? ""
+        if !is_success_status(raw.status) {
+            return .Err(.Http { status: raw.status, body: raw.body })
+        }
+        return .Ok(McpPostResult { body: raw.body, session: new_session })
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err(.Transport),
+    }
+    let status = resp.status
     let new_session = resp.header("Mcp-Session-Id") ?? ""
-    let text = try { resp.text()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
-    .Some(McpPostResult { body: text, session: new_session })
+    let text = try { resp.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err(.Transport),
+    }
+    if !is_success_status(status) {
+        return .Err(.Http { status, body: text })
+    }
+    .Ok(McpPostResult { body: text, session: new_session })
 }
 
-priv fn mcp_initialize(endpoint: str, token: str) -> Option<McpPostResult> needs { http.Client, std.sys.Env } {
+priv fn mcp_initialize(endpoint: str, token: str, host_header: Option<str>) -> Result<McpPostResult, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"wincontainer-console","version":"0.1.0"}}}"#
-    mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), session: "", body: payload })
+    mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), host_header: host_header.clone(), session: "", body: payload })
 }
 
 priv fn parse_sse_payload(text: str) -> Option<std.json.Value> {
@@ -93,16 +127,31 @@ priv fn parse_sse_payload(text: str) -> Option<std.json.Value> {
             if !parsed.is_null() { return .Some(parsed) }
         }
     }
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") {
+        let parsed = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => .Null }
+        if !parsed.is_null() { return .Some(parsed) }
+    }
     .None
 }
 
-priv fn mcp_result_text(envelope: std.json.Value) -> Option<str> {
-    if envelope.get_view("error") is .Some(_) { return .None }
+priv fn mcp_result_text(envelope: std.json.Value) -> Result<str, McpFailure> {
+    if envelope.get_view("error") is .Some(_) {
+        let error = envelope.get("error") ?? .Null
+        let message = field_str(error, "message")
+        if message.is_empty() {
+            return .Err(.Protocol { message: "Wincontainer MCP returned an error" })
+        }
+        return .Err(.Protocol { message })
+    }
     let result = envelope.get("result") ?? .Null
     let content = result.get("content") ?? .Null
     let first = content.at(0) ?? .Null
     let text = first.get("text") ?? .Null
-    text.as_str()
+    match text.as_str() {
+        .Some(value) => .Ok(value),
+        .None => .Err(.Protocol { message: "Wincontainer MCP returned an invalid result" }),
+    }
 }
 
 priv fn decode_tool_text(text: str) -> std.json.Value {
@@ -110,7 +159,7 @@ priv fn decode_tool_text(text: str) -> std.json.Value {
     parsed
 }
 
-priv fn mcp_tools_call(endpoint: str, token: str, session: str, id: u64, tool: str, args: std.json.Value) -> Option<std.json.Value> needs { http.Client, std.sys.Env } {
+priv fn mcp_tools_call(endpoint: str, token: str, host_header: Option<str>, session: str, id: u64, tool: str, args: std.json.Value) -> Result<std.json.Value, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let params: std.json.ObjectBuilder = std.json.object()
     params.push("name", jstr(mcp_tool_name(tool)))
     params.push("arguments", args)
@@ -119,51 +168,113 @@ priv fn mcp_tools_call(endpoint: str, token: str, session: str, id: u64, tool: s
     req.push("id", std.json.Value.from_u64(id))
     req.push("method", jstr("tools/call"))
     req.push("params", params.finish())
-    let posted = mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), session: session.clone(), body: req.finish().encode() })?
-    let envelope = parse_sse_payload(posted.body)?
-    let text = mcp_result_text(envelope)?
-    .Some(decode_tool_text(text))
+    let posted = match mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), host_header: host_header.clone(), session: session.clone(), body: req.finish().encode() }) {
+        .Ok(value) => value,
+        .Err(failure) => return .Err(failure),
+    }
+    let envelope = match parse_sse_payload(posted.body) {
+        .Some(value) => value,
+        .None => return .Err(.Protocol { message: "Wincontainer MCP returned an invalid response" }),
+    }
+    let text = match mcp_result_text(envelope) {
+        .Ok(value) => value,
+        .Err(failure) => return .Err(failure),
+    }
+    .Ok(decode_tool_text(text))
 }
 
-// Calls one Wincontainer MCP tool, keeping the MCP session in the shared server state.
-priv fn mcp_call(state: std.sync.Shared<std.sync.Mutex<McpState>>, tool: str, args: std.json.Value) -> Option<std.json.Value> needs { http.Client, std.sys.Env } {
-    let endpoint = match mcp_endpoint() {
-        .Some(value) => value,
-        .None => return .None,
+// Calls one Wincontainer MCP tool, lazily initializing and reusing the session for that device.
+priv fn mcp_call(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, tool: str, args: std.json.Value) -> Result<std.json.Value, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let endpoint = match device.mcp_endpoint {
+        .Some(value) => value.clone(),
+        .None => return .Err(.Transport),
     }
-    let token = mcp_token()
-    std.sync.Shared.with_mutex<McpState, Option<std.json.Value>>(state, |mut st: McpState| -> Option<std.json.Value> {
-        let have_session: bool = if st.session.is_empty() {
-            match mcp_initialize(endpoint, token) {
-                .Some(resp) => {
+    let token = device.token.clone()
+    let host_header = device.host_header
+    let device_id = device.id.clone()
+    std.sync.Shared.with_mutex<Map<str, McpState>, Result<std.json.Value, McpFailure>>(states, |mut map: Map<str, McpState>| -> Result<std.json.Value, McpFailure> {
+        let st = match map.remove(device_id.clone()) {
+            .Some(existing) => existing,
+            .None => McpState { session: "", next_id: 0 },
+        }
+        let init_failure: Option<McpFailure> = if st.session.is_empty() {
+            match mcp_initialize(endpoint, token, host_header) {
+                .Ok(resp) => {
                     if resp.session.is_empty() {
-                        false
+                        .Some(.Protocol { message: "Wincontainer MCP did not establish a session" })
                     } else {
                         st.session = resp.session
-                        true
+                        st.next_id = 1
+                        .None
                     }
                 },
-                .None => false,
+                .Err(failure) => .Some(failure),
             }
         } else {
-            true
-        }
-        if have_session {
-            st.next_id += 1
-            mcp_tools_call(endpoint, token, st.session, st.next_id, tool, args)
-        } else {
             .None
+        }
+        match init_failure {
+            .Some(failure) => .Err(failure),
+            .None => {
+                st.next_id += 1
+                let call_id = st.next_id
+                let result = mcp_tools_call(endpoint, token, host_header, st.session, call_id, tool, args)
+                map.insert(device_id, st)
+                result
+            },
         }
     })
 }
 
+pub fn mcp_evict(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device_id: str) {
+    let _ = std.sync.Shared.with_mutex<Map<str, McpState>, Option<McpState>>(states, |mut map: Map<str, McpState>| -> Option<McpState> {
+        map.remove(device_id.clone())
+    })
+}
+
+pub fn mcp_failure_response(device: DeviceContext, failure: McpFailure) -> http.Response {
+    match failure {
+        .Transport => upstream_unavailable(device),
+        .Http { status, body } => structured_upstream_response(status, body, "Wincontainer API returned HTTP ${status}"),
+        .Protocol { .. } => wincontainer_unavailable(),
+    }
+}
+
+pub struct McpCallOutcome {
+    pub response: Option<http.Response>,
+    pub value: std.json.Value,
+}
+
+priv fn outcome_from_result(result: Result<std.json.Value, McpFailure>, device: DeviceContext) -> McpCallOutcome {
+    match result {
+        .Ok(value) => McpCallOutcome { response: .None, value: value.clone() },
+        .Err(failure) => McpCallOutcome { response: .Some(mcp_failure_response(device, failure)), value: .Null },
+    }
+}
+
+pub fn mcp_call_or_response(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, tool: str, args: std.json.Value) -> McpCallOutcome needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    outcome_from_result(mcp_call(states, device, tool, args), device)
+}
+
+pub fn mcp_call_array_or_response(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, tool: str, args: std.json.Value) -> McpCallOutcome needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    outcome_from_result(mcp_call_array(states, device, tool, args), device)
+}
+
 // Converts the MCP text result into an array, including wslc's newline-delimited JSON rows.
-priv fn mcp_call_array(state: std.sync.Shared<std.sync.Mutex<McpState>>, tool: str, args: std.json.Value) -> Option<std.json.Value> needs { http.Client, std.sys.Env } {
-    let value = mcp_call(state, tool, args)?
-    if value is .List { return .Some(value) }
+priv fn mcp_call_array(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, tool: str, args: std.json.Value) -> Result<std.json.Value, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let value = match mcp_call(states, device, tool, args) {
+        .Ok(found) => found,
+        .Err(failure) => return .Err(failure),
+    }
+    if value is .List { return .Ok(value) }
+    if value is .Object {
+        let single: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        single.push(value)
+        return .Ok(std.json.Value.List { items: single })
+    }
     let text = match value {
         .Str { value } => value,
-        _ => return .None,
+        _ => return .Err(.Protocol { message: "Wincontainer MCP returned an invalid tool result" }),
     }
     let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for line in text.lines() {
@@ -172,7 +283,7 @@ priv fn mcp_call_array(state: std.sync.Shared<std.sync.Mutex<McpState>>, tool: s
         let parsed = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => .Null }
         if !parsed.is_null() { items.push(parsed) }
     }
-    .Some(std.json.Value.List { items })
+    .Ok(std.json.Value.List { items })
 }
 
 priv fn empty_object() -> std.json.Value {
@@ -211,7 +322,7 @@ priv fn value_text(v: std.json.Value) -> str {
     }
 }
 
-priv fn handle_live_inspect(state: std.sync.Shared<std.sync.Mutex<McpState>>, kind: str, id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_live_inspect(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, kind: str, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let tool: str = if kind == "container" {
         "wincontainer_inspect_container"
     } else if kind == "image" {
@@ -219,24 +330,28 @@ priv fn handle_live_inspect(state: std.sync.Shared<std.sync.Mutex<McpState>>, ki
     } else if kind == "volume" {
         "wincontainer_inspect_volume"
     } else {
-        return with_cors(json_error(400, "tool unknown inspection type is not supported by the configured adapter"))
+        return with_cors(json_error(400, "Unsupported inspection type"))
     }
-    let value = mcp_call(state, tool, args_id(id)) ?? .Null
-    if value.is_null() { return with_cors(json_error(502, "Unable to inspect ${kind}")) }
+    let call = mcp_call_or_response(states, device, tool, args_id(id))
+    if call.response is .Some(response) { return response }
+    let value = call.value
+    if value.is_null() { return upstream_unavailable(device) }
     with_cors(http.Response.json(200, value))
 }
 
-priv fn handle_live_logs(state: std.sync.Shared<std.sync.Mutex<McpState>>, id: str, tail: u64) -> http.Response needs { http.Client, std.sys.Env } {
-    let value = mcp_call(state, "wincontainer_get_container_logs", args_id_tail(id, tail)) ?? .Null
-    if value.is_null() { return with_cors(json_error(502, "Unable to read container logs")) }
+priv fn handle_live_logs(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, id: str, tail: u64) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let call = mcp_call_or_response(states, device, "wincontainer_get_container_logs", args_id_tail(id, tail))
+    if call.response is .Some(response) { return response }
+    let value = call.value
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("logs", jstr(value_text(value)))
     with_cors(http.Response.json(200, ob.finish()))
 }
 
-priv fn handle_live_exec(state: std.sync.Shared<std.sync.Mutex<McpState>>, id: str, command: str) -> http.Response needs { http.Client, std.sys.Env } {
-    let value = mcp_call(state, "wincontainer_exec_command", args_exec(id, command)) ?? .Null
-    if value.is_null() { return with_cors(json_error(502, "Unable to execute command")) }
+priv fn handle_live_exec(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, id: str, command: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let call = mcp_call_or_response(states, device, "wincontainer_exec_command", args_exec(id, command))
+    if call.response is .Some(response) { return response }
+    let value = call.value
     if value is .Str {
         let text = value_text(value)
         let ob: std.json.ObjectBuilder = std.json.object()
@@ -247,9 +362,10 @@ priv fn handle_live_exec(state: std.sync.Shared<std.sync.Mutex<McpState>>, id: s
     with_cors(http.Response.json(200, value))
 }
 
-priv fn handle_live_action(state: std.sync.Shared<std.sync.Mutex<McpState>>, tool: str, args: std.json.Value) -> http.Response needs { http.Client, std.sys.Env } {
-    let value = mcp_call(state, tool, args) ?? .Null
-    if value.is_null() { return with_cors(json_error(502, "Operation failed")) }
+priv fn handle_live_action(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, tool: str, args: std.json.Value) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let call = mcp_call_or_response(states, device, tool, args)
+    if call.response is .Some(response) { return response }
+    let value = call.value
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("tool", jstr(tool))
     ob.push("ok", jbool(true))
@@ -378,18 +494,7 @@ priv fn normalize_volumes(raw: std.json.Value) -> std.json.Value {
     std.json.Value.List { items: out }
 }
 
-priv fn handle_live_snapshot(state: std.sync.Shared<std.sync.Mutex<McpState>>) -> http.Response needs { http.Client, std.sys.Env, std.sys.Clock } {
-    let health = mcp_call(state, "wincontainer_health_check", empty_object()) ?? .Null
-    let healthy = (health.get("ok") ?? .Null).as_bool() ?? false
-    let version_value = mcp_call(state, "wincontainer_get_version", empty_object()) ?? .Null
-    let version = match version_value {
-        .Str { value } => value,
-        _ => version_value.encode(),
-    }
-    let containers = normalize_containers(mcp_call_array(state, "wincontainer_list_containers", empty_object()) ?? empty_list())
-    let images = normalize_images(mcp_call_array(state, "wincontainer_list_images", empty_object()) ?? empty_list())
-    let networks = normalize_networks(mcp_call_array(state, "wincontainer_list_networks", empty_object()) ?? empty_list())
-    let volumes = normalize_volumes(mcp_call_array(state, "wincontainer_list_volumes", empty_object()) ?? empty_list())
+priv fn snapshot_object(healthy: bool, version: str, containers: std.json.Value, images: std.json.Value, networks: std.json.Value, volumes: std.json.Value, adapter: str) -> http.Response needs { std.sys.Clock } {
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("healthy", jbool(healthy))
     ob.push("version", jstr(version))
@@ -397,7 +502,349 @@ priv fn handle_live_snapshot(state: std.sync.Shared<std.sync.Mutex<McpState>>) -
     ob.push("images", images)
     ob.push("networks", networks)
     ob.push("volumes", volumes)
-    ob.push("adapter", jstr("mcp relay"))
+    ob.push("adapter", jstr(adapter))
     ob.push("lastActivity", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn handle_live_snapshot(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client, std.sys.Clock } {
+    let health_call = mcp_call_or_response(states, device, "wincontainer_health_check", empty_object())
+    if health_call.response is .Some(response) { return response }
+    let health = health_call.value
+    let healthy = (health.get("ok") ?? .Null).as_bool() ?? false
+    let version_call = mcp_call_or_response(states, device, "wincontainer_get_version", empty_object())
+    if version_call.response is .Some(response) { return response }
+    let version_value = version_call.value
+    let version = match version_value {
+        .Str { value } => value,
+        _ => version_value.encode(),
+    }
+    let containers_call = mcp_call_array_or_response(states, device, "wincontainer_list_containers", empty_object())
+    if containers_call.response is .Some(response) { return response }
+    let containers_raw = containers_call.value
+    let images_call = mcp_call_array_or_response(states, device, "wincontainer_list_images", empty_object())
+    if images_call.response is .Some(response) { return response }
+    let images_raw = images_call.value
+    let networks_call = mcp_call_array_or_response(states, device, "wincontainer_list_networks", empty_object())
+    if networks_call.response is .Some(response) { return response }
+    let networks_raw = networks_call.value
+    let volumes_call = mcp_call_array_or_response(states, device, "wincontainer_list_volumes", empty_object())
+    if volumes_call.response is .Some(response) { return response }
+    let volumes_raw = volumes_call.value
+    snapshot_object(healthy, version, normalize_containers(containers_raw), normalize_images(images_raw), normalize_networks(networks_raw), normalize_volumes(volumes_raw), "mcp relay")
+}
+
+priv fn rest_rows_field(device: DeviceContext, path: str) -> Result<std.json.Value, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let response = match rest_get(device, path) {
+        .Some(found) => found,
+        .None => return .Err(.Transport),
+    }
+    if response.status >= 400 {
+        return .Err(.Http { status: response.status, body: response.body.clone() })
+    }
+    let parsed = match rest_json(response) {
+        .Some(found) => found,
+        .None => return .Err(.Protocol { message: "Wincontainer returned an invalid response" }),
+    }
+    if parsed is .List { return .Ok(parsed) }
+    let output = field_str(parsed, "output")
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if output.is_empty() && !parsed.is_null() {
+        items.push(parsed)
+    } else {
+        for line in output.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let row = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => .Null }
+            if !row.is_null() { items.push(row) }
+        }
+    }
+    .Ok(std.json.Value.List { items })
+}
+
+pub fn rest_rows_or_response(device: DeviceContext, path: str) -> McpCallOutcome needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    outcome_from_result(rest_rows_field(device, path), device)
+}
+
+priv fn handle_rest_snapshot(device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client, std.sys.Clock } {
+    let health_response = match rest_get(device, "/api/health") {
+        .Some(found) => found,
+        .None => return upstream_unavailable(device),
+    }
+    if health_response.status >= 400 {
+        return structured_upstream_response(health_response.status, health_response.body, "Wincontainer API returned HTTP ${health_response.status}")
+    }
+    let health = match rest_json(health_response) {
+        .Some(found) => found,
+        .None => return wincontainer_unavailable(),
+    }
+    let healthy = match field_value(health, "ok") {
+        .Bool { value } => value,
+        _ => true,
+    }
+    let version_text = match rest_get(device, "/api/runtime/version") {
+        .Some(found) => if found.status < 400 {
+            match rest_json(found) {
+                .Some(v) => field_str_alts(v, "version", "wslcVersion"),
+                .None => "",
+            }
+        } else {
+            ""
+        },
+        .None => "",
+    }
+    let version = if version_text.is_empty() {
+        match rest_get(device, "/api/version") {
+            .Some(found) => if found.status < 400 {
+                match rest_json(found) {
+                    .Some(v) => field_str_alts(v, "version", "wslcVersion"),
+                    .None => "",
+                }
+            } else {
+                ""
+            },
+            .None => "",
+        }
+    } else {
+        version_text
+    }
+    let containers_call = rest_rows_or_response(device, "/api/containers")
+    if containers_call.response is .Some(response) { return response }
+    let containers_raw = containers_call.value
+    let images_call = rest_rows_or_response(device, "/api/images")
+    if images_call.response is .Some(response) { return response }
+    let images_raw = images_call.value
+    let networks_raw = match rest_rows_field(device, "/api/networks") {
+        .Ok(found) => found,
+        .Err(_) => empty_list(),
+    }
+    let volumes_raw = match rest_rows_field(device, "/api/volumes") {
+        .Ok(found) => found,
+        .Err(_) => empty_list(),
+    }
+    snapshot_object(healthy, version, normalize_containers(containers_raw), normalize_images(images_raw), normalize_networks(networks_raw), normalize_volumes(volumes_raw), "rest")
+}
+
+pub fn handle_device_snapshot(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client, std.sys.Clock } {
+    if device.mcp_endpoint is .Some {
+        handle_live_snapshot(states, device)
+    } else {
+        handle_rest_snapshot(device)
+    }
+}
+
+priv fn template_string_list(input: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match input {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                match item {
+                    .Str { value } => out.push(jstr(value)),
+                    _ => out.push(jstr(item.encode())),
+                }
+            }
+        },
+        _ => (),
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn template_service_object(service: std.json.Value) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    let name = field_str_alts(service, "containerName", "name")
+    let image = field_str(service, "image")
+    ob.push("name", jstr(name))
+    ob.push("containerName", jstr(if name.is_empty() { image.clone() } else { name }))
+    ob.push("image", jstr(image))
+    ob.push("ports", template_string_list(field_value(service, "ports")))
+    ob.push("volumes", template_string_list(field_value(service, "volumes")))
+    ob.push("env", template_string_list(field_value(service, "env")))
+    ob.finish()
+}
+
+priv fn template_object(tpl: std.json.Value) -> std.json.Value {
+    let services_value = field_value(tpl, "services")
+    let services: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let first_image = ""
+    match services_value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let svc = template_service_object(items.get(i))
+                if first_image.is_empty() { first_image = field_str(svc, "image") }
+                services.push(svc)
+            }
+        },
+        _ => (),
+    }
+    let services_list = std.json.Value.List { items: services }
+    let image = first_image
+    let name = field_str(tpl, "name")
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", jstr(field_str(tpl, "id")))
+    ob.push("name", jstr(name))
+    ob.push("description", jstr(field_str(tpl, "description")))
+    ob.push("category", jstr(field_str(tpl, "category")))
+    ob.push("image", jstr(if image.is_empty() { name } else { image }))
+    ob.push("website", jstr(field_str(tpl, "website")))
+    let metadata = field_value(tpl, "metadata")
+    if metadata is .Object { ob.push("metadata", metadata) }
+    ob.push("services", services_list)
+    ob.finish()
+}
+
+pub fn handle_live_templates(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client, std.sys.Clock } {
+    if device.mcp_endpoint is .None { return upstream_unavailable(device) }
+    let search_call = mcp_call_or_response(states, device, "wincontainer_search_templates", empty_object())
+    if search_call.response is .Some(response) { return response }
+    let root = search_call.value
+    let raw_templates = match root {
+        .List { .. } => root,
+        _ => field_value(root, "templates"),
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match raw_templates {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(template_object(items.get(i)))
+            }
+        },
+        _ => (),
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("templates", std.json.Value.List { items: out })
+    ob.push("source", jstr("mcp"))
+    ob.push("fetchedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+priv fn rest_probe_value(response: Option<RestResponse>) -> std.json.Value {
+    match response {
+        .Some(found) => if found.status < 400 { rest_json(found) ?? .Null } else { .Null },
+        .None => .Null,
+    }
+}
+
+priv fn rest_probe_status(response: Option<RestResponse>) -> i64 {
+    match response {
+        .Some(found) => found.status.to_i64(),
+        .None => 0,
+    }
+}
+
+priv fn rest_probe_state(response: Option<RestResponse>) -> str {
+    match response {
+        .None => "",
+        .Some(found) => {
+            let status = found.status
+            if status < 400 { return "" }
+            let parsed = rest_json(found) ?? .Null
+            let code = field_str(parsed, "code")
+            if !code.is_empty() {
+                code
+            } else if status >= 500 {
+                "wincontainer-not-running"
+            } else {
+                "unavailable"
+            }
+        },
+    }
+}
+
+priv fn rest_probe_ok(response: Option<RestResponse>) -> bool {
+    match response {
+        .Some(found) => found.status < 400 && !(rest_json(found) ?? .Null).is_null(),
+        .None => false,
+    }
+}
+
+priv fn registry_device_name(registry: std.json.Value, device_id: str) -> str {
+    let devices = registry.get("devices") ?? .Null
+    match devices {
+        .List { items } => {
+            for i in 0..items.len() {
+                let entry = items.get(i)
+                if field_str(entry, "id") == device_id {
+                    return field_str(entry, "displayName")
+                }
+            }
+        },
+        _ => (),
+    }
+    ""
+}
+
+pub fn handle_diagnostics(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, known_remote_devices: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device: DeviceContext) -> http.Response needs { std.sys.Env, std.sys.Net, std.sys.Dns,  http.Client, std.sys.Clock } {
+    let health_response = rest_get(device, "/api/health")
+    let info_response = rest_get(device, "/api/info")
+    let version_response = rest_get(device, "/api/runtime/version")
+    if health_response is .None && info_response is .None && version_response is .None {
+        if !device.is_local {
+            return gateway_unavailable()
+        }
+    }
+    let health = rest_probe_value(health_response)
+    let info = rest_probe_value(info_response)
+    let version = rest_probe_value(version_response)
+    let rest_status: std.json.ObjectBuilder = std.json.object()
+    rest_status.push("health", jint(rest_probe_status(health_response)))
+    rest_status.push("info", jint(rest_probe_status(info_response)))
+    rest_status.push("version", jint(rest_probe_status(version_response)))
+    let rest: std.json.ObjectBuilder = std.json.object()
+    rest.push("health", health)
+    rest.push("info", info)
+    rest.push("version", version)
+    rest.push("status", rest_status.finish())
+    let health_state = rest_probe_state(health_response)
+    let info_state = rest_probe_state(info_response)
+    let version_state = rest_probe_state(version_response)
+    let connection_state = if !health_state.is_empty() {
+        health_state
+    } else if !info_state.is_empty() {
+        info_state
+    } else if !version_state.is_empty() {
+        version_state
+    } else if rest_probe_ok(health_response) || rest_probe_ok(info_response) || rest_probe_ok(version_response) {
+        "ready"
+    } else if device.is_local {
+        "wincontainer-not-running"
+    } else {
+        "console-gateway-unavailable"
+    }
+    let display_name = device.display_name.clone()
+    let active_device_id = if device.is_local { LOCAL_DEVICE_ID.clone() } else { device.id.clone() }
+    if !device.is_local {
+        match gateway_registry() {
+            .Some(registry) => {
+                let found = registry_device_name(registry, device.id)
+                if !found.is_empty() { display_name = found }
+                let active = field_str(registry, "activeDeviceId")
+                if !active.is_empty() { active_device_id = active }
+                known_remote_devices_refresh(known_remote_devices, registry)
+            },
+            .None => (),
+        }
+    }
+    let has_mcp = device.mcp_endpoint is .Some
+    let mcp_endpoint = match device.mcp_endpoint {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    let tool_count: i64 = if has_mcp { supported_tool_count() } else { 0 }
+    let adapter = if has_mcp { "mcp relay" } else { "rest" }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("deviceId", jstr(device.id))
+    ob.push("requestedDeviceId", jstr(device.id))
+    ob.push("activeDeviceId", jstr(active_device_id))
+    ob.push("deviceName", jstr(display_name))
+    ob.push("deviceKind", jstr(if device.is_local { "local" } else { "remote" }))
+    ob.push("isLocal", jbool(device.is_local))
+    ob.push("connectionState", jstr(connection_state))
+    ob.push("adapter", jstr(adapter))
+    ob.push("mcpEndpoint", jstr(mcp_endpoint))
+    ob.push("restBaseUrl", jstr(device.rest_base_url))
+    ob.push("toolCount", jint(tool_count))
+    ob.push("rest", rest.finish())
+    ob.push("checkedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
     with_cors(http.Response.json(200, ob.finish()))
 }

@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/WincontainerConsole.Core/WincontainerConsole.Core.csproj" />
+  <Project Path="src/WincontainerConsole.App/WincontainerConsole.App.csproj" />
+  <Project Path="tests/WincontainerConsole.Tests/WincontainerConsole.Tests.csproj" />
+</Solution>

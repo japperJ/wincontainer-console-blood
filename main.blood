@@ -43,13 +43,27 @@ priv const ROUTE_IMAGES_RECREATE: u32 = 39
 priv const ROUTE_FS_DIRS: u32 = 40
 priv const ROUTE_IMAGES_JS: u32 = 41
 priv const ROUTE_IMAGES_CSS: u32 = 42
-
-priv const FIXTURE_CONTAINERS: str = r#"[{"Id":"demo-7f3a","Name":"wincontainer-console","Image":"nginx:latest","State":2,"Status":"Up 3 hours","Ports":"127.0.0.1:8096->80/tcp","Labels":"","CreatedAt":"2026-12-27 10:00:00 +0000 UTC","Command":""},{"Id":"demo-44c1","Name":"worker-preview","Image":"alpine:latest","State":3,"Status":"Exited (0) 2 hours ago","Ports":"","Labels":"","CreatedAt":"2026-12-27 09:00:00 +0000 UTC","Command":""}]"#
-priv const FIXTURE_IMAGES: str = r#"[{"Id":"sha256:nginx","Repository":"nginx","Tag":"latest","Size":161344530,"CreatedAt":1766740000},{"Id":"sha256:alpine","Repository":"alpine","Tag":"latest","Size":7800000,"CreatedAt":1766650000}]"#
-priv const FIXTURE_NETWORKS: str = r#"[{"Id":"net-bridge","Name":"bridge","Driver":"bridge"},{"Id":"net-dev","Name":"devnet","Driver":"bridge"}]"#
-priv const FIXTURE_VOLUMES: str = r#"[{"Name":"console-data","Driver":"guest"},{"Name":"cache-volume","Driver":"guest"}]"#
+priv const ROUTE_DEVICES: u32 = 43
+priv const ROUTE_DEVICES_ACTIVE: u32 = 44
+priv const ROUTE_DEVICE_ADD: u32 = 45
+priv const ROUTE_DEVICE_UPDATE: u32 = 46
+priv const ROUTE_DEVICE_DELETE: u32 = 47
+priv const ROUTE_DEVICE_TEST: u32 = 48
 
 priv const SUPPORTED_TOOLS: str = "|wincontainer_health_check|wincontainer_get_version|wincontainer_list_containers|wincontainer_list_images|wincontainer_list_networks|wincontainer_list_volumes|wincontainer_inspect_container|wincontainer_inspect_image|wincontainer_inspect_volume|wincontainer_get_container_logs|wincontainer_exec_command|wincontainer_pull_image|wincontainer_load_image|wincontainer_remove_image|wincontainer_create_network|wincontainer_remove_network|wincontainer_create_volume|wincontainer_remove_volume|wincontainer_run_container|wincontainer_start_container|wincontainer_stop_container|wincontainer_restart_container|wincontainer_remove_container|wincontainer_rename_container|wincontainer_start_image_upload|wincontainer_upload_image_chunk|wincontainer_finish_image_upload|wincontainer_redeploy_web_only|"
+pub const CORS_ALLOW_ORIGIN: str = "*"
+pub const CORS_ALLOW_HEADERS: str = "Content-Type, X-Wincontainer-Device"
+pub const CORS_ALLOW_METHODS: str = "GET, POST, PUT, DELETE, OPTIONS"
+
+pub fn supported_tool_count() -> i64 {
+    let count: i64 = 0
+    for part in SUPPORTED_TOOLS.split("|") {
+        if !part.is_empty() {
+            count += 1
+        }
+    }
+    count
+}
 
 priv fn jstr(value: str) -> std.json.Value { std.json.Value.Str { value: value.clone() } }
 priv fn jbool(value: bool) -> std.json.Value { std.json.Value.Bool { value } }
@@ -62,11 +76,307 @@ priv fn json_error(status: u16, message: str) -> http.Response {
     http.Response.json(status, ob.finish())
 }
 
-priv fn with_cors(move res: http.Response) -> http.Response {
+pub fn json_error_code(status: u16, code: str, message: str) -> http.Response {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("error", jstr(message))
+    ob.push("code", jstr(code))
+    http.Response.json(status, ob.finish())
+}
+
+pub fn with_cors(move res: http.Response) -> http.Response {
     res
-        .with_added_header("Access-Control-Allow-Origin", "*")
-        .with_added_header("Access-Control-Allow-Headers", "Content-Type")
-        .with_added_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        .with_added_header("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN)
+        .with_added_header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+        .with_added_header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
+}
+
+priv fn cors_config() -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: [CORS_ALLOW_ORIGIN],
+        allow_methods: CORS_ALLOW_METHODS,
+        allow_headers: CORS_ALLOW_HEADERS,
+    }
+}
+
+priv fn is_device_independent(rid: u32) -> bool {
+    rid == ROUTE_HEALTHZ
+    || rid == ROUTE_INDEX
+    || rid == ROUTE_INDEX_HTML
+    || rid == ROUTE_CSS
+    || rid == ROUTE_WORKSPACE_CSS
+    || rid == ROUTE_JS
+    || rid == ROUTE_STACKS_JS
+    || rid == ROUTE_STACKS_CSS
+    || rid == ROUTE_CONTAINERS_JS
+    || rid == ROUTE_CONTAINERS_CSS
+    || rid == ROUTE_IMAGES_JS
+    || rid == ROUTE_IMAGES_CSS
+    || rid == ROUTE_DEVICES
+    || rid == ROUTE_DEVICES_ACTIVE
+    || rid == ROUTE_DEVICE_ADD
+    || rid == ROUTE_DEVICE_UPDATE
+    || rid == ROUTE_DEVICE_DELETE
+    || rid == ROUTE_DEVICE_TEST
+}
+
+priv fn is_device_local_only(rid: u32) -> bool {
+    rid == ROUTE_IMAGE_BUILD_START
+    || rid == ROUTE_IMAGE_BUILD_STATUS
+    || rid == ROUTE_IMAGE_BUILD_CANCEL
+    || rid == ROUTE_FS_DIRS
+    || rid == ROUTE_IMAGES_RECREATE
+    || rid == ROUTE_CONTAINER_ACCESS_INFO
+    || rid == ROUTE_RUNTIME_STATS
+}
+
+pub fn is_fixture_mutation(rid: u32) -> bool {
+    rid == ROUTE_EXEC
+    || rid == ROUTE_ACTION
+    || rid == ROUTE_STACKS_REVIEW
+    || rid == ROUTE_STACKS_APPLY
+    || rid == ROUTE_STACKS_IMPORT
+    || rid == ROUTE_CONTAINER_START
+    || rid == ROUTE_CONTAINER_STOP
+    || rid == ROUTE_CONTAINER_REMOVE
+    || rid == ROUTE_CONTAINER_EXEC
+    || rid == ROUTE_CONTAINER_ACCESS
+    || rid == ROUTE_VOLUME_DELETE
+    || rid == ROUTE_IMAGE_DELETE
+    || rid == ROUTE_IMAGE_PULL
+    || rid == ROUTE_IMAGE_BUILD_START
+    || rid == ROUTE_IMAGE_BUILD_CANCEL
+    || rid == ROUTE_IMAGES_RECREATE
+    || rid == ROUTE_DEVICES_ACTIVE
+    || rid == ROUTE_DEVICE_ADD
+    || rid == ROUTE_DEVICE_UPDATE
+    || rid == ROUTE_DEVICE_DELETE
+    || rid == ROUTE_DEVICE_TEST
+}
+
+pub fn is_fixture_static(rid: u32) -> bool {
+    rid == ROUTE_INDEX
+    || rid == ROUTE_INDEX_HTML
+    || rid == ROUTE_CSS
+    || rid == ROUTE_WORKSPACE_CSS
+    || rid == ROUTE_JS
+    || rid == ROUTE_STACKS_JS
+    || rid == ROUTE_STACKS_CSS
+    || rid == ROUTE_CONTAINERS_JS
+    || rid == ROUTE_CONTAINERS_CSS
+    || rid == ROUTE_IMAGES_JS
+    || rid == ROUTE_IMAGES_CSS
+}
+
+pub fn gateway_unavailable() -> http.Response {
+    with_cors(json_error_code(503, "console-gateway-unavailable", "The Console Gateway is not available"))
+}
+
+pub fn upstream_unavailable(device: DeviceContext) -> http.Response {
+    if device.is_local { wincontainer_unavailable() } else { gateway_unavailable() }
+}
+
+pub fn unknown_device_response() -> http.Response {
+    with_cors(json_error_code(404, "device-not-found", UNKNOWN_DEVICE_MESSAGE.clone()))
+}
+
+pub fn gateway_registry() -> Option<std.json.Value> needs { std.sys.Env, http.Client } {
+    let url = "${gateway_base_url()}/api/devices"
+    let request = try { http.ClientRequest.get(url).with_header("Accept", "application/json")? } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let response = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    if response.status >= 300 { return .None }
+    let text = try { response.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(parsed)
+}
+
+pub fn known_remote_devices_refresh(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, registry: std.json.Value) {
+    let devices = registry.get("devices") ?? .Null
+    let ids: Vec<str> = []
+    match devices {
+        .List { items } => {
+            for i in 0..items.len() {
+                let id = field_str(items.get(i), "id")
+                if !id.is_empty() && id != LOCAL_DEVICE_ID {
+                    ids.push(id)
+                }
+            }
+        },
+        _ => (),
+    }
+    std.sync.Shared.with_mutex<Map<str, bool>, ()>(known, |mut map: Map<str, bool>| -> () {
+        map.clear()
+        for id in ids {
+            map.insert(id.clone(), true)
+        }
+    })
+}
+
+pub fn known_remote_device_mark(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device_id: str) {
+    if device_id.is_empty() || device_id == LOCAL_DEVICE_ID { return }
+    std.sync.Shared.with_mutex<Map<str, bool>, ()>(known, |mut map: Map<str, bool>| -> () {
+        map.insert(device_id.clone(), true)
+    })
+}
+
+pub fn known_remote_device_forget(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device_id: str) {
+    if device_id.is_empty() { return }
+    let _ = std.sync.Shared.with_mutex<Map<str, bool>, Option<bool>>(known, |mut map: Map<str, bool>| -> Option<bool> {
+        map.remove(device_id.clone())
+    })
+}
+
+pub fn known_remote_device_is_known(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device_id: str) -> bool {
+    std.sync.Shared.with_mutex<Map<str, bool>, bool>(known, |mut map: Map<str, bool>| -> bool {
+        map.contains_str(device_id)
+    })
+}
+
+pub fn verify_known_remote_device(known: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, device_id: str) -> Option<http.Response> needs { std.sys.Env, http.Client } {
+    if known_remote_device_is_known(known, device_id) { return .None }
+    match gateway_registry() {
+        .Some(registry) => {
+            known_remote_devices_refresh(known, registry)
+            if known_remote_device_is_known(known, device_id) { .None } else { .Some(unknown_device_response()) }
+        },
+        .None => .Some(unknown_device_response()),
+    }
+}
+
+priv enum UpstreamBody {
+    Empty,
+    Invalid,
+    Parsed { value: std.json.Value },
+}
+
+priv fn parse_upstream_body(body: str) -> UpstreamBody {
+    if body.trim().is_empty() { return .Empty }
+    let parsed = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+    if parsed.is_null() { return .Invalid }
+    .Parsed { value: parsed }
+}
+
+pub fn structured_upstream_response(status: u16, body: str, fallback_message: str) -> http.Response {
+    match parse_upstream_body(body) {
+        .Empty => {
+            if status >= 300 {
+                with_cors(json_error(status, fallback_message))
+            } else {
+                with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
+            }
+        },
+        .Invalid => {
+            if status >= 300 {
+                with_cors(json_error(status, body.trim().clone()))
+            } else {
+                with_cors(json_error(502, "Wincontainer returned an invalid response"))
+            }
+        },
+        .Parsed { value } => with_cors(http.Response.json(status, value)),
+    }
+}
+
+priv fn handle_device_registry(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, known_remote_devices: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, rid: u32, req: http.Request) -> http.Response needs { std.sys.Env, http.Client } {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let raw_query = std.bytes.to_str(req.query()) ?? ""
+    let delete_id = decode_path_value(req.param(0) ?? "")
+    let base = gateway_base_url()
+    let base_path = if path.is_empty() { "/api/devices" } else { path.clone() }
+    let url = if raw_query.is_empty() { "${base}${base_path}" } else { "${base}${base_path}?${raw_query}" }
+    let base_req = if rid == ROUTE_DEVICES {
+        http.ClientRequest.get(url)
+    } else if rid == ROUTE_DEVICE_DELETE {
+        http.ClientRequest.delete(url)
+    } else if rid == ROUTE_DEVICES_ACTIVE || rid == ROUTE_DEVICE_UPDATE {
+        http.ClientRequest.put(url)
+    } else {
+        http.ClientRequest.post(url)
+    }
+    let accepted = try {
+        base_req.with_header("Accept", "application/json")?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return gateway_unavailable(),
+    }
+    let has_body = rid == ROUTE_DEVICES_ACTIVE || rid == ROUTE_DEVICE_ADD || rid == ROUTE_DEVICE_UPDATE
+    let prepared = if has_body {
+        let body_text = std.text.from_utf8_lossy(req.body_bytes())
+        let with_body = accepted.with_text_body(body_text)
+        try {
+            with_body.with_header("Content-Type", "application/json")?
+        } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => return gateway_unavailable(),
+        }
+    } else {
+        accepted
+    }
+    let upstream = try { http.Client.execute(prepared)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return gateway_unavailable(),
+    }
+    let status = upstream.status
+    let content_type = upstream.header("content-type") ?? ""
+    let body_text = try { upstream.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return gateway_unavailable(),
+    }
+    if rid == ROUTE_DEVICE_DELETE && status < 300 && !delete_id.is_empty() {
+        mcp_evict(states, delete_id)
+    }
+    match parse_upstream_body(body_text) {
+        .Empty => {
+            if status >= 300 {
+                return with_cors(json_error(status, "The Console Gateway returned HTTP ${status}"))
+            }
+            return with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
+        },
+        .Invalid => {
+            let content = if content_type.is_empty() { "text/plain; charset=utf-8" } else { content_type }
+            return with_cors(http.Response.text(status, body_text).with_added_header("Content-Type", content))
+        },
+        .Parsed { value: parsed } => {
+            if status < 300 {
+                if rid == ROUTE_DEVICES {
+                    known_remote_devices_refresh(known_remote_devices, parsed)
+                } else if rid == ROUTE_DEVICE_ADD {
+                    let added_id = field_str(field_value(parsed, "device"), "id")
+                    known_remote_device_mark(known_remote_devices, added_id)
+                } else if rid == ROUTE_DEVICE_DELETE && !delete_id.is_empty() {
+                    known_remote_device_forget(known_remote_devices, delete_id)
+                }
+            }
+            with_cors(http.Response.json(status, parsed))
+        },
+    }
+}
+
+priv fn serve_static(rid: u32) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    if rid == ROUTE_INDEX || rid == ROUTE_INDEX_HTML { return serve_asset("index.html", "text/html; charset=utf-8") }
+    if rid == ROUTE_CSS { return serve_asset("app.css", "text/css; charset=utf-8") }
+    if rid == ROUTE_WORKSPACE_CSS { return serve_asset("workspace.css", "text/css; charset=utf-8") }
+    if rid == ROUTE_JS { return serve_asset("app.js", "text/javascript; charset=utf-8") }
+    if rid == ROUTE_STACKS_JS { return serve_asset("stacks.js", "text/javascript; charset=utf-8") }
+    if rid == ROUTE_STACKS_CSS { return serve_asset("stacks.css", "text/css; charset=utf-8") }
+    if rid == ROUTE_CONTAINERS_JS { return serve_asset("containers.js", "text/javascript; charset=utf-8") }
+    if rid == ROUTE_CONTAINERS_CSS { return serve_asset("containers.css", "text/css; charset=utf-8") }
+    if rid == ROUTE_IMAGES_JS { return serve_asset("images.js", "text/javascript; charset=utf-8") }
+    if rid == ROUTE_IMAGES_CSS { return serve_asset("images.css", "text/css; charset=utf-8") }
+    with_cors(json_error(404, "not found"))
 }
 
 priv fn query_pairs(req: http.Request) -> Vec<(str, str)> {
@@ -104,75 +414,8 @@ priv fn is_supported_tool(tool: str) -> bool {
     !tool.is_empty() && SUPPORTED_TOOLS.contains("|${tool}|")
 }
 
-priv fn fixture_inspect(kind: str, id: str) -> http.Response {
-    let ob: std.json.ObjectBuilder = std.json.object()
-    if kind == "container" {
-        ob.push("id", jstr(id))
-        ob.push("adapter", jstr("fixture"))
-        ob.push("status", jstr("available"))
-    } else if kind == "image" {
-        ob.push("id", jstr(id))
-        ob.push("adapter", jstr("fixture"))
-    } else if kind == "volume" {
-        ob.push("name", jstr(id))
-        ob.push("adapter", jstr("fixture"))
-    } else {
-        return with_cors(json_error(400, "tool unknown inspection type is not supported by the configured adapter"))
-    }
-    with_cors(http.Response.json(200, ob.finish()))
-}
-
-priv fn handle_snapshot() -> http.Response needs { std.sys.Clock } {
-    let containers = std.json.Value.parse(FIXTURE_CONTAINERS) ?? .Null
-    let images = std.json.Value.parse(FIXTURE_IMAGES) ?? .Null
-    let networks = std.json.Value.parse(FIXTURE_NETWORKS) ?? .Null
-    let volumes = std.json.Value.parse(FIXTURE_VOLUMES) ?? .Null
-    let ob: std.json.ObjectBuilder = std.json.object()
-    ob.push("healthy", jbool(true))
-    ob.push("version", jstr("wslc 2.9.4.0 (fixture)"))
-    ob.push("containers", containers)
-    ob.push("images", images)
-    ob.push("networks", networks)
-    ob.push("volumes", volumes)
-    ob.push("adapter", jstr("fixture"))
-    ob.push("lastActivity", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
-    with_cors(http.Response.json(200, ob.finish()))
-}
-
-priv fn handle_exec(req: http.Request) -> http.Response {
-    let body = match json_body(req) {
-        .Some(v) => v,
-        .None => return with_cors(json_error(400, "tool  is not supported by the configured adapter")),
-    }
-    let id = field_str(body, "id")
-    let command = field_str(body, "command")
-    if id.is_empty() || command.is_empty() {
-        return with_cors(json_error(400, "tool  is not supported by the configured adapter"))
-    }
-    let ob: std.json.ObjectBuilder = std.json.object()
-    ob.push("id", jstr(id))
-    ob.push("command", jstr(command))
-    ob.push("stdout", jstr("fixture execution complete\n"))
-    ob.push("exitCode", jint(0))
-    with_cors(http.Response.json(200, ob.finish()))
-}
-
-priv fn handle_action(req: http.Request) -> http.Response {
-    let body = match json_body(req) {
-        .Some(v) => v,
-        .None => return with_cors(json_error(400, "tool  is not supported by the configured adapter")),
-    }
-    let tool = field_str(body, "tool")
-    if !is_supported_tool(tool) {
-        return with_cors(json_error(400, "tool ${tool} is not supported by the configured adapter"))
-    }
-    let args: std.json.Value = field_value(body, "arguments")
-    let ob: std.json.ObjectBuilder = std.json.object()
-    ob.push("tool", jstr(tool))
-    ob.push("ok", jbool(true))
-    ob.push("message", jstr("Fixture operation completed"))
-    ob.push("data", args)
-    with_cors(http.Response.json(200, ob.finish()))
+pub fn wincontainer_unavailable() -> http.Response {
+    with_cors(json_error_code(502, "wincontainer-not-running", "Wincontainer is not running or could not be reached"))
 }
 
 priv fn serve_asset(path: str, content_type: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
@@ -185,9 +428,10 @@ priv fn serve_asset(path: str, content_type: str) -> http.Response needs { std.s
     with_cors(http.Response.text(200, move text).with_added_header("Content-Type", content_type))
 }
 
-layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, http.Client } {
-    let mcp_state: std.sync.Shared<std.sync.Mutex<McpState>> = std.sync.Shared.new_mutex<McpState>(McpState { session: "", next_id: 0 })
-    let image_build_state: std.sync.Shared<std.sync.Mutex<ImageBuildJob>> = std.sync.Shared.new_mutex<ImageBuildJob>(ImageBuildJob { active: false, cancelled: false, pid: 0u32, tag: "", dir: "", request_path: "", response_path: "", status_path: "" })
+layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Process, http.Client } {
+    let mcp_states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>> = std.sync.Shared.new_mutex<Map<str, McpState>>(Map.new<str, McpState>())
+    let image_build_jobs: std.sync.Shared<std.sync.Mutex<Map<str, ImageBuildJob>>> = std.sync.Shared.new_mutex<Map<str, ImageBuildJob>>(Map.new<str, ImageBuildJob>())
+    let known_remote_devices: std.sync.Shared<std.sync.Mutex<Map<str, bool>>> = std.sync.Shared.new_mutex<Map<str, bool>>(Map.new<str, bool>())
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
@@ -233,137 +477,164 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         b.add(.Get, "/api/fs/dirs", ROUTE_FS_DIRS)?
         b.add(.Get, "/images.js", ROUTE_IMAGES_JS)?
         b.add(.Get, "/images.css", ROUTE_IMAGES_CSS)?
+        b.add(.Get, "/api/devices", ROUTE_DEVICES)?
+        b.add(.Put, "/api/devices/active", ROUTE_DEVICES_ACTIVE)?
+        b.add(.Post, "/api/devices", ROUTE_DEVICE_ADD)?
+        b.add(.Put, "/api/devices/{id}", ROUTE_DEVICE_UPDATE)?
+        b.add(.Delete, "/api/devices/{id}", ROUTE_DEVICE_DELETE)?
+        b.add(.Post, "/api/devices/{id}/test", ROUTE_DEVICE_TEST)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if fixture_mode_enabled() { return handle_fixture(req) }
+        if req.cors_preflight(cors_config()) is .Some(answer) { return answer }
         if http.unmatched_response(req) is .Some(answer) { return answer }
         let rid = req.route_id()
-        if rid == ROUTE_HEALTHZ {
-            if mcp_endpoint() is .Some(_) {
-                let value = mcp_call(mcp_state, "wincontainer_health_check", empty_object()) ?? .Null
-                let ok = (value.get("ok") ?? .Null).as_bool() ?? false
+        if is_device_independent(rid) {
+            if rid == ROUTE_HEALTHZ {
                 let ob: std.json.ObjectBuilder = std.json.object()
                 ob.push("ok", jbool(true))
-                ob.push("runtimeHealthy", jbool(ok))
-                ob.push("adapter", jstr("mcp relay"))
                 return with_cors(http.Response.json(200, ob.finish()))
             }
-            let ob: std.json.ObjectBuilder = std.json.object()
-            ob.push("ok", jbool(true))
-            ob.push("runtimeHealthy", jbool(true))
-            ob.push("adapter", jstr("fixture"))
-            return with_cors(http.Response.json(200, ob.finish()))
+            if rid == ROUTE_DEVICES || rid == ROUTE_DEVICES_ACTIVE || rid == ROUTE_DEVICE_ADD || rid == ROUTE_DEVICE_UPDATE || rid == ROUTE_DEVICE_DELETE || rid == ROUTE_DEVICE_TEST {
+                return handle_device_registry(mcp_states, known_remote_devices, rid, req)
+            }
+            return serve_static(rid)
         }
-        if rid == ROUTE_SNAPSHOT {
-            if mcp_endpoint() is .Some(_) { return handle_live_snapshot(mcp_state) }
-            return handle_snapshot()
+        let device = match resolve_device_id(req.header(DEVICE_HEADER)) {
+            .Ok(resolved) => resolved,
+            .Err(err) => {
+                return with_cors(json_error_code(device_error_status(err), device_error_code(err), device_error_message(err)))
+            },
         }
+        if !device.is_local && rid != ROUTE_DIAGNOSTICS {
+            if verify_known_remote_device(known_remote_devices, device.id) is .Some(unknown) {
+                return unknown
+            }
+        }
+        if !device.is_local && is_device_local_only(rid) {
+            return with_cors(json_error_code(403, "device-local-only", "Not available on a Remote Device in this version"))
+        }
+        if rid == ROUTE_SNAPSHOT { return handle_device_snapshot(mcp_states, device) }
         if rid == ROUTE_INSPECT {
             let pairs = query_pairs(req)
             let id = query_str(pairs, "id") ?? ""
             let kind = query_str(pairs, "type") ?? ""
             if id.is_empty() {
-                return with_cors(json_error(400, "tool missing id is not supported by the configured adapter"))
+                return with_cors(json_error(400, "An id is required"))
             }
-            if mcp_endpoint() is .Some(_) { return handle_live_inspect(mcp_state, kind, id) }
-            return fixture_inspect(kind, id)
+            if device.mcp_endpoint is .Some(_) {
+                return handle_live_inspect(mcp_states, device, kind, id)
+            }
+            if kind == "volume" {
+                match rest_get(device, "/api/volumes/${encode_path_segment(id)}/inspect") {
+                    .Some(response) => return proxy_upstream(response),
+                    .None => return upstream_unavailable(device),
+                }
+            }
+            if kind == "image" { return handle_image_inspect(device, id) }
+            if kind == "container" || kind.is_empty() { return handle_container_inspect(device, id) }
+            return with_cors(json_error(400, "Unknown inspection type: ${kind}"))
         }
         if rid == ROUTE_LOGS {
             let pairs = query_pairs(req)
             let id = query_str(pairs, "id") ?? ""
-            let tail_text = query_str(pairs, "tail") ?? ""
-            let parsed_tail = std.num.parse_u64(tail_text) ?? 0
-            let tail: u64 = if parsed_tail == 0 { 100 } else { std.num.clamp<u64>(parsed_tail, 1, 5000) }
-            if mcp_endpoint() is .Some(_) { return handle_live_logs(mcp_state, id, tail) }
-            let ob: std.json.ObjectBuilder = std.json.object()
-            let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
-            ob.push("logs", jstr("[${stamp}] fixture log stream ready\n[${stamp}] no recent errors"))
-            return with_cors(http.Response.json(200, ob.finish()))
+            if id.is_empty() {
+                return with_cors(json_error(400, "A container id is required"))
+            }
+            if device.mcp_endpoint is .Some(_) {
+                let tail_text = query_str(pairs, "tail") ?? ""
+                let parsed_tail = std.num.parse_u64(tail_text) ?? 0
+                let tail: u64 = if parsed_tail == 0 { 100 } else { std.num.clamp<u64>(parsed_tail, 1, 5000) }
+                return handle_live_logs(mcp_states, device, id, tail)
+            }
+            return handle_container_logs(device, req, id)
         }
         if rid == ROUTE_EXEC {
-            if mcp_endpoint() is .Some(_) {
-                let body = match json_body(req) {
-                    .Some(v) => v,
-                    .None => return with_cors(json_error(400, "tool  is not supported by the configured adapter")),
-                }
-                let id = field_str(body, "id")
-                let command = field_str(body, "command")
-                if id.is_empty() || command.is_empty() {
-                    return with_cors(json_error(400, "tool  is not supported by the configured adapter"))
-                }
-                return handle_live_exec(mcp_state, id, command)
+            let body = match json_body(req) {
+                .Some(v) => v,
+                .None => return with_cors(json_error(400, "The exec request body must be JSON")),
             }
-            return handle_exec(req)
+            let id = field_str(body, "id")
+            if id.is_empty() {
+                return with_cors(json_error(400, "A container id is required"))
+            }
+            if device.mcp_endpoint is .Some(_) {
+                let command = field_str(body, "command")
+                if command.is_empty() {
+                    return with_cors(json_error(400, "A command is required"))
+                }
+                return handle_live_exec(mcp_states, device, id, command)
+            }
+            return handle_container_exec(device, req, id)
         }
         if rid == ROUTE_ACTION {
-            if mcp_endpoint() is .Some(_) {
-                let body = match json_body(req) {
-                    .Some(v) => v,
-                    .None => return with_cors(json_error(400, "tool  is not supported by the configured adapter")),
-                }
-                let tool = field_str(body, "tool")
-                if !is_supported_tool(tool) {
-                    return with_cors(json_error(400, "tool ${tool} is not supported by the configured adapter"))
-                }
+            let body = match json_body(req) {
+                .Some(v) => v,
+                .None => return with_cors(json_error(400, "The action request body must be JSON")),
+            }
+            let tool = field_str(body, "tool")
+            if !is_supported_tool(tool) {
+                return with_cors(json_error(400, "tool ${tool} is not supported by the configured adapter"))
+            }
+            if device.mcp_endpoint is .Some(_) {
                 let args = field_value(body, "arguments")
                 let effective_args: std.json.Value = if args.is_null() { empty_object() } else { args }
-                return handle_live_action(mcp_state, tool, effective_args)
+                return handle_live_action(mcp_states, device, tool, effective_args)
             }
-            return handle_action(req)
+            return upstream_unavailable(device)
         }
-        if rid == ROUTE_TEMPLATES {
-            let ob: std.json.ObjectBuilder = std.json.object()
-            ob.push("templates", std.json.Value.parse("[]") ?? .Null)
-            ob.push("source", jstr("fixture"))
-            ob.push("fetchedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
-            return with_cors(http.Response.json(200, ob.finish()))
-        }
-        if rid == ROUTE_DIAGNOSTICS {
-            let ob: std.json.ObjectBuilder = std.json.object()
-            ob.push("adapter", jstr("fixture"))
-            ob.push("mcpEndpoint", jstr(""))
-            ob.push("restBaseUrl", jstr("http://127.0.0.1:5123"))
-            ob.push("toolCount", jint(28))
-            ob.push("rest", std.json.Value.parse(r#"{"health":{"status":"fixture"},"info":{},"version":{},"status":{"health":0,"info":0,"version":0}}"#) ?? .Null)
-            ob.push("checkedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
-            return with_cors(http.Response.json(200, ob.finish()))
-        }
-        if rid == ROUTE_INDEX || rid == ROUTE_INDEX_HTML { return serve_asset("index.html", "text/html; charset=utf-8") }
-        if rid == ROUTE_CSS { return serve_asset("app.css", "text/css; charset=utf-8") }
-        if rid == ROUTE_WORKSPACE_CSS { return serve_asset("workspace.css", "text/css; charset=utf-8") }
-        if rid == ROUTE_JS { return serve_asset("app.js", "text/javascript; charset=utf-8") }
-        if rid == ROUTE_STACKS { return handle_stacks() }
-        if rid == ROUTE_STACKS_REVIEW { return handle_stack_review(req) }
-        if rid == ROUTE_STACKS_APPLY { return handle_stack_apply(req) }
-        if rid == ROUTE_STACKS_IMPORT { return handle_stack_import(req) }
-        if rid == ROUTE_STACKS_JS { return serve_asset("stacks.js", "text/javascript; charset=utf-8") }
-        if rid == ROUTE_STACKS_CSS { return serve_asset("stacks.css", "text/css; charset=utf-8") }
-        if rid == ROUTE_CONTAINERS_LIST { return handle_containers_list(mcp_state) }
-        if rid == ROUTE_CONTAINER_START { return handle_container_start(container_param(req)) }
-        if rid == ROUTE_CONTAINER_STOP { return handle_container_stop(container_param(req)) }
-        if rid == ROUTE_CONTAINER_REMOVE { return handle_container_remove(container_param(req)) }
-        if rid == ROUTE_CONTAINER_EXEC { return handle_container_exec(req, container_param(req)) }
-        if rid == ROUTE_CONTAINER_LOGS { return handle_container_logs(req, container_param(req)) }
-        if rid == ROUTE_CONTAINER_INSPECT { return handle_container_inspect(container_param(req)) }
-        if rid == ROUTE_CONTAINER_ACCESS { return handle_container_access(req, container_param(req)) }
+        if rid == ROUTE_TEMPLATES { return handle_live_templates(mcp_states, device) }
+        if rid == ROUTE_DIAGNOSTICS { return handle_diagnostics(mcp_states, known_remote_devices, device) }
+        if rid == ROUTE_STACKS { return handle_stacks(device) }
+        if rid == ROUTE_STACKS_REVIEW { return handle_stack_review(device, req) }
+        if rid == ROUTE_STACKS_APPLY { return handle_stack_apply(device, req) }
+        if rid == ROUTE_STACKS_IMPORT { return handle_stack_import(device, req) }
+        if rid == ROUTE_CONTAINERS_LIST { return handle_containers_list(mcp_states, device) }
+        if rid == ROUTE_CONTAINER_START { return handle_container_start(device, container_param(req)) }
+        if rid == ROUTE_CONTAINER_STOP { return handle_container_stop(device, container_param(req)) }
+        if rid == ROUTE_CONTAINER_REMOVE { return handle_container_remove(device, container_param(req)) }
+        if rid == ROUTE_CONTAINER_EXEC { return handle_container_exec(device, req, container_param(req)) }
+        if rid == ROUTE_CONTAINER_LOGS { return handle_container_logs(device, req, container_param(req)) }
+        if rid == ROUTE_CONTAINER_INSPECT { return handle_container_inspect(device, container_param(req)) }
+        if rid == ROUTE_CONTAINER_ACCESS { return handle_container_access(device, req, container_param(req)) }
         if rid == ROUTE_CONTAINER_ACCESS_INFO { return handle_container_access_info(req, container_param(req)) }
-        if rid == ROUTE_VOLUME_DELETE { return handle_volume_delete(container_param(req)) }
+        if rid == ROUTE_VOLUME_DELETE { return handle_volume_delete(device, container_param(req)) }
         if rid == ROUTE_RUNTIME_STATS { return handle_runtime_stats() }
-        if rid == ROUTE_CONTAINERS_JS { return serve_asset("containers.js", "text/javascript; charset=utf-8") }
-        if rid == ROUTE_CONTAINERS_CSS { return serve_asset("containers.css", "text/css; charset=utf-8") }
-        if rid == ROUTE_IMAGES_LIST { return handle_images_list(mcp_state) }
-        if rid == ROUTE_IMAGE_INSPECT { return handle_image_inspect(container_param(req)) }
-        if rid == ROUTE_IMAGE_DELETE { return handle_image_delete(container_param(req)) }
-        if rid == ROUTE_IMAGE_PULL { return handle_image_pull(req) }
-        if rid == ROUTE_IMAGE_BUILD_START { return handle_image_build_start(image_build_state, req) }
-        if rid == ROUTE_IMAGE_BUILD_STATUS { return handle_image_build_status(image_build_state) }
-        if rid == ROUTE_IMAGE_BUILD_CANCEL { return handle_image_build_cancel(image_build_state) }
-        if rid == ROUTE_IMAGES_RECREATE { return handle_images_recreate(req) }
+        if rid == ROUTE_IMAGES_LIST { return handle_images_list(mcp_states, device) }
+        if rid == ROUTE_IMAGE_INSPECT { return handle_image_inspect(device, container_param(req)) }
+        if rid == ROUTE_IMAGE_DELETE { return handle_image_delete(device, container_param(req)) }
+        if rid == ROUTE_IMAGE_PULL { return handle_image_pull(device, req) }
+        if rid == ROUTE_IMAGE_BUILD_START { return handle_image_build_start(image_build_jobs, device, req) }
+        if rid == ROUTE_IMAGE_BUILD_STATUS { return handle_image_build_status(image_build_jobs, device) }
+        if rid == ROUTE_IMAGE_BUILD_CANCEL { return handle_image_build_cancel(image_build_jobs, device) }
+        if rid == ROUTE_IMAGES_RECREATE { return handle_images_recreate(device, req) }
         if rid == ROUTE_FS_DIRS { return handle_fs_dirs(req) }
-        if rid == ROUTE_IMAGES_JS { return serve_asset("images.js", "text/javascript; charset=utf-8") }
-        if rid == ROUTE_IMAGES_CSS { return serve_asset("images.css", "text/css; charset=utf-8") }
         with_cors(json_error(404, "not found"))
     }
+}
+
+fn parse_ipv4(text: str) -> Option<u32> {
+    let parts = text.trim().split(".")
+    if parts.len() != 4 { return .None }
+    let a = std.num.parse_u64(parts[0]) ?? 256
+    let b = std.num.parse_u64(parts[1]) ?? 256
+    let c = std.num.parse_u64(parts[2]) ?? 256
+    let d = std.num.parse_u64(parts[3]) ?? 256
+    if a > 255 || b > 255 || c > 255 || d > 255 { return .None }
+    return .Some(((a << 24) | (b << 16) | (c << 8) | d).to_u32())
+}
+
+fn is_loopback_ipv4(addr: u32) -> bool {
+    return (addr >> 24) == 127
+}
+
+fn format_ipv4(addr: u32) -> str {
+    let a = (addr >> 24) & 255
+    let b = (addr >> 16) & 255
+    let c = (addr >> 8) & 255
+    let d = addr & 255
+    return "${a}.${b}.${c}.${d}"
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
@@ -371,7 +642,22 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
         let port_text = std.sys.Env.var("PORT") ?? "8080"
         let port = std.num.parse_u64(port_text) ?? 8080
         let port16 = std.num.clamp<u64>(port, 1, 65535).to_u16()
-        std.sys.Stdio.eprintln("wincontainer console listening on :${port16}")
-        http.serve_with(port16, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+        let bind_text = (std.sys.Env.var("WINCONTAINER_CONSOLE_BIND") ?? "").trim()
+        let bind_addr: u32 = http.LOOPBACK
+        if !bind_text.is_empty() {
+            match parse_ipv4(bind_text) {
+                .Some(addr) => {
+                    bind_addr = addr
+                    if !is_loopback_ipv4(addr) {
+                        std.sys.Stdio.eprintln("WARNING: WINCONTAINER_CONSOLE_BIND=${format_ipv4(addr)} exposes the Console beyond loopback. The Console has no built-in authentication and must not be exposed to untrusted networks.")
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("WARNING: WINCONTAINER_CONSOLE_BIND '${bind_text}' is not a valid IPv4 address; keeping loopback 127.0.0.1.")
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("wincontainer console listening on ${format_ipv4(bind_addr)}:${port16}")
+        http.serve_with(port16, http.ServeOptions { addr: bind_addr }, { _ => .Continue })?
     }
 }

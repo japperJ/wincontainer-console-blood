@@ -1,6 +1,29 @@
 (function () {
   'use strict';
 
+  function fixtureMode() { return typeof isFixtureMode === 'function' && isFixtureMode(); }
+  function fixtureBlocked() { if (!fixtureMode()) return false; if (typeof guardFixtureMutation === 'function') return guardFixtureMutation(); return true; }
+  function applyFixtureUI() { if (typeof applyFixtureModeUI === 'function') applyFixtureModeUI(); }
+  function remoteDevice() { return typeof isRemoteActiveDevice === 'function' && isRemoteActiveDevice(); }
+  function deviceLocalNotice() { return typeof DEVICE_LOCAL_NOTICE === 'string' ? DEVICE_LOCAL_NOTICE : 'Not available on a Remote Device in this version'; }
+  function updateListDeviceNote() {
+    const note = document.getElementById('ct-list-active-device');
+    if (!note) return;
+    const name = typeof activeDeviceName === 'function' ? activeDeviceName() : 'This PC';
+    note.textContent = `Active Device: ${name}`;
+  }
+  function applyContainersDeviceLocalUI(remote) {
+    const isRemote = remote !== undefined ? !!remote : remoteDevice();
+    updateListDeviceNote();
+    const statsNotice = document.getElementById('ct-stats-device-local-notice');
+    if (statsNotice) statsNotice.hidden = !isRemote;
+    const accessNotice = document.getElementById('ct-access-device-local-notice');
+    if (accessNotice) accessNotice.hidden = !isRemote;
+    const toggle = document.getElementById('ct-access-toggle');
+    if (toggle && isRemote) toggle.disabled = true;
+  }
+  window.applyContainersDeviceLocalUI = applyContainersDeviceLocalUI;
+
   const CT_LOG_TAIL = 500;
   const CT_LOG_MAX_LINES = 5000;
   const CT_LOG_POLL_MS = 3000;
@@ -20,6 +43,7 @@
     actionError: '',
     pollTimer: null,
     refreshInFlight: false,
+    epoch: 0,
     statsText: 'Stats unavailable',
     lastRefreshText: '',
     logsRun: 0,
@@ -197,39 +221,14 @@
   }
 
   async function ctApi(url, options) {
-    const opts = options || {};
-    const res = await fetch(ctApiBase() + url, {
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-      ...opts,
-    });
-    let data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
-    if (!res.ok) {
-      const message = (data && (data.error || data.message)) || `Request failed (HTTP ${res.status})`;
-      const err = new Error(message);
-      err.status = res.status;
-      err.data = data;
-      throw err;
-    }
-    return data || {};
+    return fetchJson(ctApiBase() + url, options || {});
   }
 
   async function postContainerAccessRaw(id, allow, name) {
-    let res;
-    try {
-      res = await fetch(ctApiBase() + `/api/containers/${encodeURIComponent(id)}/access`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ containerId: id, allowLocalNetworkAccess: !!allow, containerName: name }),
-      });
-    } catch (e) {
-      throw new Error(e.message || 'Request failed');
-    }
-    let data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
-    if (data) return data;
-    if (!res.ok) throw new Error(`Request failed (HTTP ${res.status})`);
-    return {};
+    return fetchJson(ctApiBase() + `/api/containers/${encodeURIComponent(id)}/access`, {
+      method: 'POST',
+      body: JSON.stringify({ containerId: id, allowLocalNetworkAccess: !!allow, containerName: name }),
+    });
   }
 
   function normalizeAccessResult(data) {
@@ -246,17 +245,15 @@
 
   function mergeContainers(list) {
     const normalized = (Array.isArray(list) ? list : []).map((c) => ({ ...c, ID: c.ID || c.Id || c.Name }));
-    if (!state.snapshot) {
-      state.snapshot = { healthy: true, version: '', adapter: 'live', lastActivity: new Date().toISOString(), containers: [], images: [], networks: [], volumes: [] };
-    }
-    state.snapshot.containers = normalized;
+    if (state.snapshot) state.snapshot.containers = normalized;
+    ct.containers = normalized;
     return normalized;
   }
 
   function syncFromSnapshot() {
     if (state.snapshot && Array.isArray(state.snapshot.containers)) {
       ct.containers = state.snapshot.containers.map((c) => ({ ...c, ID: c.ID || c.Id || c.Name }));
-    } else {
+    } else if (!Array.isArray(ct.containers)) {
       ct.containers = [];
     }
     return ct.containers;
@@ -279,22 +276,43 @@
   }
 
   async function refreshRuntimeStats() {
+    if (remoteDevice()) {
+      ct.statsText = 'Stats unavailable';
+      const el = document.getElementById('ct-runtime-stats');
+      if (el) el.textContent = ct.statsText;
+      applyContainersDeviceLocalUI(true);
+      return;
+    }
+    const epoch = ct.epoch;
     try {
       const data = await ctApi('/api/runtime-stats');
+      if (epoch !== ct.epoch) return;
       const text = data && typeof data.stats === 'string' && data.stats ? data.stats : 'Stats unavailable';
       ct.statsText = text;
       const el = document.getElementById('ct-runtime-stats');
       if (el) el.textContent = text;
     } catch (e) {
+      if (typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e)) {
+        ct.statsText = deviceLocalNotice();
+        const el = document.getElementById('ct-runtime-stats');
+        if (el) el.textContent = ct.statsText;
+      }
       // Keep the last stats line on transient errors, matching the exe's best-effort display.
     }
   }
 
   async function refreshContainers(manual) {
-    while (ct.refreshInFlight) await sleep(40);
+    const startEpoch = ct.epoch;
+    if (ct.refreshInFlight) {
+      if (!manual) return;
+      while (ct.refreshInFlight && startEpoch === ct.epoch) await new Promise((resolve) => setTimeout(resolve, 40));
+      if (startEpoch !== ct.epoch) return;
+    }
+    const epoch = ct.epoch;
     ct.refreshInFlight = true;
     try {
       const data = await ctApi('/api/containers/list');
+      if (epoch !== ct.epoch) return;
       const list = Array.isArray(data.containers) ? data.containers : [];
       mergeContainers(list);
       syncFromSnapshot();
@@ -305,11 +323,18 @@
       const last = document.getElementById('ct-last-refresh');
       if (last) last.textContent = ct.lastRefreshText;
     } catch (e) {
+      if (epoch !== ct.epoch || isCancelledError(e)) return;
+      if (isOfflineError(e)) {
+        ct.containers = [];
+        renderCtList();
+        updateDetailFromList();
+        updateContainerChrome();
+      }
       if (manual) toast(e.message, 'error');
     } finally {
-      ct.refreshInFlight = false;
+      if (epoch === ct.epoch) ct.refreshInFlight = false;
     }
-    refreshRuntimeStats();
+    if (epoch === ct.epoch && !remoteDevice()) refreshRuntimeStats();
   }
 
   function startPolling() {
@@ -435,12 +460,15 @@
     const list = document.getElementById('ct-list');
     if (!list) return;
     ct.containers = ct.containers || [];
+    updateListDeviceNote();
     const items = buildItems();
     if (!items.length) {
-      list.innerHTML = '<div class="ct-empty">No containers found.</div>';
+      list.innerHTML = `<div class="ct-empty">${esc(emptyStateText('No containers found.'))}</div>`;
+      applyFixtureUI();
       return;
     }
     list.innerHTML = items.map((item) => item.kind === 'group' ? renderGroupHeader(item) : renderContainerRow(item)).join('');
+    applyFixtureUI();
   }
 
   function updateDetailFromList() {
@@ -457,13 +485,27 @@
 
   // ---- actions ----
 
+  async function confirmContainerAction(title, message, confirmLabel) {
+    const choice = await showCtDialog({
+      title,
+      html: `<p>${esc(message)}</p>`,
+      buttons: [
+        { label: confirmLabel, value: 'confirm', primary: true },
+        { label: 'Cancel', value: 'cancel' },
+      ],
+    });
+    return choice === 'confirm';
+  }
+
   async function handleRowAction(action, id) {
+    if (fixtureBlocked()) return;
     const c = findContainer(id);
     if (!c) return;
     if (action === 'remove') {
       await removeContainerFlow(c);
       return;
     }
+    if (action === 'stop' && !(await confirmContainerAction('Stop container', `Stop container '${cName(c)}'?`, 'Stop'))) return;
     const key = cid(c);
     if (ct.busyContainers.has(key)) return;
     ct.busyContainers.add(key);
@@ -503,6 +545,7 @@
   }
 
   async function removeContainerFlow(c) {
+    if (fixtureBlocked()) return;
     const key = cid(c);
     let volumeNames = [];
     try {
@@ -525,6 +568,8 @@
       });
       if (choice === 'cancel' || choice == null) return;
       removeVolumes = choice === 'both';
+    } else if (!(await confirmContainerAction('Remove container', `Remove container '${cName(c)}'?`, 'Remove'))) {
+      return;
     }
     if (ct.busyContainers.has(key)) return;
     ct.busyContainers.add(key);
@@ -550,12 +595,23 @@
   }
 
   async function handleGroupAction(action, project) {
+    if (fixtureBlocked()) return;
     if (action === 'rename') {
       await renameGroup(project);
       return;
     }
     const members = ct.containers.filter((c) => projectNameOf(c) === project);
     if (!members.length || ct.busyGroups.has(project)) return;
+    if (action === 'stop' || action === 'remove') {
+      const displayName = ct.projectNames[project] || project;
+      const verb = action === 'stop' ? 'Stop' : 'Remove';
+      const confirmed = await confirmContainerAction(
+        `${verb} containers`,
+        `${verb} all ${members.length} container(s) in group '${displayName}'?`,
+        `${verb} all`,
+      );
+      if (!confirmed) return;
+    }
     ct.busyGroups.add(project);
     for (const c of members) ct.busyContainers.add(cid(c));
     renderCtList();
@@ -584,6 +640,7 @@
   }
 
   async function renameGroup(project) {
+    if (fixtureBlocked()) return;
     const current = ct.projectNames[project] || project;
     const result = await showCtDialog({
       title: 'Rename project',
@@ -603,13 +660,20 @@
 
   // ---- detail view ----
 
+  function activeDeviceLabelSafe() {
+    return typeof activeDeviceName === 'function' ? activeDeviceName() : 'This PC';
+  }
+
   function updateDetailHeader(c) {
     const nameEl = document.getElementById('ct-detail-name');
     const statusEl = document.getElementById('ct-detail-status');
     const startBtn = document.getElementById('ct-detail-start');
     const stopBtn = document.getElementById('ct-detail-stop');
     const delBtn = document.getElementById('ct-detail-delete');
+    const deviceEl = document.getElementById('ct-detail-active-device');
+    if (deviceEl) deviceEl.textContent = `Active Device: ${activeDeviceLabelSafe()}`;
     if (!nameEl || !statusEl || !startBtn || !stopBtn || !delBtn) return;
+    const fx = fixtureMode();
     if (!c) {
       const prevName = ct.detailLastContainer && ct.detailLastContainer.name;
       nameEl.textContent = prevName ? `${prevName} (removed)` : 'Container (removed)';
@@ -626,9 +690,9 @@
     nameEl.textContent = name;
     statusEl.textContent = status;
     statusEl.className = 'ct-status-badge' + (isExitedStatus(status) ? ' exited' : '');
-    startBtn.disabled = !(isExitedStatus(status) || status === 'Created');
-    stopBtn.disabled = !isRunningStatus(status);
-    delBtn.disabled = false;
+    startBtn.disabled = fx || !(isExitedStatus(status) || status === 'Created');
+    stopBtn.disabled = fx || !isRunningStatus(status);
+    delBtn.disabled = fx;
   }
 
   function openContainerDetail(id) {
@@ -648,7 +712,7 @@
     renderAccessState();
     ct.inspect = { json: '', raw: '', status: '', loaded: false, token: ct.inspect.token + 1 };
     renderInspect();
-    ct.shell.output = '--- Shell ready (use /bin/bash)\n--- Type a command and press Run or Enter\n';
+    ct.shell.output = fixtureMode() ? '--- Shell is read-only in Fixture Mode\n' : '--- Shell ready (use /bin/bash)\n--- Type a command and press Run or Enter\n';
     ct.shell.running = false;
     renderShell();
     ct.files = initialFilesState();
@@ -665,6 +729,7 @@
     loadInspect();
     loadFileList('/');
     startLogsSession(cid(c));
+    applyFixtureUI();
   }
 
   function closeDetail() {
@@ -701,12 +766,15 @@
   }
 
   async function runDetailAction(action) {
+    if (fixtureBlocked()) return;
     const c = currentDetailContainer();
     if (!c || ct.detailBusy) return;
-    ct.detailBusy = true;
-    clearActionError();
     const key = cid(c);
     const name = cName(c);
+    if (action === 'stop' && !(await confirmContainerAction('Stop container', `Stop container '${name}'?`, 'Stop'))) return;
+    if (action === 'delete' && !(await confirmContainerAction('Delete container', `Delete container '${name}'?`, 'Delete'))) return;
+    ct.detailBusy = true;
+    clearActionError();
     try {
       let data;
       if (action === 'start') {
@@ -761,15 +829,18 @@
     const endpointsEl = document.getElementById('ct-access-endpoints');
     const spinner = document.getElementById('ct-access-spinner');
     const s = ct.access;
+    const remote = remoteDevice();
     if (toggle) {
       toggle.checked = !!s.allow;
-      toggle.disabled = !s.canChange || s.running || s.loading;
+      toggle.disabled = fixtureMode() || remote || !s.canChange || s.running || s.loading;
     }
     if (statusEl) statusEl.textContent = s.status || '';
     if (endpointsEl) {
       endpointsEl.innerHTML = (s.endpoints || []).map((ep) => `<div class="ct-endpoint"><span>${esc(ep)}</span><button class="mini-button" type="button" data-ct-copy="${esc(ep)}" aria-label="Copy container endpoint">Copy</button></div>`).join('');
     }
     if (spinner) spinner.hidden = !s.running;
+    const notice = document.getElementById('ct-access-device-local-notice');
+    if (notice) notice.hidden = !remote;
   }
 
   async function loadAccessInfo() {
@@ -778,6 +849,17 @@
     const key = cid(c);
     const name = cName(c);
     const token = ++ct.access.requestToken;
+    if (remoteDevice()) {
+      ct.access.info = null;
+      ct.access.allow = false;
+      ct.access.endpoints = [];
+      ct.access.canChange = false;
+      ct.access.running = false;
+      ct.access.loading = false;
+      ct.access.status = '';
+      renderAccessState();
+      return;
+    }
     try {
       const data = await ctApi(`/api/containers/${encodeURIComponent(key)}/access-info?name=${encodeURIComponent(name)}`);
       if (ct.access.requestToken !== token) return;
@@ -803,14 +885,22 @@
       ct.access.canChange = false;
       ct.access.running = false;
       ct.access.loading = false;
-      ct.access.status = 'Saved container configuration unavailable.';
+      const localOnly = typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e);
+      ct.access.status = localOnly ? deviceLocalNotice() : 'Saved container configuration unavailable.';
     }
     renderAccessState();
   }
 
   async function onAccessToggle() {
+    if (fixtureBlocked()) return;
     const toggle = document.getElementById('ct-access-toggle');
     if (!toggle) return;
+    if (remoteDevice()) {
+      toggle.checked = !!ct.access.allow;
+      renderAccessState();
+      if (typeof guardDeviceLocalAction === 'function') guardDeviceLocalAction();
+      return;
+    }
     const requested = !!toggle.checked;
     const s = ct.access;
     if (s.running || s.loading || !s.canChange || requested === !!s.allow) {
@@ -875,9 +965,9 @@
     } catch (e) {
       s.running = false;
       s.allow = previous;
-      s.status = e.message;
+      s.status = typeof isDeviceLocalOnlyError === 'function' && isDeviceLocalOnlyError(e) ? deviceLocalNotice() : e.message;
       renderAccessState();
-      showActionError(e.message);
+      showActionError(s.status);
     }
   }
 
@@ -1066,6 +1156,7 @@
     const idJson = JSON.stringify(l.id).replace(/</g, '\\u003c');
     const urlJson = JSON.stringify(url).replace(/</g, '\\u003c');
     const title = `Logs - ${escHtml(name)}`;
+    const deviceIdJson = JSON.stringify(activeDeviceId()).replace(/</g, '\\u003c');
     const script = `
       const id = ${idJson};
       const url = ${urlJson};
@@ -1104,7 +1195,7 @@
       }
       async function poll() {
         try {
-          const res = await fetch(url, { cache: 'no-store' });
+          const res = await fetch(url, { cache: 'no-store', headers: { 'X-Wincontainer-Device': ${deviceIdJson} } });
           const data = await res.json().catch(function () { return {}; });
           if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
           const text = data.output !== undefined ? data.output : (data.Output !== undefined ? data.Output : '');
@@ -1258,10 +1349,11 @@
       out.textContent = ct.shell.output;
       out.scrollTop = out.scrollHeight;
     }
-    if (runBtn) runBtn.disabled = !!ct.shell.running;
+    if (runBtn) runBtn.disabled = fixtureMode() || !!ct.shell.running;
   }
 
   async function runShellCommand() {
+    if (fixtureBlocked()) return;
     const input = document.getElementById('ct-shell-command');
     const selector = document.getElementById('ct-shell-selector');
     if (!input || ct.shell.running) return;
@@ -1419,8 +1511,9 @@
     }
     const importBtn = document.getElementById('ct-files-import');
     const refreshBtn = document.getElementById('ct-files-refresh');
-    if (importBtn) importBtn.disabled = !f.importEnabled;
-    if (refreshBtn) refreshBtn.disabled = !f.refreshEnabled;
+    const fixture = fixtureMode();
+    if (importBtn) importBtn.disabled = fixture || !f.importEnabled;
+    if (refreshBtn) refreshBtn.disabled = fixture || !f.refreshEnabled;
     const crumb = document.getElementById('ct-files-breadcrumb');
     if (crumb) {
       const segments = String(f.path || '/').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
@@ -1491,6 +1584,12 @@
     f.loadingText = '';
     f.importEnabled = false;
     f.refreshEnabled = false;
+    if (fixtureMode()) {
+      f.loadingText = 'File access is read-only in Fixture Mode.';
+      renderFiles();
+      applyFixtureUI();
+      return;
+    }
     renderFiles();
     const id = cid(c);
     const quoted = shellQuote(f.path);
@@ -1499,6 +1598,7 @@
       const data = await ctApi(`/api/containers/${encodeURIComponent(id)}/exec`, {
         method: 'POST',
         body: JSON.stringify({ command: listingCommand, useShell: true, shell: '/bin/sh' }),
+        nonBlockingSwitch: true,
       });
       if (ct.files !== f || f.token !== token || !currentDetailContainer()) return;
       const output = execOutput(data);
@@ -1527,6 +1627,7 @@
   }
 
   async function openFileViewer(entry) {
+    if (fixtureBlocked()) return;
     const f = ct.files;
     if (!entry || entry.type === 'dir') return;
     const filePath = joinContainerPath(f.path, entry.name);
@@ -1547,6 +1648,7 @@
       const data = await ctApi(`/api/containers/${encodeURIComponent(cid(c))}/exec`, {
         method: 'POST',
         body: JSON.stringify({ command: `cat ${shellQuote(filePath)}`, useShell: true, shell: '/bin/sh' }),
+        nonBlockingSwitch: true,
       });
       if (ct.files !== f || f.viewingPath !== filePath) return;
       const output = execOutput(data);
@@ -1584,6 +1686,7 @@
   }
 
   function onFileListClick(event) {
+    if (fixtureBlocked()) return;
     const row = event.target.closest('.ct-file-row');
     if (!row) return;
     const f = ct.files;
@@ -1606,6 +1709,7 @@
   }
 
   function onFileListContextMenu(event) {
+    if (fixtureBlocked()) return;
     const row = event.target.closest('.ct-file-row');
     if (!row) return;
     event.preventDefault();
@@ -1657,6 +1761,7 @@
   }
 
   function onFileEdit() {
+    if (fixtureBlocked()) return;
     const f = ct.files;
     if (f.isEditing) return;
     f.editContent = f.content;
@@ -1674,6 +1779,7 @@
   }
 
   async function onFileSave() {
+    if (fixtureBlocked()) return;
     const f = ct.files;
     if (!f.viewingPath) return;
     const content = f.editContent;
@@ -1688,12 +1794,14 @@
   }
 
   async function exportFilePath(filePath, fileName) {
+    if (fixtureBlocked()) return;
     const c = currentDetailContainer();
     if (!c) return;
     try {
       const data = await ctApi(`/api/containers/${encodeURIComponent(cid(c))}/exec`, {
         method: 'POST',
         body: JSON.stringify({ command: `cat ${shellQuote(filePath)}`, useShell: true, shell: '/bin/sh' }),
+        nonBlockingSwitch: true,
       });
       const output = execOutput(data);
       const trimmed = String(output || '').trim();
@@ -1725,6 +1833,7 @@
   }
 
   async function changePermissionsFlow(entry) {
+    if (fixtureBlocked()) return;
     const f = ct.files;
     const filePath = joinContainerPath(f.path, entry.name);
     const currentMode = String(entry.permissions || '').trim();
@@ -1789,6 +1898,7 @@
   }
 
   async function onImportFile(event) {
+    if (fixtureBlocked()) return;
     const input = event.target;
     const file = input.files && input.files[0];
     if (!file) return;
@@ -1807,6 +1917,14 @@
 
   // ---- Dialogs ----
 
+  let activeDialogCancel = null;
+
+  function closeCtDialog() {
+    const cancel = activeDialogCancel;
+    activeDialogCancel = null;
+    if (cancel) cancel();
+  }
+
   function showCtDialog(opts) {
     return new Promise((resolve) => {
       const dlg = document.getElementById('ct-dialog');
@@ -1817,21 +1935,26 @@
         resolve(null);
         return;
       }
+      if (activeDialogCancel) activeDialogCancel();
       title.textContent = opts.title || '';
-      content.innerHTML = opts.html || '';
+      content.innerHTML = `<div class="dialog-device-target" role="note">Active Device: ${escHtml(activeDeviceLabelSafe())}</div>` + (opts.html || '');
       actions.innerHTML = '';
       let resolved = false;
       const done = (value) => {
         if (resolved) return;
         resolved = true;
+        if (activeDialogCancel === cancel) activeDialogCancel = null;
+        else activeDialogCancel = null;
         dlg.removeEventListener('cancel', onCancel);
         try { dlg.close(); } catch (e) { /* ignore */ }
         resolve(value);
       };
+      const cancel = () => done(null);
       const onCancel = (e) => {
         e.preventDefault();
         done(null);
       };
+      activeDialogCancel = cancel;
       (opts.buttons || [{ label: 'OK', value: 'ok', primary: true }]).forEach((button) => {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1974,6 +2097,7 @@
     window.addEventListener('scroll', hideContextMenu, true);
 
     window.renderContainersTab = () => {
+      if (state.offline) ct.containers = [];
       syncFromSnapshot();
       renderCtList();
       updateDetailFromList();
@@ -1985,6 +2109,90 @@
       renderCtList();
     }
     if (view.classList.contains('active')) onViewChange('containers');
+  }
+
+  function closeLogsPopup() {
+    const l = ct.logs;
+    if (l && l.popup && !l.popup.closed) {
+      try { l.popup.close(); } catch (e) { /* ignore */ }
+    }
+    if (l) l.popup = null;
+  }
+
+  function resetAccessState() {
+    return { status: '', allow: false, endpoints: [], canChange: false, running: false, loading: false, info: null, requestToken: ct.access.requestToken + 1 };
+  }
+
+  function suspend() {
+    stopPolling();
+    closeCtDialog();
+    closeLogsPopup();
+    stopLogsSession();
+    if (ct.selectedId || ct.selectedName) {
+      ct.selectedId = null;
+      ct.selectedName = null;
+      ct.detailLastContainer = null;
+      const listView = document.getElementById('ct-list-view');
+      const detailView = document.getElementById('ct-detail-view');
+      if (detailView) detailView.hidden = true;
+      if (listView) listView.hidden = false;
+    }
+  }
+
+  function clear() {
+    ct.epoch += 1;
+    ct.refreshInFlight = false;
+    ct.containers = [];
+    ct.expanded = new Set();
+    ct.projectNames = {};
+    ct.busyContainers = new Set();
+    ct.busyGroups = new Set();
+    ct.selectedId = null;
+    ct.selectedName = null;
+    ct.detailLastContainer = null;
+    ct.detailBusy = false;
+    ct.actionError = '';
+    ct.statsText = 'Stats unavailable';
+    ct.lastRefreshText = '';
+    ct.logsRun += 1;
+    ct.logs = null;
+    ct.access = resetAccessState();
+    ct.inspect = { json: '', raw: '', status: '', loaded: false, token: ct.inspect.token + 1 };
+    ct.shell = { output: '', running: false };
+    ct.files = initialFilesState();
+    const list = document.getElementById('ct-list');
+    if (list) list.innerHTML = '';
+    const listDevice = document.getElementById('ct-list-active-device');
+    if (listDevice) listDevice.textContent = '';
+    const stats = document.getElementById('ct-runtime-stats');
+    if (stats) stats.textContent = 'Stats unavailable';
+    const last = document.getElementById('ct-last-refresh');
+    if (last) last.textContent = '';
+    const listView = document.getElementById('ct-list-view');
+    const detailView = document.getElementById('ct-detail-view');
+    if (detailView) detailView.hidden = true;
+    if (listView) listView.hidden = false;
+    const detailName = document.getElementById('ct-detail-name');
+    if (detailName) detailName.textContent = '';
+    const detailStatus = document.getElementById('ct-detail-status');
+    if (detailStatus) { detailStatus.textContent = ''; detailStatus.className = 'ct-status-badge'; }
+    ['ct-detail-start', 'ct-detail-stop', 'ct-detail-delete', 'ct-access-toggle'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = true;
+    });
+    const logs = document.getElementById('ct-logs-text');
+    if (logs) logs.textContent = '';
+    const inspect = document.getElementById('ct-inspect-json');
+    if (inspect) inspect.textContent = '';
+    renderLogs();
+    renderInspect();
+    renderAccessState();
+    renderShell();
+    renderFiles();
+  }
+
+  if (typeof registerConsoleLifecycle === 'function') {
+    registerConsoleLifecycle({ suspend, clear });
   }
 
   if (document.readyState === 'loading') {

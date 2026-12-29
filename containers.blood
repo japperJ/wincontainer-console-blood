@@ -36,78 +36,57 @@ priv fn request_body_text(req: http.Request) -> str {
     std.text.from_utf8_lossy(req.body_bytes())
 }
 
-priv fn proxy_upstream(response: RestResponse) -> http.Response {
+pub fn proxy_upstream(response: RestResponse) -> http.Response {
     let status = response.status
-    let body = response.body.clone()
-    if body.trim().is_empty() {
-        if status >= 300 {
-            return with_cors(json_error(status, "Wincontainer API returned HTTP ${status}"))
-        }
-        return with_cors(http.Response.json(200, std.json.Value.parse("{}") ?? .Null))
-    }
-    let parsed = try {
-        std.json.Value.parse(body)?
-    } catch {
-        std.json.Bad { .. } => .Null,
-    }
-    if parsed.is_null() {
-        if status >= 300 {
-            return with_cors(json_error(status, body.trim().clone()))
-        }
-        return with_cors(json_error(502, "Wincontainer returned an invalid response"))
-    }
-    with_cors(http.Response.json(status, parsed))
+    structured_upstream_response(status, response.body, "Wincontainer API returned HTTP ${status}")
 }
 
-priv fn upstream_unavailable() -> http.Response {
-    with_cors(json_error(502, "Unable to reach the Wincontainer service"))
-}
-
-priv fn handle_containers_list(state: std.sync.Shared<std.sync.Mutex<McpState>>) -> http.Response needs { http.Client, std.sys.Env } {
-    if mcp_endpoint() is .Some(_) {
-        let raw = mcp_call_array(state, "wincontainer_list_containers", empty_object()) ?? empty_list()
-        let containers = normalize_containers(raw)
-        let ob: std.json.ObjectBuilder = std.json.object()
-        ob.push("containers", containers)
-        return with_cors(http.Response.json(200, ob.finish()))
+pub fn handle_containers_list(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let containers = if device.mcp_endpoint is .Some {
+        let call = mcp_call_array_or_response(states, device, "wincontainer_list_containers", empty_object())
+        if call.response is .Some(response) { return response }
+        normalize_containers(call.value)
+    } else {
+        let call = rest_rows_or_response(device, "/api/containers")
+        if call.response is .Some(response) { return response }
+        normalize_containers(call.value)
     }
-    let fixture = normalize_containers(std.json.Value.parse(FIXTURE_CONTAINERS) ?? .Null)
     let ob: std.json.ObjectBuilder = std.json.object()
-    ob.push("containers", fixture)
+    ob.push("containers", containers)
     with_cors(http.Response.json(200, ob.finish()))
 }
 
-priv fn handle_container_start(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_container_start(device: DeviceContext, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "A container id is required"))
     }
-    match rest_post("/api/containers/${encode_path_segment(id)}/start", "{}") {
+    match rest_post(device, "/api/containers/${encode_path_segment(id)}/start", "{}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
-priv fn handle_container_stop(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_container_stop(device: DeviceContext, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "A container id is required"))
     }
-    match rest_post("/api/containers/${encode_path_segment(id)}/stop", "{}") {
+    match rest_post(device, "/api/containers/${encode_path_segment(id)}/stop", "{}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
-priv fn handle_container_remove(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_container_remove(device: DeviceContext, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "A container id is required"))
     }
-    match rest_delete("/api/containers/${encode_path_segment(id)}") {
+    match rest_delete(device, "/api/containers/${encode_path_segment(id)}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
-priv fn handle_container_exec(req: http.Request, id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_container_exec(device: DeviceContext, req: http.Request, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "A container id is required"))
     }
@@ -115,13 +94,13 @@ priv fn handle_container_exec(req: http.Request, id: str) -> http.Response needs
     if body.trim().is_empty() {
         return with_cors(json_error(400, "The exec request body is required"))
     }
-    match rest_post("/api/containers/${encode_path_segment(id)}/exec", body) {
+    match rest_post(device, "/api/containers/${encode_path_segment(id)}/exec", body) {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
-priv fn handle_container_logs(req: http.Request, id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_container_logs(device: DeviceContext, req: http.Request, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "A container id is required"))
     }
@@ -130,23 +109,23 @@ priv fn handle_container_logs(req: http.Request, id: str) -> http.Response needs
     let parsed_tail = std.num.parse_u64(tail_text) ?? 500
     let tail_requested: u64 = if parsed_tail == 0 { 500 } else { parsed_tail }
     let tail: u64 = std.num.clamp<u64>(tail_requested, 1, 5000)
-    match rest_get("/api/containers/${encode_path_segment(id)}/logs?tail=${tail}") {
+    match rest_get(device, "/api/containers/${encode_path_segment(id)}/logs?tail=${tail}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
-priv fn handle_container_inspect(id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_container_inspect(device: DeviceContext, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "A container id is required"))
     }
-    match rest_get("/api/containers/${encode_path_segment(id)}/inspect") {
+    match rest_get(device, "/api/containers/${encode_path_segment(id)}/inspect") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
-priv fn handle_container_access(req: http.Request, id: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_container_access(device: DeviceContext, req: http.Request, id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if id.is_empty() {
         return with_cors(json_error(400, "A container id is required"))
     }
@@ -154,19 +133,19 @@ priv fn handle_container_access(req: http.Request, id: str) -> http.Response nee
     if body.trim().is_empty() {
         return with_cors(json_error(400, "The access request body is required"))
     }
-    match rest_post("/api/containers/${encode_path_segment(id)}/access", body) {
+    match rest_post(device, "/api/containers/${encode_path_segment(id)}/access", body) {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 
-priv fn handle_volume_delete(name: str) -> http.Response needs { http.Client, std.sys.Env } {
+priv fn handle_volume_delete(device: DeviceContext, name: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     if name.is_empty() {
         return with_cors(json_error(400, "A volume name is required"))
     }
-    match rest_delete("/api/volumes/${encode_path_segment(name)}") {
+    match rest_delete(device, "/api/volumes/${encode_path_segment(name)}") {
         .Some(response) => proxy_upstream(response),
-        .None => upstream_unavailable(),
+        .None => upstream_unavailable(device),
     }
 }
 

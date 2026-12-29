@@ -1,0 +1,13 @@
+{
+  "name": "wincontainer-console-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:integration": "node --test tests/console.integration.test.mjs",
+    "test:e2e": "node --test --test-concurrency=1 tests/console.e2e.test.mjs tests/device-switcher.e2e.test.mjs",
+    "test:http": "npm run test:integration && npm run test:e2e"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}

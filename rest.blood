@@ -16,60 +16,54 @@ priv fn base_url(value: str) -> str {
     }
 }
 
-priv fn rest_base() -> str needs { std.sys.Env } {
-    match std.sys.Env.var("WINCONTAINER_API_URL") {
-        .Some(value) => base_url(value),
-        .None => match std.sys.Env.var("WINCONTAINER_MCP_URL") {
-            .Some(value) => base_url(value),
-            .None => "http://127.0.0.1:5123",
-        },
-    }
-}
-
-priv fn rest_request(move req0: http.ClientRequest) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
+priv fn rest_request(move req0: http.ClientRequest, device: DeviceContext) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let req = mcp_header(move req0, "Accept", "application/json")?
-    let token = mcp_token()
+    let token = device.token
+    let use_raw = match device.host_header {
+        .Some(_) => true,
+        .None => false,
+    }
     let req = if token.is_empty() { req } else { mcp_bearer(move req, token)? }
-    let req = match forward_host_header() {
+    let req = match device.host_header {
         .Some(host) => mcp_header(move req, "Host", host)?,
         .None => req,
+    }
+    if use_raw {
+        let raw = raw_http_exchange(req)?
+        return .Some(RestResponse { status: raw.status, body: raw.body })
     }
     let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
     let text = try { resp.text()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
     .Some(RestResponse { status: resp.status, body: text })
 }
 
-priv fn rest_get(path: str) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
-    let base = rest_base()
-    let url = "${base}${path}"
-    rest_request(http.ClientRequest.get(url))
+priv fn rest_get(device: DeviceContext, path: str) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let url = "${device.rest_base_url}${path}"
+    rest_request(http.ClientRequest.get(url), device)
 }
 
-priv fn rest_post(path: str, body: str) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
-    let base = rest_base()
-    let url = "${base}${path}"
+priv fn rest_post(device: DeviceContext, path: str, body: str) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let url = "${device.rest_base_url}${path}"
     let req = http.ClientRequest.post(url).with_json_body(body)
     let req = mcp_header(move req, "Content-Type", "application/json")?
-    rest_request(move req)
+    rest_request(move req, device)
 }
 
-priv fn rest_post_timed(path: str, body: str, timeout_ms: u64) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
-    let base = rest_base()
-    let url = "${base}${path}"
+priv fn rest_post_timed(device: DeviceContext, path: str, body: str, timeout_ms: u64) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let url = "${device.rest_base_url}${path}"
     let req = http.ClientRequest.post(url).with_json_body(body)
     let req = mcp_header(move req, "Content-Type", "application/json")?
     let req = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: timeout_ms, idle_ms: 30_000 })
-    rest_request(move req)
+    rest_request(move req, device)
 }
 
-priv fn rest_post_value(path: str, body: std.json.Value) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
-    rest_post(path, body.encode())
+priv fn rest_post_value(device: DeviceContext, path: str, body: std.json.Value) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    rest_post(device, path, body.encode())
 }
 
-priv fn rest_delete(path: str) -> Option<RestResponse> needs { http.Client, std.sys.Env } {
-    let base = rest_base()
-    let url = "${base}${path}"
-    rest_request(http.ClientRequest.delete(url))
+priv fn rest_delete(device: DeviceContext, path: str) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let url = "${device.rest_base_url}${path}"
+    rest_request(http.ClientRequest.delete(url), device)
 }
 
 priv fn rest_json(response: RestResponse) -> Option<std.json.Value> {
@@ -96,16 +90,13 @@ priv fn compose_error_text(response: RestResponse) -> str {
     }
 }
 
-priv fn handle_stacks() -> http.Response needs { http.Client, std.sys.Env } {
-    if mcp_endpoint() is .None {
-        return with_cors(http.Response.json(200, std.json.Value.parse(r#"{"projects":[]}"#) ?? .Null))
-    }
-    let response = match rest_get("/api/compose/projects") {
+priv fn handle_stacks(device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let response = match rest_get(device, "/api/compose/projects") {
         .Some(value) => value,
-        .None => return with_cors(json_error(502, "Unable to read Compose Projects from Wincontainer")),
+        .None => return upstream_unavailable(device),
     }
     if response.status >= 300 {
-        return with_cors(json_error(response.status, compose_error_text(response)))
+        return proxy_upstream(response)
     }
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),
@@ -113,10 +104,7 @@ priv fn handle_stacks() -> http.Response needs { http.Client, std.sys.Env } {
     }
 }
 
-priv fn handle_stack_review(req: http.Request) -> http.Response needs { http.Client, std.sys.Env } {
-    if mcp_endpoint() is .None {
-        return with_cors(json_error(400, "Compose review requires WINCONTAINER_MCP_URL or WINCONTAINER_API_URL"))
-    }
+priv fn handle_stack_review(device: DeviceContext, req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let body = match json_body(req) {
         .Some(value) => value,
         .None => return with_cors(json_error(400, "The Compose review request body is required")),
@@ -132,12 +120,12 @@ priv fn handle_stack_review(req: http.Request) -> http.Response needs { http.Cli
     payload.push("operation", jstr(operation))
     payload.push("profiles", profiles)
     let path = "/api/compose/projects/${name}/review"
-    let response = match rest_post_value(path, payload.finish()) {
+    let response = match rest_post_value(device, path, payload.finish()) {
         .Some(value) => value,
-        .None => return with_cors(json_error(502, "Unable to review the Compose Project")),
+        .None => return upstream_unavailable(device),
     }
     if response.status >= 300 {
-        return with_cors(json_error(response.status, compose_error_text(response)))
+        return proxy_upstream(response)
     }
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),
@@ -154,10 +142,7 @@ priv fn compose_operation_path(operation: str) -> Option<str> {
     }
 }
 
-priv fn handle_stack_apply(req: http.Request) -> http.Response needs { http.Client, std.sys.Env } {
-    if mcp_endpoint() is .None {
-        return with_cors(json_error(400, "Compose actions require WINCONTAINER_MCP_URL or WINCONTAINER_API_URL"))
-    }
+priv fn handle_stack_apply(device: DeviceContext, req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let body = match json_body(req) {
         .Some(value) => value,
         .None => return with_cors(json_error(400, "The Compose apply request body is required")),
@@ -176,12 +161,12 @@ priv fn handle_stack_apply(req: http.Request) -> http.Response needs { http.Clie
     payload.push("reviewToken", jstr(review_token))
     payload.push("profiles", value_to_profiles(field_value(body, "profiles")))
     let path = "/api/compose/projects/${name}/${op_path}"
-    let response = match rest_post_value(path, payload.finish()) {
+    let response = match rest_post_value(device, path, payload.finish()) {
         .Some(value) => value,
-        .None => return with_cors(json_error(502, "Unable to apply the Compose operation")),
+        .None => return upstream_unavailable(device),
     }
     if response.status >= 300 {
-        return with_cors(json_error(response.status, compose_error_text(response)))
+        return proxy_upstream(response)
     }
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),
@@ -189,10 +174,7 @@ priv fn handle_stack_apply(req: http.Request) -> http.Response needs { http.Clie
     }
 }
 
-priv fn handle_stack_import(req: http.Request) -> http.Response needs { http.Client, std.sys.Env } {
-    if mcp_endpoint() is .None {
-        return with_cors(json_error(400, "Compose import requires WINCONTAINER_MCP_URL or WINCONTAINER_API_URL"))
-    }
+priv fn handle_stack_import(device: DeviceContext, req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let body = match json_body(req) {
         .Some(value) => value,
         .None => return with_cors(json_error(400, "The Compose import request body is required")),
@@ -205,12 +187,12 @@ priv fn handle_stack_import(req: http.Request) -> http.Response needs { http.Cli
     payload.push("yaml", jstr(yaml))
     let name = field_str(body, "name")
     if !name.is_empty() { payload.push("name", jstr(name)) }
-    let response = match rest_post_value("/api/compose/projects", payload.finish()) {
+    let response = match rest_post_value(device, "/api/compose/projects", payload.finish()) {
         .Some(value) => value,
-        .None => return with_cors(json_error(502, "Unable to import the Compose Project")),
+        .None => return upstream_unavailable(device),
     }
     if response.status >= 300 {
-        return with_cors(json_error(response.status, compose_error_text(response)))
+        return proxy_upstream(response)
     }
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),
