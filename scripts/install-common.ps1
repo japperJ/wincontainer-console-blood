@@ -258,6 +258,11 @@ function Install-WincontainerMode {
     [System.IO.File]::WriteAllText($plan.runnerPath, $plan.runnerContent, $utf8WithBom)
 
     Register-ScheduledTask -Xml $plan.taskXml -TaskName $plan.taskName -Force | Out-Null
+    if ($plan.mode -eq 'agent') {
+        New-Item -ItemType Directory -Force -Path $plan.stateDirectory | Out-Null
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $plan.stateDirectory 'agent-task-name'), $plan.taskName, $utf8NoBom)
+    }
     if (-not $NoStart) {
         Start-ScheduledTask -TaskName $plan.taskName
     }

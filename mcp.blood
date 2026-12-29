@@ -379,6 +379,18 @@ priv fn field_str_alts(value: std.json.Value, first: str, second: str) -> str {
     if a.is_empty() { field_str(value, second) } else { a }
 }
 
+priv fn useful_version(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let lower = std.text.lower(trimmed)
+    if lower == "unavailable" || lower == "not available" || lower == "unknown" { return "" }
+    trimmed.clone()
+}
+
+priv fn version_json(value: str) -> std.json.Value {
+    if value.is_empty() { .Null } else { jstr(value) }
+}
+
 priv fn parse_size_text(text: str) -> u64 {
     let t = text.trim()
     if t.is_empty() { return 0 }
@@ -494,10 +506,12 @@ priv fn normalize_volumes(raw: std.json.Value) -> std.json.Value {
     std.json.Value.List { items: out }
 }
 
-priv fn snapshot_object(healthy: bool, version: str, containers: std.json.Value, images: std.json.Value, networks: std.json.Value, volumes: std.json.Value, adapter: str) -> http.Response needs { std.sys.Clock } {
+priv fn snapshot_object(healthy: bool, version: str, wincontainer_version: str, wslc_version: str, containers: std.json.Value, images: std.json.Value, networks: std.json.Value, volumes: std.json.Value, adapter: str) -> http.Response needs { std.sys.Clock } {
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("healthy", jbool(healthy))
     ob.push("version", jstr(version))
+    ob.push("wincontainerVersion", version_json(wincontainer_version))
+    ob.push("wslcVersion", version_json(wslc_version))
     ob.push("containers", containers)
     ob.push("images", images)
     ob.push("networks", networks)
@@ -516,9 +530,16 @@ priv fn handle_live_snapshot(states: std.sync.Shared<std.sync.Mutex<Map<str, Mcp
     if version_call.response is .Some(response) { return response }
     let version_value = version_call.value
     let version = match version_value {
-        .Str { value } => value,
+        .Str { value } => value.clone(),
         _ => version_value.encode(),
     }
+    let wincontainer_version = useful_version(field_str(health, "appVersion"))
+    let health_wslc_version = useful_version(field_str(health, "wslcVersion"))
+    let reported_wslc_version = match version_value {
+        .Str { value } => useful_version(value),
+        _ => "",
+    }
+    let wslc_version = if !health_wslc_version.is_empty() { health_wslc_version } else { reported_wslc_version }
     let containers_call = mcp_call_array_or_response(states, device, "wincontainer_list_containers", empty_object())
     if containers_call.response is .Some(response) { return response }
     let containers_raw = containers_call.value
@@ -531,7 +552,7 @@ priv fn handle_live_snapshot(states: std.sync.Shared<std.sync.Mutex<Map<str, Mcp
     let volumes_call = mcp_call_array_or_response(states, device, "wincontainer_list_volumes", empty_object())
     if volumes_call.response is .Some(response) { return response }
     let volumes_raw = volumes_call.value
-    snapshot_object(healthy, version, normalize_containers(containers_raw), normalize_images(images_raw), normalize_networks(networks_raw), normalize_volumes(volumes_raw), "mcp relay")
+    snapshot_object(healthy, version, wincontainer_version, wslc_version, normalize_containers(containers_raw), normalize_images(images_raw), normalize_networks(networks_raw), normalize_volumes(volumes_raw), "mcp relay")
 }
 
 priv fn rest_rows_field(device: DeviceContext, path: str) -> Result<std.json.Value, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
@@ -622,7 +643,11 @@ priv fn handle_rest_snapshot(device: DeviceContext) -> http.Response needs { std
         .Ok(found) => found,
         .Err(_) => empty_list(),
     }
-    snapshot_object(healthy, version, normalize_containers(containers_raw), normalize_images(images_raw), normalize_networks(networks_raw), normalize_volumes(volumes_raw), "rest")
+    let wincontainer_version = useful_version(field_str(health, "appVersion"))
+    let health_wslc_version = useful_version(field_str(health, "wslcVersion"))
+    let runtime_wslc_version = useful_version(version)
+    let wslc_version = if !runtime_wslc_version.is_empty() { runtime_wslc_version } else { health_wslc_version }
+    snapshot_object(healthy, version, wincontainer_version, wslc_version, normalize_containers(containers_raw), normalize_images(images_raw), normalize_networks(networks_raw), normalize_volumes(volumes_raw), "rest")
 }
 
 pub fn handle_device_snapshot(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client, std.sys.Clock } {
@@ -650,6 +675,137 @@ priv fn template_string_list(input: std.json.Value) -> std.json.Value {
     std.json.Value.List { items: out }
 }
 
+priv enum TemplateEnvelopeError {
+    NotFound { template_id: str },
+    Failed { code: str, message: str },
+    Invalid { message: str },
+}
+
+priv fn template_parse_json(text: str) -> Option<std.json.Value> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => .Null }
+    if parsed.is_null() { .None } else { .Some(parsed) }
+}
+
+priv fn template_failure_reason(failure: std.json.Value) -> str {
+    let reason = field_str(failure, "reason")
+    if !reason.is_empty() { return reason }
+    let code = field_str(failure, "code")
+    if !code.is_empty() { return code }
+    ""
+}
+
+priv fn template_unwrap(root: std.json.Value) -> Result<std.json.Value, TemplateEnvelopeError> {
+    if root is .Object {
+        let success_value = field_value(root, "success")
+        let result_value = field_value(root, "result")
+        let failure_value = field_value(root, "failure")
+        let has_success = success_value is .Bool
+        let has_result_text = result_value is .Str
+        let has_failure = !failure_value.is_null()
+        if !has_success && !has_result_text && !has_failure {
+            return .Ok(root.clone())
+        }
+        let success = match success_value {
+            .Bool { value } => value,
+            _ => true,
+        }
+        if !success || has_failure {
+            let reason = template_failure_reason(failure_value)
+            let template_id = field_str(failure_value, "templateId")
+            let failure_message = field_str(failure_value, "message")
+            let guidance = field_str(root, "guidance")
+            let message: str = if !failure_message.is_empty() {
+                failure_message.clone()
+            } else if !guidance.is_empty() {
+                guidance.clone()
+            } else if !reason.is_empty() {
+                reason.clone()
+            } else {
+                "Wincontainer template operation failed"
+            }
+            if reason == "template_not_found" {
+                return .Err(.NotFound { template_id })
+            }
+            let code: str = if reason.is_empty() { "template-tool-failed" } else { reason }
+            return .Err(.Failed { code, message })
+        }
+        match result_value {
+            .Str { value } => {
+                let parsed = template_parse_json(value)
+                match parsed {
+                    .Some(found) => return .Ok(found),
+                    .None => return .Err(.Invalid { message: "Wincontainer returned an unreadable template result" }),
+                }
+            },
+            .Null => return .Err(.Invalid { message: "Wincontainer returned an empty template result" }),
+            _ => return .Ok(result_value),
+        }
+    }
+    .Ok(root.clone())
+}
+
+priv fn template_envelope_error_response(error: TemplateEnvelopeError) -> http.Response {
+    match error {
+        .NotFound { template_id } => {
+            let message: str = if template_id.is_empty() {
+                "Template not found"
+            } else {
+                "Template not found: ${template_id}"
+            }
+            with_cors(json_error_code(404, "template-not-found", message))
+        },
+        .Failed { code, message } => {
+            let status: u16 = if code.contains("invalid") || code.contains("validation") || code.contains("bad_request") { 400 } else { 502 }
+            let detail: str = if message.contains(code) { message } else { "${message} (${code})" }
+            with_cors(json_error_code(status, "template-upstream-error", detail))
+        },
+        .Invalid { message } => with_cors(json_error_code(502, "template-response-invalid", message)),
+    }
+}
+
+priv fn template_json_list(input: std.json.Value) -> std.json.Value {
+    match input {
+        .List { .. } => input,
+        _ => empty_list(),
+    }
+}
+
+priv fn template_verification_object(tpl: std.json.Value) -> std.json.Value {
+    let raw = field_value(tpl, "verification")
+    if raw is .Object { return raw }
+    match raw {
+        .Str { value } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("status", jstr(value))
+            return ob.finish()
+        },
+        _ => (),
+    }
+    let metadata = field_value(tpl, "metadata")
+    if metadata is .Object {
+        let legacy = field_value(metadata, "verification")
+        if legacy is .Object { return legacy }
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("status", jstr("unknown"))
+    ob.finish()
+}
+
+priv fn template_installability_object(tpl: std.json.Value) -> std.json.Value {
+    let raw = field_value(tpl, "installability")
+    if raw is .Object { return raw }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    let status: str = match raw {
+        .Str { value } => value,
+        _ => "unknown",
+    }
+    ob.push("status", jstr(status))
+    ob.push("reason", jstr(""))
+    ob.finish()
+}
+
 priv fn template_service_object(service: std.json.Value) -> std.json.Value {
     let ob: std.json.ObjectBuilder = std.json.object()
     let name = field_str_alts(service, "containerName", "name")
@@ -663,7 +819,7 @@ priv fn template_service_object(service: std.json.Value) -> std.json.Value {
     ob.finish()
 }
 
-priv fn template_object(tpl: std.json.Value) -> std.json.Value {
+priv fn template_summary_object(tpl: std.json.Value) -> std.json.Value {
     let services_value = field_value(tpl, "services")
     let services: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let first_image = ""
@@ -677,19 +833,219 @@ priv fn template_object(tpl: std.json.Value) -> std.json.Value {
         },
         _ => (),
     }
-    let services_list = std.json.Value.List { items: services }
-    let image = first_image
+    let explicit_image = field_str(tpl, "image")
     let name = field_str(tpl, "name")
+    let image: str = if !first_image.is_empty() {
+        first_image.clone()
+    } else if !explicit_image.is_empty() {
+        explicit_image.clone()
+    } else if services_value is .List {
+        name.clone()
+    } else {
+        ""
+    }
+    let metadata = field_value(tpl, "metadata")
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("id", jstr(field_str(tpl, "id")))
     ob.push("name", jstr(name))
     ob.push("description", jstr(field_str(tpl, "description")))
     ob.push("category", jstr(field_str(tpl, "category")))
-    ob.push("image", jstr(if image.is_empty() { name } else { image }))
+    ob.push("image", jstr(image))
     ob.push("website", jstr(field_str(tpl, "website")))
-    let metadata = field_value(tpl, "metadata")
+    ob.push("verification", template_verification_object(tpl))
+    ob.push("installability", template_installability_object(tpl))
     if metadata is .Object { ob.push("metadata", metadata) }
-    ob.push("services", services_list)
+    ob.push("services", std.json.Value.List { items: services })
+    ob.finish()
+}
+
+priv fn template_detail_strings(tpl: std.json.Value, top_key: str, metadata: std.json.Value, meta_key: str) -> std.json.Value {
+    let top = field_value(tpl, top_key)
+    if top is .List { return template_string_list(top) }
+    if metadata is .Object {
+        let legacy = field_value(metadata, meta_key)
+        if legacy is .List { return template_string_list(legacy) }
+    }
+    empty_list()
+}
+
+priv fn template_access_object(tpl: std.json.Value, metadata: std.json.Value) -> std.json.Value {
+    let legacy = std.json.Value.Null
+    if metadata is .Object { legacy = field_value(metadata, "access") }
+    let access = if field_value(tpl, "access") is .Object { field_value(tpl, "access") } else { legacy.clone() }
+    let urls = std.json.Value.Null
+    if access is .Object { urls = field_value(access, "urls") }
+    let ports = std.json.Value.Null
+    if access is .Object { ports = field_value(access, "ports") }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("urls", template_string_list(urls))
+    ob.push("ports", template_json_list(ports))
+    ob.finish()
+}
+
+priv fn template_install_ports(service: std.json.Value) -> std.json.Value {
+    let raw = field_value(service, "ports")
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match raw {
+        .List { items } => {
+            for i in 0..items.len() {
+                let port = items.get(i)
+                let ob: std.json.ObjectBuilder = std.json.object()
+                let container = field_value(port, "container")
+                if !container.is_null() { ob.push("container", container) }
+                let host = field_value(port, "host")
+                if !host.is_null() { ob.push("host", host) }
+                let protocol = field_str(port, "protocol")
+                ob.push("protocol", jstr(if protocol.is_empty() { "tcp" } else { protocol }))
+                out.push(ob.finish())
+            }
+        },
+        _ => (),
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn template_install_volumes(service: std.json.Value) -> std.json.Value {
+    let raw = field_value(service, "volumes")
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match raw {
+        .List { items } => {
+            for i in 0..items.len() {
+                let volume = items.get(i)
+                let ob: std.json.ObjectBuilder = std.json.object()
+                let name = field_str(volume, "name")
+                let path = field_str_alts(volume, "containerPath", "target")
+                ob.push("name", jstr(name))
+                ob.push("containerPath", jstr(path))
+                out.push(ob.finish())
+            }
+        },
+        _ => (),
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn template_install_parameters(install: std.json.Value) -> std.json.Value {
+    let raw = field_value(install, "parameters")
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match raw {
+        .List { items } => {
+            for i in 0..items.len() {
+                let param = items.get(i)
+                let ob: std.json.ObjectBuilder = std.json.object()
+                ob.push("name", jstr(field_str(param, "name")))
+                ob.push("label", jstr(field_str(param, "label")))
+                ob.push("type", jstr(field_str(param, "type")))
+                ob.push("target", jstr(field_str(param, "target")))
+                let required = match field_value(param, "required") {
+                    .Bool { value } => value,
+                    _ => false,
+                }
+                ob.push("required", jbool(required))
+                ob.push("default", field_value(param, "default"))
+                let service_port = field_value(param, "servicePort")
+                if !service_port.is_null() { ob.push("servicePort", service_port) }
+                let max_length = field_value(param, "maxLength")
+                if !max_length.is_null() { ob.push("maxLength", max_length) }
+                let pattern = field_str(param, "pattern")
+                if !pattern.is_empty() { ob.push("pattern", jstr(pattern)) }
+                let description = field_str(param, "description")
+                if !description.is_empty() { ob.push("description", jstr(description)) }
+                for key in ["min", "max", "minLength", "placeholder"] {
+                    let extra = field_value(param, key)
+                    if !extra.is_null() { ob.push(key, extra) }
+                }
+                let options = field_value(param, "options")
+                if options is .List { ob.push("options", options) }
+                out.push(ob.finish())
+            }
+        },
+        _ => (),
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn template_readiness_object(raw: std.json.Value) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    if raw is .Object {
+        ob.push("kind", jstr(field_str(raw, "kind")))
+        for key in ["port", "path", "expectedStatus", "timeoutMs", "initialDelayMs", "intervalMs", "retries"] {
+            let extra = field_value(raw, key)
+            if !extra.is_null() { ob.push(key, extra) }
+        }
+        let method = field_str(raw, "method")
+        if !method.is_empty() { ob.push("method", jstr(method)) }
+    } else {
+        ob.push("kind", jstr(""))
+    }
+    ob.finish()
+}
+
+priv fn template_install_object(install: std.json.Value) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    let schema_version = field_value(install, "schemaVersion")
+    if !schema_version.is_null() { ob.push("schemaVersion", schema_version) }
+    ob.push("image", jstr(field_str(install, "image")))
+    let service = field_value(install, "service")
+    let svc_ob: std.json.ObjectBuilder = std.json.object()
+    let svc_name = field_str(service, "name")
+    let container_name = field_str(service, "containerName")
+    svc_ob.push("name", jstr(svc_name))
+    svc_ob.push("containerName", jstr(if container_name.is_empty() { svc_name } else { container_name }))
+    svc_ob.push("ports", template_install_ports(service))
+    svc_ob.push("volumes", template_install_volumes(service))
+    ob.push("service", svc_ob.finish())
+    ob.push("parameters", template_install_parameters(install))
+    ob.push("requiredSecrets", template_string_list(field_value(install, "requiredSecrets")))
+    ob.push("readiness", template_readiness_object(field_value(install, "readiness")))
+    ob.finish()
+}
+
+priv fn template_detail_object(tpl: std.json.Value) -> std.json.Value {
+    let services_value = field_value(tpl, "services")
+    let services: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let first_image = ""
+    match services_value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let svc = template_service_object(items.get(i))
+                if first_image.is_empty() { first_image = field_str(svc, "image") }
+                services.push(svc)
+            }
+        },
+        _ => (),
+    }
+    let explicit_image = field_str(tpl, "image")
+    let name = field_str(tpl, "name")
+    let image: str = if !first_image.is_empty() {
+        first_image.clone()
+    } else if !explicit_image.is_empty() {
+        explicit_image.clone()
+    } else if services_value is .List {
+        name.clone()
+    } else {
+        ""
+    }
+    let metadata = field_value(tpl, "metadata")
+    let documentation_urls = template_detail_strings(tpl, "documentationUrls", metadata, "documentation_urls")
+    let setup_notes = template_detail_strings(tpl, "setupNotes", metadata, "setup_notes")
+    let access = template_access_object(tpl, metadata)
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", jstr(field_str(tpl, "id")))
+    ob.push("name", jstr(name))
+    ob.push("description", jstr(field_str(tpl, "description")))
+    ob.push("category", jstr(field_str(tpl, "category")))
+    ob.push("image", jstr(image))
+    ob.push("website", jstr(field_str(tpl, "website")))
+    ob.push("verification", template_verification_object(tpl))
+    ob.push("installability", template_installability_object(tpl))
+    ob.push("documentationUrls", documentation_urls)
+    ob.push("setupNotes", setup_notes)
+    ob.push("access", access)
+    if metadata is .Object { ob.push("metadata", metadata) }
+    ob.push("services", std.json.Value.List { items: services })
+    let install = field_value(tpl, "install")
+    if install is .Object { ob.push("install", template_install_object(install)) }
     ob.finish()
 }
 
@@ -697,7 +1053,10 @@ pub fn handle_live_templates(states: std.sync.Shared<std.sync.Mutex<Map<str, Mcp
     if device.mcp_endpoint is .None { return upstream_unavailable(device) }
     let search_call = mcp_call_or_response(states, device, "wincontainer_search_templates", empty_object())
     if search_call.response is .Some(response) { return response }
-    let root = search_call.value
+    let root = match template_unwrap(search_call.value) {
+        .Ok(found) => found,
+        .Err(error) => return template_envelope_error_response(error),
+    }
     let raw_templates = match root {
         .List { .. } => root,
         _ => field_value(root, "templates"),
@@ -706,16 +1065,37 @@ pub fn handle_live_templates(states: std.sync.Shared<std.sync.Mutex<Map<str, Mcp
     match raw_templates {
         .List { items } => {
             for i in 0..items.len() {
-                out.push(template_object(items.get(i)))
+                out.push(template_summary_object(items.get(i)))
             }
         },
-        _ => (),
+        _ => return with_cors(json_error_code(502, "template-response-invalid", "Wincontainer returned an invalid template catalog")),
     }
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("templates", std.json.Value.List { items: out })
     ob.push("source", jstr("mcp"))
     ob.push("fetchedAt", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
     with_cors(http.Response.json(200, ob.finish()))
+}
+
+pub fn handle_live_template_detail(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, template_id: str) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    if device.mcp_endpoint is .None { return upstream_unavailable(device) }
+    let args: std.json.ObjectBuilder = std.json.object()
+    args.push("templateId", jstr(template_id))
+    let call = mcp_call_or_response(states, device, "wincontainer_get_template", args.finish())
+    if call.response is .Some(response) { return response }
+    let root = match template_unwrap(call.value) {
+        .Ok(found) => found,
+        .Err(error) => return template_envelope_error_response(error),
+    }
+    let tpl = if root is .Object && field_value(root, "template") is .Object {
+        field_value(root, "template")
+    } else {
+        root
+    }
+    if !(tpl is .Object) || field_str(tpl, "id").is_empty() {
+        return with_cors(json_error_code(502, "template-response-invalid", "Wincontainer returned an invalid template detail"))
+    }
+    with_cors(http.Response.json(200, template_detail_object(tpl)))
 }
 
 priv fn rest_probe_value(response: Option<RestResponse>) -> std.json.Value {
@@ -832,7 +1212,18 @@ pub fn handle_diagnostics(states: std.sync.Shared<std.sync.Mutex<Map<str, McpSta
     }
     let tool_count: i64 = if has_mcp { supported_tool_count() } else { 0 }
     let adapter = if has_mcp { "mcp relay" } else { "rest" }
+    let gateway_version_text = match gateway_version() {
+        .Some(gateway) => useful_version(field_str(gateway, "version")),
+        .None => "",
+    }
+    let wincontainer_version = useful_version(field_str(health, "appVersion"))
+    let health_wslc_version = useful_version(field_str(health, "wslcVersion"))
+    let reported_wslc_version = useful_version(field_str_alts(version, "version", "wslcVersion"))
+    let wslc_version = if !reported_wslc_version.is_empty() { reported_wslc_version } else { health_wslc_version }
     let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("gatewayVersion", version_json(gateway_version_text))
+    ob.push("wincontainerVersion", version_json(wincontainer_version))
+    ob.push("wslcVersion", version_json(wslc_version))
     ob.push("deviceId", jstr(device.id))
     ob.push("requestedDeviceId", jstr(device.id))
     ob.push("activeDeviceId", jstr(active_device_id))

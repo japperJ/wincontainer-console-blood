@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Xunit;
 
 namespace WincontainerConsole.Tests;
@@ -29,6 +30,8 @@ public sealed class AgentListenerTests
             using var client = TestPaths.CreateAgentHttpClient();
             using var health = await client.GetAsync($"https://127.0.0.1:{port}/agent/health");
             Assert.True(health.IsSuccessStatusCode);
+            using var healthPayload = JsonDocument.Parse(await health.Content.ReadAsStringAsync());
+            Assert.Equal(ConsoleBuildInfo.Version, healthPayload.RootElement.GetProperty("version").GetString());
         }
         finally
         {

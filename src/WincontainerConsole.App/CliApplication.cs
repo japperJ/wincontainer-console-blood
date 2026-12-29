@@ -3,6 +3,7 @@ using System.Text.Json;
 using WincontainerConsole.Agent;
 using WincontainerConsole.Core;
 using WincontainerConsole.Gateway;
+using WincontainerConsole.Updates;
 
 namespace WincontainerConsole;
 
@@ -15,6 +16,7 @@ internal static class CliApplication
         "       wincontainer-console-host agent unpair [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
         "       wincontainer-console-host agent renew-cert [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
         "       wincontainer-console-host agent reset [--state-dir <path>] [--port <port>] [--upstream <url>]\n" +
+        "       wincontainer-console-host update apply --target <installed-exe> --source <downloaded-exe> --sha256 <hex> --pid <old-pid> --version <semver> [--task-name <name>] [--state-dir <path>]\n" +
         "       wincontainer-console-host gateway [run] [--state-dir <path>] [--port <port>] [--bind <address>]";
 
     public static async Task<int> RunAsync(string[] args)
@@ -23,6 +25,11 @@ internal static class CliApplication
         {
             Console.Error.WriteLine(Usage);
             return 2;
+        }
+
+        if (args[0] == "update")
+        {
+            return await RunUpdateAsync(args);
         }
 
         if (args[0] == "gateway")
@@ -118,6 +125,56 @@ internal static class CliApplication
                     $"Port {portInUse.Port} is already in use. Stop the process using that port or choose a different port with --port or WINCONTAINER_AGENT_PORT.");
                 return 3;
             });
+    }
+
+    private static async Task<int> RunUpdateAsync(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Missing update command. Expected 'apply'.");
+            Console.Error.WriteLine(Usage);
+            return 2;
+        }
+
+        if (!string.Equals(args[1], "apply", StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine(
+                args[1].StartsWith("--", StringComparison.Ordinal)
+                    ? "Missing update command. Expected 'apply'."
+                    : $"Unknown update command '{args[1]}'.");
+            Console.Error.WriteLine(Usage);
+            return 2;
+        }
+
+        if (!UpdateApplyCli.TryParse(args.Skip(2).ToArray(), out var request, out var error) || request is null)
+        {
+            Console.Error.WriteLine(error ?? "Invalid update apply arguments.");
+            Console.Error.WriteLine(Usage);
+            return 2;
+        }
+
+        try
+        {
+            var service = new UpdateApplyService(new SystemUpdateApplySystem());
+            var result = await service.ApplyAsync(request, CancellationToken.None);
+            Console.Out.WriteLine(JsonSerializer.Serialize(result, StatusJsonOptions));
+            return result.Success ? 0 : 1;
+        }
+        catch (Exception)
+        {
+            var result = new UpdateApplyResult(
+                false,
+                "failed",
+                false,
+                false,
+                UpdateApplyCodes.UpdateFailed,
+                "The update could not be applied.",
+                request.Version,
+                request.TargetPath,
+                null);
+            Console.Out.WriteLine(JsonSerializer.Serialize(result, StatusJsonOptions));
+            return 1;
+        }
     }
 
     private static async Task<int> RunGatewayAsync(string[] args)

@@ -17,6 +17,12 @@ internal static class AgentRoutes
             string.Equals(request.Path.Value, AgentProtocol.PairPath, StringComparison.OrdinalIgnoreCase);
     }
 
+    public static bool IsSelfUpdate(HttpRequest request)
+    {
+        return HttpMethods.IsPost(request.Method) &&
+            string.Equals(request.Path.Value, AgentProtocol.SelfUpdatePath, StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool IsApiPath(string path)
     {
         return path.StartsWith(AgentProtocol.ApiPathPrefix, StringComparison.OrdinalIgnoreCase);

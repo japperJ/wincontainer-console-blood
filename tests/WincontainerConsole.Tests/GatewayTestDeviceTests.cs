@@ -17,6 +17,9 @@ public sealed class GatewayTestDeviceTests
         var port = TestPaths.GetFreeTcpPort();
         await using var companion = StubCompanionServer.Start();
         companion.ContainerCount = 3;
+        companion.AppVersion = "WinContainers WSLC";
+        companion.WslcVersion = "wslc 3.0.5.0-test";
+        companion.AgentVersion = "2.3.4-agent";
         try
         {
             await using var gateway = await GatewayProcess.StartAsync(port, stateDirectory);
@@ -33,7 +36,10 @@ public sealed class GatewayTestDeviceTests
             var body = response.Json();
             Assert.Equal(deviceId, body.GetProperty("deviceId").GetString());
             Assert.Equal("ready", body.GetProperty("state").GetString());
-            Assert.Equal("1.2.3-test", body.GetProperty("wincontainerVersion").GetString());
+            Assert.Equal("WinContainers WSLC", body.GetProperty("wincontainerVersion").GetString());
+            Assert.Equal("wslc 3.0.5.0-test", body.GetProperty("wslcVersion").GetString());
+            Assert.Equal(ConsoleBuildInfo.Version, body.GetProperty("gatewayVersion").GetString());
+            Assert.Equal("2.3.4-agent", body.GetProperty("agentVersion").GetString());
             Assert.Equal(3, body.GetProperty("containerCount").GetInt32());
             Assert.Equal(registryBefore, await File.ReadAllBytesAsync(registryPath));
 
@@ -344,6 +350,61 @@ public sealed class GatewayTestDeviceTests
     }
 
     [Fact]
+    public async Task Gateway_test_reports_only_available_or_useful_versions_for_each_component()
+    {
+        var tempDirectory = TestPaths.NewTempDirectory(nameof(Gateway_test_reports_only_available_or_useful_versions_for_each_component));
+        var stateDirectory = Path.Combine(tempDirectory, "gateway-state");
+        var port = TestPaths.GetFreeTcpPort();
+        await using var companion = StubCompanionServer.Start();
+        try
+        {
+            await using var gateway = await GatewayProcess.StartAsync(port, stateDirectory);
+            using var client = new GatewayClient(port);
+            var deviceId = await PairAsync(client, companion);
+
+            companion.AppVersion = "unknown";
+            companion.WslcVersion = "not available";
+            companion.AgentVersion = " ";
+            var unavailable = await client.PostAsync($"/api/devices/{deviceId}/test", null);
+            Assert.Equal(HttpStatusCode.OK, unavailable.StatusCode);
+            var unavailableBody = unavailable.Json();
+            Assert.Equal("ready", unavailableBody.GetProperty("state").GetString());
+            Assert.False(unavailableBody.TryGetProperty("wincontainerVersion", out _));
+            Assert.False(unavailableBody.TryGetProperty("wslcVersion", out _));
+            Assert.False(unavailableBody.TryGetProperty("agentVersion", out _));
+            Assert.Equal(ConsoleBuildInfo.Version, unavailableBody.GetProperty("gatewayVersion").GetString());
+
+            companion.AppVersion = null;
+            companion.WslcVersion = "wslc 4.0.0.0";
+            companion.AgentVersion = null;
+            var missing = await client.PostAsync($"/api/devices/{deviceId}/test", null);
+            Assert.Equal(HttpStatusCode.OK, missing.StatusCode);
+            var missingBody = missing.Json();
+            Assert.Equal("ready", missingBody.GetProperty("state").GetString());
+            Assert.False(missingBody.TryGetProperty("wincontainerVersion", out _));
+            Assert.Equal("wslc 4.0.0.0", missingBody.GetProperty("wslcVersion").GetString());
+            Assert.False(missingBody.TryGetProperty("agentVersion", out _));
+            Assert.Equal(ConsoleBuildInfo.Version, missingBody.GetProperty("gatewayVersion").GetString());
+
+            companion.AppVersion = "WinContainers WSLC";
+            companion.WslcVersion = "";
+            companion.AgentVersion = "1.0.0-agent";
+            var partial = await client.PostAsync($"/api/devices/{deviceId}/test", null);
+            Assert.Equal(HttpStatusCode.OK, partial.StatusCode);
+            var partialBody = partial.Json();
+            Assert.Equal("ready", partialBody.GetProperty("state").GetString());
+            Assert.Equal("WinContainers WSLC", partialBody.GetProperty("wincontainerVersion").GetString());
+            Assert.False(partialBody.TryGetProperty("wslcVersion", out _));
+            Assert.Equal("1.0.0-agent", partialBody.GetProperty("agentVersion").GetString());
+            Assert.Equal(ConsoleBuildInfo.Version, partialBody.GetProperty("gatewayVersion").GetString());
+        }
+        finally
+        {
+            TestPaths.TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    [Fact]
     public async Task Gateway_probes_real_companion_agent_end_to_end_and_reflects_upstream_and_unpair_changes()
     {
         const string testName = nameof(Gateway_probes_real_companion_agent_end_to_end_and_reflects_upstream_and_unpair_changes);
@@ -387,7 +448,10 @@ public sealed class GatewayTestDeviceTests
             var deviceId = createBody.GetProperty("device").GetProperty("id").GetString()!;
             var initialTest = createBody.GetProperty("test");
             Assert.Equal("ready", initialTest.GetProperty("state").GetString());
-            Assert.Equal("1.2.3-real", initialTest.GetProperty("wincontainerVersion").GetString());
+            Assert.Equal("WinContainers WSLC", initialTest.GetProperty("wincontainerVersion").GetString());
+            Assert.Equal("1.2.3-real", initialTest.GetProperty("wslcVersion").GetString());
+            Assert.Equal(ConsoleBuildInfo.Version, initialTest.GetProperty("gatewayVersion").GetString());
+            Assert.Equal(ConsoleBuildInfo.Version, initialTest.GetProperty("agentVersion").GetString());
             Assert.Equal(2, initialTest.GetProperty("containerCount").GetInt32());
 
             var registryPath = Path.Combine(gatewayStateDirectory, "registry.json");
@@ -399,6 +463,9 @@ public sealed class GatewayTestDeviceTests
             var stoppedBody = stoppedTest.Json();
             Assert.Equal("wincontainer-not-running", stoppedBody.GetProperty("state").GetString());
             Assert.False(stoppedBody.TryGetProperty("wincontainerVersion", out _));
+            Assert.False(stoppedBody.TryGetProperty("wslcVersion", out _));
+            Assert.False(stoppedBody.TryGetProperty("gatewayVersion", out _));
+            Assert.False(stoppedBody.TryGetProperty("agentVersion", out _));
             Assert.False(stoppedBody.TryGetProperty("containerCount", out _));
 
             var unpair = await AgentProcess.RunCliAsync(
@@ -414,6 +481,9 @@ public sealed class GatewayTestDeviceTests
             var revokedBody = revokedTest.Json();
             Assert.Equal("pairing-revoked", revokedBody.GetProperty("state").GetString());
             Assert.False(revokedBody.TryGetProperty("wincontainerVersion", out _));
+            Assert.False(revokedBody.TryGetProperty("wslcVersion", out _));
+            Assert.False(revokedBody.TryGetProperty("gatewayVersion", out _));
+            Assert.False(revokedBody.TryGetProperty("agentVersion", out _));
             Assert.False(revokedBody.TryGetProperty("containerCount", out _));
 
             Assert.Equal(registryBefore, await File.ReadAllBytesAsync(registryPath));
@@ -462,5 +532,10 @@ public sealed class GatewayTestDeviceTests
         var body = response.Json();
         Assert.Equal(deviceId, body.GetProperty("deviceId").GetString());
         Assert.Equal(expectedState, body.GetProperty("state").GetString());
+        Assert.False(body.TryGetProperty("wincontainerVersion", out _));
+        Assert.False(body.TryGetProperty("wslcVersion", out _));
+        Assert.False(body.TryGetProperty("gatewayVersion", out _));
+        Assert.False(body.TryGetProperty("agentVersion", out _));
+        Assert.False(body.TryGetProperty("containerCount", out _));
     }
 }

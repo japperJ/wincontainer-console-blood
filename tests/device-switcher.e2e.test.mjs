@@ -440,7 +440,7 @@ test('Fixture Mode presents only the synthetic demo device in the switcher and k
   await page.getByText('wincontainer-console').first().waitFor({ state: 'visible' });
   assert.equal(await page.locator('#switcher-device-name').innerText(), 'Demo Device');
   assert.equal(await page.locator('#switcher-device-state').innerText(), 'Read-only demo');
-  assert.equal(await page.locator('#switcher-device-version').innerText(), 'wslc 2.9.4.0 (fixture)');
+  assert.equal(await page.locator('#switcher-device-version').innerText(), 'Wincontainer version WinContainers WSLC (fixture) · WSLC version wslc 2.9.4.0 (fixture)');
 
   await page.locator('#device-switcher-button').click();
   const items = page.getByRole('menuitemradio');
@@ -531,7 +531,9 @@ test('Manage Devices lists the Local Device without actions and Add Windows Devi
   await addedRow.waitFor({ state: 'visible' });
   assert.match(await addedRow.innerText(), /Lab PC/);
   assert.match(await addedRow.innerText(), /10\.0\.0\.25:5443/);
-  await addedRow.getByText(/Wincontainer 2\.4\.1/).waitFor({ state: 'visible' });
+  await addedRow.getByText(/Wincontainer version 2\.4\.1/).waitFor({ state: 'visible' });
+  assert.match(await addedRow.innerText(), /Gateway version 3\.1\.4/);
+  assert.match(await addedRow.innerText(), /WSLC version wslc 2\.9\.4\.0/);
   assert.match(await addedRow.innerText(), /4 containers/);
   assert.match(await addedRow.innerText(), /Ready/);
 
@@ -554,7 +556,7 @@ test('Manage Devices lists the Local Device without actions and Add Windows Devi
   const addedItem = page.getByRole('menuitemradio', { name: /Lab PC/ });
   await addedItem.waitFor({ state: 'visible' });
   await addedItem.getByText('Ready', { exact: true }).waitFor({ state: 'visible' });
-  await addedItem.getByText(/Wincontainer 2\.4\.1/).waitFor({ state: 'visible' });
+  await addedItem.getByText(/Wincontainer version 2\.4\.1/).waitFor({ state: 'visible' });
   assert.match(await addedItem.innerText(), /4 containers/);
 });
 
@@ -578,7 +580,7 @@ test('Manage Devices tests connections, edits metadata and address, rejects iden
 
   stack.gateway.setProbe(remoteId, { wincontainerVersion: '3.2.1', containerCount: 7 });
   await row.getByRole('button', { name: 'Test Connection' }).click();
-  await row.getByText('Wincontainer 3.2.1').waitFor({ state: 'visible' });
+  await row.getByText('Wincontainer version 3.2.1').waitFor({ state: 'visible' });
   assert.match(await row.innerText(), /7 containers/);
   assert.match(await row.innerText(), /Ready/);
   assert.equal(testRequests().length, probeCountBeforeTest + 1, 'Test Connection probes exactly once');
@@ -621,7 +623,7 @@ test('Manage Devices tests connections, edits metadata and address, rejects iden
   await editDialog.getByRole('button', { name: 'Save Changes' }).click();
   await editDialog.waitFor({ state: 'hidden' });
   await row.getByText('10.0.0.55:6443').waitFor({ state: 'visible' });
-  await row.getByText('Wincontainer 4.5.6').waitFor({ state: 'visible' });
+  await row.getByText('Wincontainer version 4.5.6').waitFor({ state: 'visible' });
   await row.getByText('9 containers').waitFor({ state: 'visible' });
   await row.getByText('Ready').waitFor({ state: 'visible' });
   const addressPuts = putRequests();
@@ -1553,6 +1555,109 @@ test('removing the active remote device falls back to the Local Device and forge
   assert.equal(await page.getByText('remote-web').count(), 0);
 });
 
+test('Diagnostics and device details explicitly label Gateway, Wincontainer, and WSLC versions for Local and Remote Devices', { timeout: 90000 }, async (t) => {
+  const remoteId = '11111111-1111-4111-8111-111111111111';
+  const stack = await startStack(t);
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByText('api-web').first().waitFor({ state: 'visible' });
+  const switcher = page.locator('#device-switcher-button');
+  const localSwitcherText = await switcher.innerText();
+  assert.match(localSwitcherText, /Wincontainer version WinContainers WSLC/);
+  assert.match(localSwitcherText, /WSLC version wslc 2\.9\.4\.0/);
+  assert.equal(await page.locator('#runtime-version').innerText(), 'Wincontainer version WinContainers WSLC · WSLC version wslc 2.9.4.0');
+
+  const localDiagnostics = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/diagnostics' && response.status() === 200);
+  await page.locator('.nav-item[data-view="diagnostics"]').click();
+  await localDiagnostics;
+  const endpoints = page.locator('#diagnostics-endpoints');
+  await endpoints.locator('.endpoint-row').filter({ hasText: 'Gateway version' }).waitFor({ state: 'visible' });
+  const localEndpoints = await endpoints.innerText();
+  assert.match(localEndpoints, /Gateway version\s+3\.1\.4/);
+  assert.match(localEndpoints, /Wincontainer version\s+WinContainers WSLC/);
+  assert.match(localEndpoints, /WSLC version\s+wslc 2\.9\.4\.0/);
+
+  await switcher.click();
+  await page.getByRole('menuitemradio', { name: /Office PC/ }).click();
+  await page.getByRole('button', { name: /Active Device.*Office PC/ }).waitFor({ state: 'visible' });
+  const remoteDiagnostics = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/diagnostics' && response.status() === 200 && response.request().headers()['x-wincontainer-device'] === remoteId);
+  await page.locator('.nav-item[data-view="overview"]').click();
+  await page.locator('.nav-item[data-view="diagnostics"]').click();
+  await remoteDiagnostics;
+  await endpoints.locator('.endpoint-row').filter({ hasText: 'Gateway version' }).waitFor({ state: 'visible' });
+  const remoteEndpoints = await endpoints.innerText();
+  assert.match(remoteEndpoints, /Gateway version\s+3\.1\.4/);
+  assert.match(remoteEndpoints, /Wincontainer version\s+WinContainers WSLC/);
+  assert.match(remoteEndpoints, /WSLC version\s+wslc 2\.9\.4\.0/);
+
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitem', { name: 'Manage Devices' }).click();
+  const manage = page.getByRole('dialog', { name: 'Manage Devices' });
+  await manage.waitFor({ state: 'visible' });
+  const row = manage.locator(`[data-device-row="${remoteId}"]`);
+  await row.getByRole('button', { name: 'Test Connection' }).click();
+  await row.getByText(/Gateway version 3\.1\.4/).waitFor({ state: 'visible' });
+  const rowText = await row.innerText();
+  assert.match(rowText, /Gateway version 3\.1\.4/);
+  assert.match(rowText, /Wincontainer version 1\.0\.0/);
+  assert.match(rowText, /WSLC version wslc 2\.9\.4\.0/);
+});
+
+test('Missing Gateway version and legacy probe shapes display Unknown with explicit labels', { timeout: 90000 }, async (t) => {
+  const remoteId = '11111111-1111-4111-8111-111111111111';
+  const stack = await startStack(t, {
+    remoteOptions: { appVersion: '' },
+    gatewayOptions: {
+      gatewayVersion: null,
+      probes: { [remoteId]: { legacyProbe: true } },
+    },
+  });
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByText('api-web').first().waitFor({ state: 'visible' });
+  const diagnosticsResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/diagnostics' && response.status() === 200);
+  await page.locator('.nav-item[data-view="diagnostics"]').click();
+  await diagnosticsResponse;
+  const endpoints = page.locator('#diagnostics-endpoints');
+  await endpoints.locator('.endpoint-row').filter({ hasText: 'Gateway version' }).waitFor({ state: 'visible' });
+  const localEndpoints = await endpoints.innerText();
+  assert.match(localEndpoints, /Gateway version\s+Unknown/);
+  assert.match(localEndpoints, /Wincontainer version\s+WinContainers WSLC/);
+  assert.match(localEndpoints, /WSLC version\s+wslc 2\.9\.4\.0/);
+
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitemradio', { name: /Office PC/ }).click();
+  await page.getByRole('button', { name: /Active Device.*Office PC/ }).waitFor({ state: 'visible' });
+  const remoteDiagnostics = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/diagnostics' && response.status() === 200 && response.request().headers()['x-wincontainer-device'] === remoteId);
+  await page.locator('.nav-item[data-view="overview"]').click();
+  await page.locator('.nav-item[data-view="diagnostics"]').click();
+  await remoteDiagnostics;
+  await endpoints.locator('.endpoint-row').filter({ hasText: 'Gateway version' }).waitFor({ state: 'visible' });
+  const remoteEndpoints = await endpoints.innerText();
+  assert.match(remoteEndpoints, /Gateway version\s+Unknown/);
+  assert.match(remoteEndpoints, /Wincontainer version\s+Unknown/);
+  assert.match(remoteEndpoints, /WSLC version\s+wslc 2\.9\.4\.0/);
+
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitem', { name: 'Manage Devices' }).click();
+  const manage = page.getByRole('dialog', { name: 'Manage Devices' });
+  await manage.waitFor({ state: 'visible' });
+  const row = manage.locator(`[data-device-row="${remoteId}"]`);
+  await row.getByRole('button', { name: 'Test Connection' }).click();
+  await row.getByText(/WSLC version 1\.0\.0/).waitFor({ state: 'visible' });
+  const rowText = await row.innerText();
+  assert.match(rowText, /Gateway version Unknown/);
+  assert.match(rowText, /Wincontainer version Unknown/);
+  assert.match(rowText, /WSLC version 1\.0\.0/);
+  assert.doesNotMatch(rowText, /Wincontainer version 1\.0\.0/, 'legacy WSLC value must not be relabeled as Wincontainer version');
+});
+
 test('Manage Devices lists remote states and Test Connection explains each failure state', { timeout: 60000 }, async (t) => {
   const remoteId = '11111111-1111-4111-8111-111111111111';
   const stack = await startStack(t, { gatewayOptions: { probes: { [remoteId]: { state: 'pairing-revoked', omitVersion: true } } } });
@@ -1568,7 +1673,7 @@ test('Manage Devices lists remote states and Test Connection explains each failu
   const manage = page.getByRole('dialog', { name: 'Manage Devices' });
   await manage.waitFor({ state: 'visible' });
   const localRow = manage.locator('[data-device-row="local"]');
-  assert.match(await localRow.innerText(), /Local Device · Connected · wslc 2\.9\.4\.0 · 2 containers · Active Device/);
+  assert.match(await localRow.innerText(), /Local Device · Connected · Wincontainer version WinContainers WSLC · WSLC version wslc 2\.9\.4\.0 · 2 containers · Active Device/);
   assert.equal(await localRow.getByRole('button').count(), 0, 'Local Device has no edit, test, or remove actions');
   const row = manage.locator(`[data-device-row="${remoteId}"]`);
   await row.getByText('Pairing revoked').waitFor({ state: 'visible' });

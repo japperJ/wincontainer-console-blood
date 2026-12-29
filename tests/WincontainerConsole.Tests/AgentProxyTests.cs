@@ -455,6 +455,7 @@ public sealed class AgentProxyTests
             using var payload = JsonDocument.Parse(await health.Content.ReadAsStringAsync());
             Assert.Equal("Wincontainer Companion Agent", payload.RootElement.GetProperty("product").GetString());
             Assert.Equal("1", payload.RootElement.GetProperty("protocolVersion").GetString());
+            Assert.Equal(ConsoleBuildInfo.Version, payload.RootElement.GetProperty("version").GetString());
         }
 
         Assert.False(agent.Process.HasExited);

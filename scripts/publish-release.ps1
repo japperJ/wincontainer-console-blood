@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
+    [string]$Version,
     [switch]$DryRun
 )
 
@@ -17,6 +18,19 @@ elseif (-not [System.IO.Path]::IsPathRooted($OutputDirectory)) {
 }
 $outputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
 $expectedExecutable = Join-Path $outputDirectory 'wincontainer-console-host.exe'
+
+$buildVersion = $null
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $buildVersion = $Version.Trim()
+    if ($buildVersion.Length -gt 1 -and ($buildVersion[0] -eq 'v' -or $buildVersion[0] -eq 'V')) {
+        $buildVersion = $buildVersion.Substring(1)
+    }
+    if ($buildVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$') {
+        [Console]::Error.WriteLine("ERROR: Version '$Version' must look like a semantic version such as 1.2.3 or v1.2.3-rc.1.")
+        exit 2
+    }
+}
+
 $publishArguments = @(
     'publish', $projectPath,
     '-c', 'Release',
@@ -30,9 +44,12 @@ $publishArguments = @(
     '-o', $outputDirectory,
     '--nologo'
 )
+if ($null -ne $buildVersion) {
+    $publishArguments += "-p:ConsoleBuildVersion=$buildVersion"
+}
 
 if ($DryRun) {
-    [pscustomobject]@{
+    $dryRunPlan = [ordered]@{
         dryRun = $true
         project = $projectPath
         outputDirectory = $outputDirectory
@@ -41,7 +58,11 @@ if ($DryRun) {
         singleFile = $true
         expectedExecutable = $expectedExecutable
         publishArguments = $publishArguments
-    } | ConvertTo-Json -Depth 5
+    }
+    if ($null -ne $buildVersion) {
+        $dryRunPlan['version'] = $buildVersion
+    }
+    [pscustomobject]$dryRunPlan | ConvertTo-Json -Depth 5
     exit 0
 }
 

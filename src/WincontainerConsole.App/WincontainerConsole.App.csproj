@@ -7,6 +7,10 @@
     <RootNamespace>WincontainerConsole</RootNamespace>
     <AssemblyName>wincontainer-console-host</AssemblyName>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <ConsoleBuildVersion Condition="'$(ConsoleBuildVersion)' == ''">0.0.0-dev</ConsoleBuildVersion>
+    <Version>$(ConsoleBuildVersion)</Version>
+    <InformationalVersion>$(ConsoleBuildVersion)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
     <SelfContained>true</SelfContained>

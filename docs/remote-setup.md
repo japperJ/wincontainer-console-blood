@@ -290,7 +290,9 @@ Delete the downloaded zip and sidecars and download them again. Never run a pack
 
 ### Update the agent later
 
-Download the latest release zip, extract it, and double-click `Install-WincontainerRemote.cmd` again, or rerun the authenticated bootstrap one-liner. The installer replaces the executable, refreshes the logon task, restarts the agent, and keeps the state directory and pairing identity. If pairing was removed or expired, generate a new code with `agent pair` or the installer.
+Once a Companion Agent is running a release that includes self-update, update it from Wincontainer Console **Diagnostics**: select the Remote Device and use **Update remote Agent** for the latest stable release, or the optional exact `vX.Y.Z` tag field. The Console Gateway PC must have access to the private GitHub repository and GitHub authentication (`gh auth login`, or `GITHUB_TOKEN`/`GH_TOKEN` available to the Gateway). The Gateway downloads the fixed `wincontainer-console-host.exe` release asset, verifies GitHub's SHA-256 digest, sends it over pinned TLS with the Device Token, and the Agent verifies it again, replaces itself with rollback, and restarts its scheduled task. Pairing, identity, and state are preserved; no re-pairing or rerun on the VM is needed. This updates only the Companion Agent—not Local Device, Gateway, Console, Wincontainer, or containers.
+
+An Agent installed from an older release that predates self-update returns `404` and fails with `update-not-supported`. Update it once manually: download the latest release zip, extract it, and double-click `Install-WincontainerRemote.cmd` again, or rerun the authenticated bootstrap one-liner. After that one-time upgrade, future updates work from Diagnostics. The manual installer remains available as recovery if a self-update helper or restart fails; it replaces the executable, refreshes the logon task, restarts the agent, and keeps the state directory and pairing identity. If pairing was removed or expired, generate a new code with `agent pair` or the installer.
 
 ### Uninstall the agent
 

@@ -39,7 +39,8 @@ The script publishes the `Release`/`win-x64` self-contained single-file host int
 Options:
 
 - `-OutputDirectory <path>` publishes to another directory. The script refuses to clear a drive root, the repository root, or an empty path. Relative paths resolve against the current directory.
-- `-DryRun` prints the publish plan as JSON without running `dotnet publish`.
+- `-Version <version>` embeds a semantic build version such as `v1.0.0` or `1.2.3-rc.1` (a leading `v` is stripped and the value is validated as `major.minor.patch` with an optional suffix). The Gateway and Agent report this value through `GET /api/gateway/version` and `GET /agent/health`. Without `-Version`, the host uses the development fallback `0.0.0-dev`; `.NET` `+commit` metadata is omitted.
+- `-DryRun` prints the publish plan as JSON without running `dotnet publish`; the plan includes `version` only when `-Version` is supplied.
 
 Copy the published executable to the Console PC and each Remote Device, or run the installer scripts from a checkout containing the `publish\win-x64` output. The executable provides both modes:
 
@@ -199,6 +200,16 @@ curl.exe -s http://127.0.0.1:5444/api/devices
 
 The Gateway listens only on loopback (`127.0.0.1:5444` by default). It refuses non-loopback bind addresses with exit code `2`. Do not expose port `5444` or add a firewall rule for it.
 
+### Register or repair the Gateway startup task from Diagnostics
+
+`scripts/install-gateway.ps1` already creates the per-user sign-in task **Wincontainer Console Gateway** when it installs the Gateway. If you started a Gateway manually with `wincontainer-console-host.exe gateway run` (for example from a shell or a development build) instead of using the installer, or you want to repair an unregistered task, open **Diagnostics** in the Console UI and use **Install Gateway startup task** (or **Repair Gateway startup task** when it is already installed). No elevation or UAC prompt is needed.
+
+- The status comes from the running local Gateway (`GET /api/gateway/startup-task`); the Console proxies this device-independent route and reports a status of **Installed**, **Not installed**, or **Unknown** when the Gateway is unreachable or cannot inspect the task. A running manual Gateway process is not considered task-managed until the task is registered.
+- Registration writes a hidden PowerShell runner into the Gateway state directory and replaces the **Wincontainer Console Gateway** task for the current interactive user. It uses the running host executable path and current Gateway state directory, with the same task security properties as the installer (`InteractiveToken`, `LeastPrivilege`, `IgnoreNew`, starts on battery, no execution time limit).
+- Registration only schedules the Gateway to start at the next interactive sign-in. It does **not** stop the currently running Gateway and does **not** start a second Gateway now, so there is no interruption or `5444` port conflict. The current process keeps serving until you sign out or stop it yourself; after the next sign-in, the task starts the Gateway.
+- The control applies only to the local Console Gateway. The remote **Wincontainer Companion Agent** startup task is already installed on each Remote Device by the remote setup (`Install-WincontainerRemote.cmd` / `scripts/install-agent.ps1`); the Gateway Diagnostics control never modifies a Remote Device.
+- Repairing the task does not update the Gateway executable; follow [Manual updates, reinstall, and identity reset](#manual-updates-reinstall-and-identity-reset) to update builds.
+
 ## Run the Console and connect to the Gateway
 
 Build and start the Blood Console server on the Console PC as described in the README, for example with `run-native.ps1` or by setting `WINCONTAINER_CONSOLE_WEB=web` and running `console.exe`. The native Windows Console path and the Local Device remain supported.
@@ -239,7 +250,7 @@ The Console backend test suite verifies both the loopback default and that a non
 
    Confirm the fingerprint comparison before submitting. The Gateway validates the presented leaf certificate's SubjectPublicKeyInfo SHA-256 against the confirmed short fingerprint **before** sending the Pairing Code or storing anything. On a mismatch it fails with `identity-changed`, stores nothing, and does not send the code. Do not retry by ignoring a fingerprint mismatch; re-read the fingerprint on the device or correct the address.
 
-4. Pairing verifies protocol compatibility, exchanges the code for the Device Token, stores the full SPKI pin and DPAPI-protected token in the Device Registry, and probes the new device. A successful pairing is added to the switcher and Manage Devices with its state, Wincontainer version, and container count when available. Pairing succeeds even if Wincontainer is stopped; the new device then shows `wincontainer-not-running` until Wincontainer starts.
+4. Pairing verifies protocol compatibility, exchanges the code for the Device Token, stores the full SPKI pin and DPAPI-protected token in the Device Registry, and probes the new device. A successful pairing is added to the switcher and Manage Devices with its state and, when the probe is `ready`, separately labeled Gateway version, Wincontainer version, WSLC version, and container count when available. Pairing succeeds even if Wincontainer is stopped; the new device then shows `wincontainer-not-running` until Wincontainer starts.
 
 Failures store nothing: validation errors return `400 invalid-request`, fingerprint mismatch `409 identity-changed`, incompatible Agent `409 incompatible-companion`, unreachable Agent `502 device-offline`, and expired, used, or wrong codes are reported as pairing errors (`pairing-code-expired`, `pairing-code-used`, `invalid-pairing-code`). Issue a fresh code with `agent pair` if the code expires or has already been used.
 
@@ -256,7 +267,7 @@ Open the Device switcher or **Manage Devices** in the Console UI:
   - A display-name-only edit updates metadata without contacting the device and returns no probe result.
   - Changing host or port probes the new address using the retained pinned certificate and stored Device Token (about three seconds). If the new address presents a different certificate key (`identity-changed`), the edit is rejected and the old address, name, pin, and token remain unchanged. An unreachable new address is still saved and reported as `device-offline`, so it can be corrected later.
   - Editing never re-pins or replaces credentials automatically. If a device's address changes, update host/port; if its identity changed, use pairing with a fresh code and confirmed fingerprint rather than trying to bypass the mismatch.
-- **Test Connection** probes the device without modifying the registry (about three seconds) and reports the current state, Wincontainer version, and container count when available. Inactive devices are also probed when the switcher opens or after a switch.
+- **Test Connection** probes the device without modifying the registry (about three seconds) and reports the current state and, when `ready`, the Gateway version, Wincontainer version, WSLC version, and container count when available. Inactive devices are also probed when the switcher opens or after a switch.
 - **Remove** requires confirmation and deletes only the Console's local registry record, pin, and encrypted Device Token. It does not contact or change the Remote Device. If the removed device was active, the Active Device falls back to the Local Device. The Remote Device keeps its identity and token until you revoke it with `agent unpair` (or `agent reset`) on that device. Remove a decommissioned or reassigned device locally **and** run `agent unpair` on the Remote Device. Removing a device also evicts its Console MCP session state.
 
 Device Tokens, Pairing Codes, and certificate pins are never displayed in the browser, returned by management APIs, or included in logs.
@@ -278,6 +289,18 @@ These states can appear in the switcher/Manage Devices probe results, device API
 | `unavailable` | Unavailable (diagnostics fallback) | `/api/diagnostics` received a non-JSON 4xx from a probe and had no structured error code; not a Probe state. | Inspect the detailed diagnostics status and Console/Gateway logs; verify the Gateway and Agent are current and reachable. |
 
 The Console UI also uses transient states internally: `checking` displays **Checking…**, and `probe-timeout`/`request-timeout` display as **Offline**; these are request lifecycle markers rather than persisted device states. Related structured API errors include `device-local-only` (a Device-Local operation was attempted on a Remote Device; use the Local Device), `local-device-immutable` (attempted edit/remove of the Local Device), and `invalid-request` for input validation.
+
+### Component versions and Diagnostics
+
+The Console keeps three component versions distinct and labels them explicitly:
+
+- **Gateway version** — the Console Gateway reports its own build through loopback `GET /api/gateway/version` (`{"product":"Wincontainer Console","version":"...","protocolVersion":"1"}`). The Diagnostics view queries this endpoint for both Local and Remote Devices. If the Gateway is unreachable, the Gateway version is shown as `Unknown`; Local Device diagnostics still load, while Remote Device diagnostics can return `console-gateway-unavailable`.
+- **Wincontainer version** — taken from Wincontainer's `/api/health` `appVersion` value. The Console reports it as provided (trimmed) and never invents or rewrites it. Upstream Wincontainer builds may report a product label such as `WinContainers WSLC` instead of a semantic version.
+- **WSLC version** — the WSLC runtime version from `/api/health` `wslcVersion`, falling back to the MCP `get_version` result or REST `/api/runtime/version`. Snapshot `version` is retained for compatibility and still represents this WSLC runtime version.
+
+The top bar and overview show `Wincontainer version … · WSLC version …`; switcher probe details add `Gateway version …`. Diagnostics shows endpoint rows labeled `Gateway version`, `Wincontainer version`, and `WSLC version`. Any missing, blank, `unknown`, `unavailable`, or `not available` value displays as `Unknown`, and probe failure states do not report versions. The Gateway probe also records the remote Companion Agent's optional build version (`agentVersion`) from `GET /agent/health`; Gateway and Agent share one executable but may be updated independently, so each reports its own version. For Remote Devices, Diagnostics shows that Agent version (or `Unknown`) and provides **Update remote Agent**; see [Remote Companion Agent updates from Diagnostics](#remote-companion-agent-updates-from-diagnostics).
+
+The Console API keeps old contracts compatible: `/api/snapshot` retains `version` and adds `wincontainerVersion` and `wslcVersion`; `/api/diagnostics` adds optional `gatewayVersion`, `wincontainerVersion`, and `wslcVersion` fields; probe results add optional `wslcVersion`, `gatewayVersion`, and `agentVersion` while retaining `wincontainerVersion` (now specifically the Wincontainer `appVersion`). A legacy probe or snapshot that only has the old WSLC runtime value in `wincontainerVersion` (or snapshot `version`) is treated as WSLC only, not relabeled as a Wincontainer version; missing versions stay `Unknown`.
 
 ### Gateway-down Local Device continuity
 
@@ -359,17 +382,29 @@ A single Console can manage multiple Remote Devices (one Agent per PC), and each
 
 ## Manual updates, reinstall, and identity reset
 
-There is **no auto-updater**. The executable, installers, runners, sign-in tasks, firewall rule, and certificate/identity lifecycle do not update themselves in the background. Certificate reissue at startup (when missing, corrupt, near expiry, or missing SAN entries) reuses the existing key and does not require re-pairing; it is not a software update.
+There is **no background auto-updater**. The executable, installers, runners, sign-in tasks, firewall rule, and certificate/identity lifecycle do not update themselves silently. Certificate reissue at startup (when missing, corrupt, near expiry, or missing SAN entries) reuses the existing key and does not require re-pairing; it is not a software update.
 
-To update the Agent or Gateway:
+Remote Companion Agents can be updated on demand from Console Diagnostics (see below). The Gateway, the Blood Console server, and Agents from older releases without self-update support are updated manually as follows.
 
-1. Publish a new `wincontainer-console-host.exe` with `scripts\publish-release.ps1`.
+### Remote Companion Agent updates from Diagnostics
+
+This action updates **only** the Companion Agent executable (`wincontainer-console-host.exe`) on a Remote Device (remote Windows x64 host installed through the remote setup). It does not update Local Device, the Gateway, the Console server, Wincontainer, or containers, and it does not change protocol 1 compatibility.
+
+- **One-time prerequisite for older Agents:** an Agent installed from a release that predates self-update does not implement `POST /agent/self-update` and returns `404`. The update job fails with `update-not-supported`; update that Agent once manually with the new release setup package (see the manual steps below and [docs/remote-setup.md](remote-setup.md#update-the-agent-later)). After that one-time upgrade, future updates can be started from Diagnostics.
+- **Gateway prerequisite:** the private project repository requires GitHub access on the Gateway PC. The Gateway resolves a token from `GITHUB_TOKEN`, then `GH_TOKEN`, or `gh auth token` (run `gh auth login` for that Windows user) and caches the resolved token until the Gateway restarts. It downloads only the fixed project release asset `wincontainer-console-host.exe`, verifies the release's GitHub SHA-256 digest and size, and refuses oversized (over 300 MiB) or mismatched downloads.
+- **Triggering:** Diagnostics shows each Remote Device's reported Agent version (or `Unknown`). **Update remote Agent** targets the latest stable release; an optional advanced field accepts an exact strict `vX.Y.Z` tag (pre-release/build suffixes allowed). The Console proxies the request to the local Gateway, which allows one update per device; `409 update-in-progress` means a job is already active, and `503 console-gateway-unavailable` means the local Gateway is unreachable (Local Device remains available).
+- **What happens:** the Gateway sends the verified executable over pinned TLS to the Agent's `/agent/self-update` endpoint with the Device Token. The Agent checks the content type, version, SHA-256, and Windows executable header, stages the exe under its state directory, launches the staged exe as `update apply`, responds `202`, and shuts down. The helper waits for the old process to exit, backs up the installed exe, copies and verifies the new exe, and then restarts the **Wincontainer Companion Agent** scheduled task (falling back to starting a detached Agent process if the task cannot be started). Pairing identity, keys, certificate, registry state, and Agent configuration are preserved, so there is no re-pairing or manual setup rerun on the VM.
+- **Result and recovery:** the Gateway polls Agent health for up to 90 seconds and reports `completed` once the reported Agent version matches the target, with progress `queued` → `downloading` → `sending` → `restarting`. A timeout (`update-restart-timeout`) means the new Agent has not reported the target version yet; check the device status before retrying. If copying or hash verification fails, the helper restores the previous executable and reports an error such as `rollback-failed` (with the backup path) if restoration also fails. If the helper or restart fails, rerun the manual installer as recovery. The latest job is kept in Gateway memory and is shown again in Diagnostics after reloading the page until the Gateway restarts.
+
+To update the Agent manually or update the Gateway:
+
+1. Publish a new `wincontainer-console-host.exe` with `scripts\publish-release.ps1 -Version <tag>` (for example `-Version v1.0.0`) so the new build reports its version.
 2. On the target PC, run the appropriate installer again from a non-elevated PowerShell session, passing the new executable explicitly when it is not at the default source path, for example:
    `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-agent.ps1 -SourcePath C:\path\to\wincontainer-console-host.exe`
    or `scripts\install-gateway.ps1 -SourcePath ...`.
 3. The installer stops the existing task and installed executable, replaces the executable and runner, re-registers the same task, and starts it. The default state directory is preserved, so the Agent keeps its `DeviceId`, key/certificate, fingerprint, Pairing Code/token state, configuration, and the Gateway keeps its Device Registry, pins, and DPAPI-protected tokens. No re-pairing is needed after a normal update. If you used custom install/state paths, pass the same parameters so the same files are updated and the runner points to the same state.
-4. Verify the Agent with `agent status` / `Get-NetTCPConnection -LocalPort 5443` and the Gateway with `curl.exe -s http://127.0.0.1:5444/api/devices`, then test the device connection in the Console. A briefly unavailable device during restart reports `device-offline` or `console-gateway-unavailable`; retry once the task is running.
-5. For the separate Blood Console server (`console.exe`), rebuild/replace it manually with the existing Blood build workflow (`blood build wincontainer_console.main -o console.exe`) and restart it yourself; no installer or auto-updater manages that process.
+4. Verify the Agent with `agent status` / `Get-NetTCPConnection -LocalPort 5443` and the Gateway with `curl.exe -s http://127.0.0.1:5444/api/devices`, then test the device connection in the Console. A briefly unavailable device during restart reports `device-offline` or `console-gateway-unavailable`; retry once the task is running. The Diagnostics **Install/Repair Gateway startup task** action only registers or repairs the sign-in task for the running host executable; it does not replace the installed executable, stop the running Gateway, or start a duplicate. The remote setup already installs the Agent startup task on Remote Devices; updating a Gateway task also does not change an Agent task.
+5. For the separate Blood Console server (`console.exe`), rebuild/replace it manually with the existing Blood build workflow (`blood build wincontainer_console.main -o console.exe`) and restart it yourself; no installer or auto-updater manages that process. Updating a Remote Agent from Diagnostics replaces only that Agent executable; Gateway and Console still follow these manual update steps.
 
 Do not copy Agent or Gateway state directories between accounts or PCs: DPAPI protection and the registry ACL are tied to the Windows user/machine. Backups of an Agent identity only work for the same Windows account on the same PC.
 
@@ -426,7 +461,7 @@ The `Release` GitHub Actions workflow (`.github/workflows/release.yml`) publishe
 1. Validates the tag shape (`v1.2.3`, optionally with `-rc.1`-style suffix).
 2. Runs `dotnet build WincontainerConsole.slnx -c Release` and `dotnet test WincontainerConsole.slnx -c Release --no-build`.
 3. Runs `tests\packaging-checks.ps1`.
-4. Runs `scripts\publish-release.ps1` to produce `publish\win-x64\wincontainer-console-host.exe`.
+4. Runs `scripts\publish-release.ps1 -Version $env:RELEASE_TAG` to produce `publish\win-x64\wincontainer-console-host.exe` with the release tag (leading `v` stripped) embedded as its build version.
 5. Runs `scripts\package-release.ps1` to produce the release assets in `publish\release`.
 6. Creates or updates the GitHub Release with release notes and all packaged assets.
 
@@ -478,7 +513,7 @@ From the repository root in Windows PowerShell 5.1 (or PowerShell 7 invoking Win
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\packaging-checks.ps1
 ```
 
-The checks publish a temporary single-file `win-x64` executable, exercise its `agent status` CLI and read-only Gateway `/api/devices` endpoint, and verify `scripts\publish-release.ps1`, the installer task/runner plans and dry-run behavior, and firewall rule planning. They also verify the release workflow statically, package the release artifacts into a temporary output directory and validate their layout and checksums, exercise `install-remote.ps1` in dry-run and failure paths, and run the bootstrap script offline against the local package zip (including checksum failure). They use dry-run, temporary directories, and static assertions and do **not** register real tasks, alter real firewall rules, contact GitHub, or trigger UAC. The command exits `0` only when all checks pass and prints a summary such as `Packaging checks: 296 passed, 0 failed`. Temporary files are cleaned up automatically.
+The checks publish a temporary single-file `win-x64` executable, exercise its `agent status` CLI and read-only Gateway `/api/devices` and `/api/gateway/version` endpoints, and verify `scripts\publish-release.ps1`, the installer task/runner plans and dry-run behavior, and firewall rule planning. They also verify the release workflow statically, package the release artifacts into a temporary output directory and validate their layout and checksums, exercise `install-remote.ps1` in dry-run and failure paths, and run the bootstrap script offline against the local package zip (including checksum failure). They use dry-run, temporary directories, and static assertions and do **not** register real tasks, alter real firewall rules, contact GitHub, or trigger UAC. The command exits `0` only when all checks pass and prints a summary such as `Packaging checks: 296 passed, 0 failed`. Temporary files are cleaned up automatically.
 
 Use the manual UAC smoke procedure above to verify actual elevation and real firewall rule creation. For repository development validation, also run the existing test suites documented in the README:
 

@@ -23,16 +23,56 @@ internal sealed class AgentPortInUseException : Exception
 internal sealed class AgentHost
 {
     private readonly AgentSettings _settings;
+    private readonly IAgentUpdateLauncher? _updateLauncher;
+    private readonly Action? _requestShutdown;
+    private readonly TimeSpan? _updateShutdownDelay;
+    private readonly Func<string?>? _getCurrentExecutablePath;
+    private readonly Func<int>? _getCurrentProcessId;
+    private readonly long? _maxUpdateBytes;
 
     public AgentHost(AgentSettings settings)
     {
         _settings = settings;
     }
 
+    internal AgentHost(
+        AgentSettings settings,
+        IAgentUpdateLauncher? updateLauncher = null,
+        Action? requestShutdown = null,
+        TimeSpan? updateShutdownDelay = null,
+        Func<string?>? getCurrentExecutablePath = null,
+        Func<int>? getCurrentProcessId = null,
+        long? maxUpdateBytes = null)
+    {
+        _settings = settings;
+        _updateLauncher = updateLauncher;
+        _requestShutdown = requestShutdown;
+        _updateShutdownDelay = updateShutdownDelay;
+        _getCurrentExecutablePath = getCurrentExecutablePath;
+        _getCurrentProcessId = getCurrentProcessId;
+        _maxUpdateBytes = maxUpdateBytes;
+    }
+
     public async Task RunAsync(CancellationToken cancellationToken)
     {
+        await using var app = await StartApplicationAsync(cancellationToken);
+        await app.WaitForShutdownAsync(cancellationToken);
+    }
+
+    internal async Task<WebApplication> StartApplicationAsync(CancellationToken cancellationToken)
+    {
         var store = new AgentIdentityStore(_settings.StateDirectory);
-        using var identity = store.LoadOrCreate();
+        var identity = store.LoadOrCreate();
+        var resourcesDisposed = 0;
+        AgentProxy? proxy = null;
+        void DisposeResources()
+        {
+            if (Interlocked.Exchange(ref resourcesDisposed, 1) == 0)
+            {
+                proxy?.Dispose();
+                identity.Dispose();
+            }
+        }
 
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
@@ -48,8 +88,18 @@ internal sealed class AgentHost
         });
 
         var app = builder.Build();
+        app.Lifetime.ApplicationStopped.Register(DisposeResources);
         var authenticator = new AgentTokenAuthenticator(_settings.StateDirectory);
-        using var proxy = new AgentProxy(_settings.Upstream);
+        var proxyInstance = new AgentProxy(_settings.Upstream);
+        proxy = proxyInstance;
+        var selfUpdate = new AgentSelfUpdateService(
+            _settings.StateDirectory,
+            _updateLauncher,
+            _getCurrentExecutablePath,
+            _getCurrentProcessId,
+            _requestShutdown ?? (() => app.Lifetime.StopApplication()),
+            _updateShutdownDelay,
+            _maxUpdateBytes);
         app.Run(async context =>
         {
             var path = context.Request.Path.Value ?? string.Empty;
@@ -57,7 +107,7 @@ internal sealed class AgentHost
             {
                 await AgentHttp.WriteJsonAsync(
                     context,
-                    new AgentHealth(AgentProtocol.ProductName, AgentProtocol.ProtocolVersion),
+                    new AgentHealth(AgentProtocol.ProductName, AgentProtocol.ProtocolVersion, ConsoleBuildInfo.Version),
                     StatusCodes.Status200OK,
                     context.RequestAborted);
                 return;
@@ -69,9 +119,21 @@ internal sealed class AgentHost
                 return;
             }
 
+            if (AgentRoutes.IsSelfUpdate(context.Request))
+            {
+                if (!authenticator.IsAuthorized(context.Request))
+                {
+                    await WriteUnauthorizedAsync(context);
+                    return;
+                }
+
+                await selfUpdate.HandleAsync(context);
+                return;
+            }
+
             if (AgentRoutes.IsProxyPath(path))
             {
-                if (!proxy.TryGetTargetUri(context, out var targetUri))
+                if (!proxyInstance.TryGetTargetUri(context, out var targetUri))
                 {
                     await WriteNotFoundAsync(context);
                     return;
@@ -83,7 +145,7 @@ internal sealed class AgentHost
                     return;
                 }
 
-                if (await proxy.ForwardAsync(context, targetUri!))
+                if (await proxyInstance.ForwardAsync(context, targetUri!))
                 {
                     return;
                 }
@@ -112,23 +174,18 @@ internal sealed class AgentHost
         }
         catch (Exception exception) when (IsAddressInUse(exception))
         {
+            DisposeResources();
             await app.DisposeAsync();
             throw new AgentPortInUseException(_settings.ListenPort, exception);
         }
         catch
         {
+            DisposeResources();
             await app.DisposeAsync();
             throw;
         }
 
-        try
-        {
-            await app.WaitForShutdownAsync(cancellationToken);
-        }
-        finally
-        {
-            await app.DisposeAsync();
-        }
+        return app;
     }
 
     private static Task WriteNotFoundAsync(HttpContext context)
