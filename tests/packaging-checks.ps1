@@ -652,7 +652,9 @@ try {
                 if (Test-Path -LiteralPath (Join-Path $releaseExtract 'RELEASE.txt') -PathType Leaf) {
                     $releaseInfoText = Get-Content -Raw -LiteralPath (Join-Path $releaseExtract 'RELEASE.txt')
                     Assert-Check ($releaseInfoText -match '(?m)^Version: v9\.9\.9-test\s*$') 'RELEASE.txt records the package version'
-                    Assert-Check ($releaseInfoText -match '(?m)^Commit: unknown\s*$') 'RELEASE.txt records unknown commit outside GitHub Actions'
+                    $expectedReleaseCommit = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_SHA)) { $env:GITHUB_SHA.Trim() } else { 'unknown' }
+                    $expectedReleaseCommitPattern = '(?m)^Commit: ' + [regex]::Escape($expectedReleaseCommit) + '\s*$'
+                    Assert-Check ($releaseInfoText -match $expectedReleaseCommitPattern) 'RELEASE.txt records GITHUB_SHA when set, otherwise unknown'
                     Assert-Check ($releaseInfoText -match '(?m)^Built \(UTC\): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s*$') 'RELEASE.txt records the UTC build time'
                     Assert-Check ($releaseInfoText -match 'Install-WincontainerRemote\.cmd') 'RELEASE.txt points to the one-click launcher'
                 }
