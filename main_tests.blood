@@ -148,3 +148,43 @@ test "upstream structured responses preserve gateway error codes" {
     let plain_parsed = std.json.Value.parse(plain_body) ?? .Null
     assert (plain_parsed.get("error") ?? .Null).as_str() == .Some("Gateway is down")
 }
+
+test "template catalog slugs match console template ids" {
+    assert template_catalog_slugify("MySQL") == "mysql"
+    assert template_catalog_slugify("Apache HTTP Server") == "apache-http-server"
+    assert template_catalog_slugify("Caddy") == "caddy"
+    assert template_catalog_slugify("PostgreSQL") == "postgresql"
+    assert template_catalog_slugify("  --Foo__Bar!!Baz--  ") == "foo-bar-baz"
+    assert template_catalog_slugify("!!!") == ""
+    assert template_catalog_slugify("") == ""
+}
+
+test "template catalog line endings normalize to LF before hashing" {
+    let normalized = template_catalog_normalize("services:\r\n  web:\r\n    image: nginx\r\n")
+    assert normalized == "services:\n  web:\n    image: nginx\n"
+    assert template_catalog_normalize("a\rb\r\nc") == "a\nb\nc"
+    assert template_catalog_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "template catalog extracts compose definitions by slug" {
+    let catalog = "- name: MySQL\n  compose: |\n    services:\n      mysql:\n        image: mysql:8\n- name: Empty Compose\n- name: Blank Compose\n  compose: \"\"\n"
+    match lookup_template_compose(catalog, "mysql") {
+        .Found { name, compose } => {
+            assert name == "MySQL"
+            assert compose.trim() == "services:\n  mysql:\n    image: mysql:8"
+        },
+        _ => assert false,
+    }
+    match lookup_template_compose(catalog, "empty-compose") {
+        .NotFound => (),
+        _ => assert false,
+    }
+    match lookup_template_compose(catalog, "blank-compose") {
+        .NotFound => (),
+        _ => assert false,
+    }
+    match lookup_template_compose("not: a sequence", "mysql") {
+        .Invalid => (),
+        _ => assert false,
+    }
+}

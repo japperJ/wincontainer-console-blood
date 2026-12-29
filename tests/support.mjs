@@ -1,5 +1,6 @@
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
 import path from 'node:path';
@@ -7,6 +8,12 @@ import { fileURLToPath } from 'node:url';
 
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const consoleExe = process.env.WINCONTAINER_CONSOLE_TEST_EXE || path.join(repoRoot, 'console.exe');
+export const templatesFixturePath = path.join(repoRoot, 'tests', 'fixtures', 'templates-catalog.yaml');
+
+export function templatesCatalogSha256(filePath = templatesFixturePath) {
+  const content = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+  return createHash('sha256').update(content, 'utf8').digest('hex');
+}
 
 export async function getFreePort() {
   const server = createServer();
@@ -38,9 +45,13 @@ function cleanEnv(extra) {
 
 export async function startConsole(env = {}) {
   const port = await getFreePort();
+  const templatesEnv = {
+    WINCONTAINER_TEMPLATES_FILE: templatesFixturePath,
+    WINCONTAINER_TEMPLATES_SHA256: templatesCatalogSha256(),
+  };
   const child = spawn(consoleExe, [], {
     cwd: repoRoot,
-    env: cleanEnv({ ...env, PORT: String(port) }),
+    env: cleanEnv({ ...templatesEnv, ...env, PORT: String(port) }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';

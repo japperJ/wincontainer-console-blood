@@ -54,6 +54,9 @@ priv const ROUTE_GATEWAY_STARTUP_TASK: u32 = 50
 priv const ROUTE_GATEWAY_STARTUP_TASK_INSTALL: u32 = 51
 priv const ROUTE_DEVICE_AGENT_UPDATE_STATUS: u32 = 52
 priv const ROUTE_DEVICE_AGENT_UPDATE_START: u32 = 53
+priv const ROUTE_TEMPLATE_PREVIEW: u32 = 54
+priv const ROUTE_TEMPLATE_INSTALL: u32 = 55
+priv const ROUTE_TEMPLATE_COMPOSE: u32 = 56
 
 priv const SUPPORTED_TOOLS: str = "|wincontainer_health_check|wincontainer_get_version|wincontainer_list_containers|wincontainer_list_images|wincontainer_list_networks|wincontainer_list_volumes|wincontainer_inspect_container|wincontainer_inspect_image|wincontainer_inspect_volume|wincontainer_get_container_logs|wincontainer_exec_command|wincontainer_pull_image|wincontainer_load_image|wincontainer_remove_image|wincontainer_create_network|wincontainer_remove_network|wincontainer_create_volume|wincontainer_remove_volume|wincontainer_run_container|wincontainer_start_container|wincontainer_stop_container|wincontainer_restart_container|wincontainer_remove_container|wincontainer_rename_container|wincontainer_start_image_upload|wincontainer_upload_image_chunk|wincontainer_finish_image_upload|wincontainer_redeploy_web_only|"
 pub const CORS_ALLOW_ORIGIN: str = "*"
@@ -126,6 +129,7 @@ priv fn is_device_independent(rid: u32) -> bool {
     || rid == ROUTE_GATEWAY_STARTUP_TASK_INSTALL
     || rid == ROUTE_DEVICE_AGENT_UPDATE_STATUS
     || rid == ROUTE_DEVICE_AGENT_UPDATE_START
+    || rid == ROUTE_TEMPLATE_COMPOSE
 }
 
 priv fn is_device_local_only(rid: u32) -> bool {
@@ -162,6 +166,8 @@ pub fn is_fixture_mutation(rid: u32) -> bool {
     || rid == ROUTE_DEVICE_TEST
     || rid == ROUTE_GATEWAY_STARTUP_TASK_INSTALL
     || rid == ROUTE_DEVICE_AGENT_UPDATE_START
+    || rid == ROUTE_TEMPLATE_PREVIEW
+    || rid == ROUTE_TEMPLATE_INSTALL
 }
 
 pub fn is_fixture_static(rid: u32) -> bool {
@@ -578,6 +584,9 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         b.add(.Post, "/api/action", ROUTE_ACTION)?
         b.add(.Get, "/api/templates", ROUTE_TEMPLATES)?
         b.add(.Get, "/api/templates/detail", ROUTE_TEMPLATE_DETAIL)?
+        b.add(.Get, "/api/templates/compose", ROUTE_TEMPLATE_COMPOSE)?
+        b.add(.Post, "/api/templates/preview", ROUTE_TEMPLATE_PREVIEW)?
+        b.add(.Post, "/api/templates/install", ROUTE_TEMPLATE_INSTALL)?
         b.add(.Get, "/api/diagnostics", ROUTE_DIAGNOSTICS)?
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/index.html", ROUTE_INDEX_HTML)?
@@ -645,6 +654,14 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             }
             if rid == ROUTE_DEVICE_AGENT_UPDATE_STATUS || rid == ROUTE_DEVICE_AGENT_UPDATE_START {
                 return handle_device_agent_update(rid, req)
+            }
+            if rid == ROUTE_TEMPLATE_COMPOSE {
+                let pairs = query_pairs(req)
+                let id = (query_str(pairs, "id") ?? "").trim()
+                if id.is_empty() {
+                    return with_cors(json_error_code(400, "invalid-request", "A template id is required"))
+                }
+                return handle_template_compose(id)
             }
             return serve_static(rid)
         }
@@ -739,6 +756,20 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
                 return with_cors(json_error(400, "A template id is required"))
             }
             return handle_live_template_detail(mcp_states, device, id)
+        }
+        if rid == ROUTE_TEMPLATE_PREVIEW {
+            let body = match json_body(req) {
+                .Some(v) => v,
+                .None => return with_cors(json_error_code(400, "invalid-request", "The template preview request body must be JSON")),
+            }
+            return handle_live_template_preview(mcp_states, device, body)
+        }
+        if rid == ROUTE_TEMPLATE_INSTALL {
+            let body = match json_body(req) {
+                .Some(v) => v,
+                .None => return with_cors(json_error_code(400, "invalid-request", "The template install request body must be JSON")),
+            }
+            return handle_live_template_install(mcp_states, device, body)
         }
         if rid == ROUTE_DIAGNOSTICS { return handle_diagnostics(mcp_states, known_remote_devices, device) }
         if rid == ROUTE_STACKS { return handle_stacks(device) }

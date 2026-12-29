@@ -175,13 +175,12 @@ priv fn raw_body_bytes(body: http.ClientBody) -> Vec<u8> {
     }
 }
 
-priv fn raw_http_exchange(req: http.ClientRequest) -> Option<RawHttpResponse> needs { std.sys.Net, std.sys.Dns } {
+priv fn raw_http_build_request(req: http.ClientRequest) -> Option<Vec<u8>> {
     let url = try { http.parse_url(req.url)? } catch { http.BadUrl { .. } => return .None }
     match url.scheme {
         http.Scheme.Http => (),
         http.Scheme.Https => return .None,
     }
-    let addr = raw_http_socket_addr(url)?
     let body = raw_body_bytes(req.body)
     let body_text = try { std.bytes.to_str(body.view_of())? } catch { std.Malformed { .. } => return .None }
     let build = std.text.Builder.new()
@@ -213,7 +212,39 @@ priv fn raw_http_exchange(req: http.ClientRequest) -> Option<RawHttpResponse> ne
     if !body.is_empty() {
         build.push_str(body_text)
     }
-    let payload = std.text.into_bytes(build.finish())
+    .Some(std.text.into_bytes(build.finish()).into_vec())
+}
+
+priv fn raw_http_open_stream(req: http.ClientRequest) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns } {
+    let url = try { http.parse_url(req.url)? } catch { http.BadUrl { .. } => return .None }
+    match url.scheme {
+        http.Scheme.Http => (),
+        http.Scheme.Https => return .None,
+    }
+    let payload = match raw_http_build_request(req) {
+        .Some(value) => std.bytes.Bytes.from_vec(value),
+        .None => return .None,
+    }
+    let addr = raw_http_socket_addr(url)?
+    let fd = try { std.sys.Net.connect(addr, Option.None)? } catch { std.sys.IoError { .. } => return .None }
+    let failed = false
+    try { std.sys.Net.send(fd, payload.view_of())? } catch { std.sys.IoError { .. } => { failed = true } }
+    if failed {
+        let closed = try { std.sys.Net.close(fd)?; true } catch { std.sys.IoError { .. } => false }
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn raw_http_exchange(req: http.ClientRequest) -> Option<RawHttpResponse> needs { std.sys.Net, std.sys.Dns } {
+    let url = try { http.parse_url(req.url)? } catch { http.BadUrl { .. } => return .None }
+    match url.scheme {
+        http.Scheme.Http => (),
+        http.Scheme.Https => return .None,
+    }
+    let addr = raw_http_socket_addr(url)?
+    let payload_vec = raw_http_build_request(req)?
+    let payload = std.bytes.Bytes.from_vec(payload_vec)
     let fd = try { std.sys.Net.connect(addr, Option.None)? } catch { std.sys.IoError { .. } => return .None }
     let received = raw_http_send_recv(move fd, payload)?
     let raw_view = received.view_of()
@@ -269,4 +300,112 @@ priv fn raw_http_exchange(req: http.ClientRequest) -> Option<RawHttpResponse> ne
         }
     }
     .Some(RawHttpResponse { status: status, headers: header_text, body: body_text })
+}
+
+priv struct RawHttpHead {
+    priv status: u16,
+    priv headers: str,
+    priv body_start: u64,
+}
+
+priv fn raw_http_parse_head(bytes: [u8]) -> Option<RawHttpHead> {
+    let sep = match raw_find_header_end(bytes) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let head = try { std.text.from_utf8_slice(bytes[0..sep])? } catch { std.Malformed { .. } => return .None }
+    let first_end_found: Option<u64> = try { .Some(std.text.find(head, "\r\n")?) } catch { std.NotFound { .. } => .None }
+    let first_end = match first_end_found {
+        .Some(value) => value,
+        .None => head.len(),
+    }
+    let status_line = head[0..first_end].clone()
+    let header_text = if first_end < head.len() {
+        head[first_end + 2..head.len()].clone()
+    } else {
+        ""
+    }
+    let space_found: Option<u64> = try { .Some(std.text.find(status_line, " ")?) } catch { std.NotFound { .. } => .None }
+    let space = match space_found {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let rest = status_line[space + 1..status_line.len()].trim()
+    let rest_text = rest.clone()
+    let code_end_found: Option<u64> = try { .Some(std.text.find(rest_text, " ")?) } catch { std.NotFound { .. } => .None }
+    let code_end = match code_end_found {
+        .Some(value) => value,
+        .None => rest_text.len(),
+    }
+    let status_num = std.num.parse_u64(rest_text[0..code_end]) ?? 0
+    if status_num == 0 || status_num > 65535 {
+        return .None
+    }
+    .Some(RawHttpHead { status: status_num.to_u16(), headers: header_text, body_start: sep + 4 })
+}
+
+priv struct RawChunkProgress {
+    priv data: Vec<u8>,
+    priv complete: bool,
+    priv invalid: bool,
+}
+
+priv fn raw_decode_chunked_partial(bytes: [u8]) -> RawChunkProgress {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    let done = false
+    let invalid = false
+    let partial = false
+    while !done && !invalid && !partial {
+        let line_end = match raw_find_crlf_from(bytes, pos) {
+            .Some(value) => value,
+            .None => { partial = true; continue },
+        }
+        let size = match raw_parse_chunk_size(bytes[pos..line_end]) {
+            .Some(value) => value,
+            .None => { invalid = true; continue },
+        }
+        pos = line_end + 2
+        if size == 0 {
+            done = true
+        } else {
+            if pos + size + 2 > bytes.len() {
+                partial = true
+            } else if bytes[pos + size].to_u64() != 13 || bytes[pos + size + 1].to_u64() != 10 {
+                invalid = true
+            } else {
+                let i: u64 = 0
+                while i < size {
+                    out.push(bytes[pos + i])
+                    i = i + 1
+                }
+                pos = pos + size + 2
+            }
+        }
+    }
+    RawChunkProgress { data: out, complete: done, invalid: invalid }
+}
+
+priv struct RawSseSep {
+    priv at: u64,
+    priv len: u64,
+}
+
+priv fn raw_find_sse_separator(bytes: [u8]) -> Option<RawSseSep> {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if i + 4 <= bytes.len()
+            && bytes[i].to_u64() == 13
+            && bytes[i + 1].to_u64() == 10
+            && bytes[i + 2].to_u64() == 13
+            && bytes[i + 3].to_u64() == 10
+        {
+            return .Some(RawSseSep { at: i, len: 4 })
+        }
+        if i + 2 <= bytes.len() && bytes[i].to_u64() == 10 && bytes[i + 1].to_u64() == 10 {
+            return .Some(RawSseSep { at: i, len: 2 })
+        }
+        i = i + 1
+    }
+    .None
 }
