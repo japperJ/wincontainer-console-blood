@@ -419,6 +419,48 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Wincontainer\ConsoleGateway" -Recurs
 
 Deleting Gateway state removes the Console's registry and token copies but does not modify any Remote Device; run `agent unpair` or remove the Agent state on each Remote Device you are decommissioning. If you keep the Remote Device Agent but delete Gateway state, pair the devices again with fresh codes.
 
+## GitHub Release and one-click Remote VM setup
+
+The `Release` GitHub Actions workflow (`.github/workflows/release.yml`) publishes a GitHub Release when a `v*` tag is pushed, or when the workflow is dispatched manually for an existing tag. The manual dispatch inputs are `tag` (required, for example `v1.0.0`) and `draft` (optional). The workflow:
+
+1. Validates the tag shape (`v1.2.3`, optionally with `-rc.1`-style suffix).
+2. Runs `dotnet build WincontainerConsole.slnx -c Release` and `dotnet test WincontainerConsole.slnx -c Release --no-build`.
+3. Runs `tests\packaging-checks.ps1`.
+4. Runs `scripts\publish-release.ps1` to produce `publish\win-x64\wincontainer-console-host.exe`.
+5. Runs `scripts\package-release.ps1` to produce the release assets in `publish\release`.
+6. Creates or updates the GitHub Release with release notes and all packaged assets.
+
+To publish a release:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+# Or, for an existing tag, from GitHub CLI:
+gh workflow run release.yml -f tag=v1.0.0
+```
+
+`scripts\package-release.ps1` accepts `-Version` (mandatory), `-SourceExecutable`, `-OutputDirectory`, `-BootstrapScript`, and `-DryRun`. It refuses to write directly to a drive root, the repository root, or an ancestor of the repository. It stages the zip, standalone executable, bootstrap script, `.sha256` sidecars, and `SHA256SUMS.txt`.
+
+Each release publishes seven assets:
+
+- `wincontainer-console-remote-setup.zip`
+- `wincontainer-console-remote-setup.zip.sha256`
+- `wincontainer-console-host.exe` (standalone self-contained Host; it does not configure the agent, task, or firewall by itself)
+- `wincontainer-console-host.exe.sha256`
+- `Install-WincontainerRemoteFromGitHub.ps1` (GitHub download bootstrap)
+- `Install-WincontainerRemoteFromGitHub.ps1.sha256`
+- `SHA256SUMS.txt`
+
+The remote setup zip contains `wincontainer-console-host.exe`, `Install-WincontainerRemote.cmd`, `README-REMOTE-SETUP.md`, `RELEASE.txt`, and `scripts\install-remote.ps1`, `scripts\install-common.ps1`, and `scripts\install-firewall.ps1`.
+
+`scripts\install-remote.ps1` is the one-click orchestrator used by the `.cmd` launcher and the bootstrap. For the current interactive user it plans and installs the Companion Agent (same defaults and identity-preserving update behavior as `install-agent.ps1`), optionally starts it and waits for TCP 5443, invokes the explicit firewall helper (the only elevation), and then runs `agent pair` to print the host, port, pairing code, fingerprint, and Console instructions. Parameters: `-ConsoleIp`, `-SkipFirewall`, `-NoPair`, `-NoStart`, `-DryRun`, plus optional `-SourcePath`, `-InstallDirectory`, `-StateDirectory`, and `-TaskName`. `-DryRun` prints a single JSON plan and changes nothing.
+
+`scripts\install-from-github.ps1` is also published as `Install-WincontainerRemoteFromGitHub.ps1`. It downloads `wincontainer-console-remote-setup.zip` and its `.sha256` sidecar from the latest or a specified GitHub Release, requires the checksum to match, extracts to a temporary folder, runs `scripts\install-remote.ps1` with Windows PowerShell 5.1, and removes the temporary folder. It supports `-ReleaseTag`, `-BundlePath`, `-BundleUrl`, `-ConsoleIp`, `-SkipFirewall`, `-NoPair`, and `-DryRun`. It reads a GitHub token from `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token`.
+
+**Repository visibility:** `japperJ/wincontainer-console-blood` is currently **private**. Anonymous GitHub Release download URLs and the `irm ... | iex` one-liner return 404 until the repository is public. For a private repository, the supported flows are downloading the zip and running `Install-WincontainerRemote.cmd` from a signed-in browser, or running the bootstrap with a token or signed-in GitHub CLI (`gh auth login`). Do not make the repository public just to enable the one-liner without the owner's explicit decision.
+
+The user-facing step-by-step guide is [remote-setup.md](remote-setup.md), copied into the zip as `README-REMOTE-SETUP.md`. It covers the private-safe double-click flow, checksum verification, pairing on the Console PC, the public one-liner, authenticated bootstrap, `-DryRun`, what the installer changes, and troubleshooting (404/private access, UAC cancelled, Public network profile, port 5443 not listening, pairing failures, expected Remote Device restrictions, checksum mismatch, update, and uninstall).
+
 ## Legacy deployment paths
 
 The following repository paths remain for historical reference and local experiments but are **legacy and unsupported for multi-device v1**:
@@ -436,7 +478,7 @@ From the repository root in Windows PowerShell 5.1 (or PowerShell 7 invoking Win
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\packaging-checks.ps1
 ```
 
-The checks publish a temporary single-file `win-x64` executable, exercise its `agent status` CLI and read-only Gateway `/api/devices` endpoint, and verify `scripts\publish-release.ps1`, the installer task/runner plans and dry-run behavior, and firewall rule planning. They use dry-run and static assertions and do **not** register real tasks, alter real firewall rules, or trigger UAC. The command exits `0` only when all checks pass and prints a summary such as `Packaging checks: 169 passed, 0 failed`. Temporary files are cleaned up automatically.
+The checks publish a temporary single-file `win-x64` executable, exercise its `agent status` CLI and read-only Gateway `/api/devices` endpoint, and verify `scripts\publish-release.ps1`, the installer task/runner plans and dry-run behavior, and firewall rule planning. They also verify the release workflow statically, package the release artifacts into a temporary output directory and validate their layout and checksums, exercise `install-remote.ps1` in dry-run and failure paths, and run the bootstrap script offline against the local package zip (including checksum failure). They use dry-run, temporary directories, and static assertions and do **not** register real tasks, alter real firewall rules, contact GitHub, or trigger UAC. The command exits `0` only when all checks pass and prints a summary such as `Packaging checks: 296 passed, 0 failed`. Temporary files are cleaned up automatically.
 
 Use the manual UAC smoke procedure above to verify actual elevation and real firewall rule creation. For repository development validation, also run the existing test suites documented in the README:
 

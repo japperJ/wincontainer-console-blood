@@ -520,6 +520,318 @@ try {
         }
         Assert-Check (-not $firewallRuleExists) 'invalid firewall invocations do not create a firewall rule'
     }
+
+    Write-Host '== Release packaging and GitHub bootstrap checks =='
+    $packageScript = Join-Path $repoRoot 'scripts\package-release.ps1'
+    $remoteInstallerScript = Join-Path $repoRoot 'scripts\install-remote.ps1'
+    $githubBootstrapScript = Join-Path $repoRoot 'scripts\install-from-github.ps1'
+    $releaseWorkflowPath = Join-Path $repoRoot '.github\workflows\release.yml'
+    $launcherPath = Join-Path $repoRoot 'scripts\Install-WincontainerRemote.cmd'
+    $remoteGuidePath = Join-Path $repoRoot 'docs\remote-setup.md'
+    $checkPublishedExe = Join-Path $checkTemp 'publish\win-x64\wincontainer-console-host.exe'
+
+    Assert-Check (Test-Path -LiteralPath $packageScript -PathType Leaf) 'scripts/package-release.ps1 exists'
+    Assert-Check (Test-Path -LiteralPath $remoteInstallerScript -PathType Leaf) 'scripts/install-remote.ps1 exists'
+    Assert-Check (Test-Path -LiteralPath $githubBootstrapScript -PathType Leaf) 'scripts/install-from-github.ps1 exists'
+    Assert-Check (Test-Path -LiteralPath $remoteGuidePath -PathType Leaf) 'docs/remote-setup.md exists'
+    Assert-Check (Test-Path -LiteralPath $releaseWorkflowPath -PathType Leaf) '.github/workflows/release.yml exists'
+    Assert-Check (Test-Path -LiteralPath $launcherPath -PathType Leaf) 'scripts/Install-WincontainerRemote.cmd exists'
+
+    if (Test-Path -LiteralPath $releaseWorkflowPath -PathType Leaf) {
+        $workflowText = Get-Content -Raw -LiteralPath $releaseWorkflowPath
+        Assert-Check ($workflowText -match '(?m)^\s{2}push:\s*$') 'release workflow triggers on push'
+        Assert-Check ($workflowText -match "(?ms)^\s{2}push:.*?^\s+tags:\s*\r?\n\s+-\s*['""]?v\*['""]?\s*$") 'release workflow push trigger filters tags matching v*'
+        Assert-Check ($workflowText -match '(?m)^\s{2}workflow_dispatch:\s*$') 'release workflow supports manual workflow_dispatch'
+        Assert-Check ($workflowText -match '(?ms)^\s{2}workflow_dispatch:.*?^\s+tag:') 'workflow_dispatch declares a tag input'
+        Assert-Check ($workflowText -match '(?ms)^\s{2}workflow_dispatch:.*?^\s+draft:') 'workflow_dispatch declares a draft input'
+        Assert-Check ($workflowText -match '(?m)^permissions:\s*$' -and $workflowText -match '(?m)^\s+contents:\s*write\s*$') 'release workflow requests contents: write for publishing the release'
+        Assert-Check ($workflowText -match 'actions/setup-dotnet@v4') 'release workflow uses actions/setup-dotnet@v4'
+        Assert-Check ($workflowText -match "(?m)^\s+dotnet-version:\s*['""]?10\.0\.x['""]?\s*$") 'release workflow installs .NET 10.0.x'
+        Assert-Check ($workflowText -match 'dotnet build WincontainerConsole\.slnx -c Release') 'release workflow builds the solution in Release'
+        Assert-Check ($workflowText -match 'dotnet test WincontainerConsole\.slnx -c Release --no-build') 'release workflow runs .NET tests in Release'
+        Assert-Check ($workflowText -match 'tests\\packaging-checks\.ps1') 'release workflow runs packaging checks'
+        Assert-Check ($workflowText -match 'scripts\\publish-release\.ps1') 'release workflow publishes the self-contained host'
+        Assert-Check ($workflowText -match 'scripts\\package-release\.ps1') 'release workflow packages the release assets'
+        Assert-Check ($workflowText -match 'softprops/action-gh-release@v2') 'release workflow publishes with softprops/action-gh-release@v2'
+        Assert-Check ($workflowText -match 'tag_name:\s*\$\{\{\s*env\.RELEASE_TAG\s*\}\}') 'release workflow sets tag_name from the validated release tag'
+        Assert-Check ($workflowText -match 'name:\s*Wincontainer Console \$\{\{\s*env\.RELEASE_TAG\s*\}\}') 'release workflow sets a versioned release name'
+        Assert-Check ($workflowText -match 'generate_release_notes:\s*true') 'release workflow generates release notes'
+        Assert-Check ($workflowText -match 'files:\s*publish/release/\*') 'release workflow uploads packaged assets from publish/release'
+        Assert-Check ($workflowText -match 'fail_on_unmatched_files:\s*true') 'release workflow fails on unmatched release asset files'
+        Assert-Check ($workflowText -match 'GITHUB_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}') 'release workflow passes GITHUB_TOKEN to the release action'
+    }
+
+    if (Test-Path -LiteralPath $launcherPath -PathType Leaf) {
+        $launcherText = Get-Content -Raw -LiteralPath $launcherPath
+        Assert-Check ($launcherText -match '(?i)powershell\.exe') 'launcher uses Windows PowerShell'
+        Assert-Check ($launcherText -match '(?i)-ExecutionPolicy\s+Bypass') 'launcher bypasses script execution policy for the installer process'
+        Assert-Check ($launcherText -match '(?i)-File\s+"%~dp0scripts\\install-remote\.ps1"') 'launcher runs scripts/install-remote.ps1 relative to itself'
+        Assert-Check ($launcherText -match '(?im)^\s*pause\s*$') 'launcher pauses so double-click users can read the result'
+        Assert-Check ($launcherText -match '(?i)ERRORLEVEL') 'launcher captures the installer exit code'
+        Assert-Check ($launcherText -match '(?i)exit\s+/b\s+%EXIT_CODE%') 'launcher returns the installer exit code'
+        Assert-Check (-not ($launcherText -match '(?i)install-firewall|New-NetFirewallRule|RequestExecutionLevel\s+admin')) 'launcher does not embed firewall or administrator logic'
+    }
+
+    if (Test-Path -LiteralPath $remoteGuidePath -PathType Leaf) {
+        $remoteGuideText = Get-Content -Raw -LiteralPath $remoteGuidePath
+        Assert-Check ($remoteGuideText -match 'Install-WincontainerRemote\.cmd') 'remote setup guide documents the one-click launcher'
+        Assert-Check ($remoteGuideText -match 'wincontainer-console-remote-setup\.zip') 'remote setup guide documents the release zip asset'
+        Assert-Check ($remoteGuideText -match 'Install-WincontainerRemoteFromGitHub\.ps1') 'remote setup guide documents the bootstrap script'
+        Assert-Check ($remoteGuideText -match '(?i)private') 'remote setup guide explains the private repository limitation'
+    }
+
+    if ((Test-Path -LiteralPath $packageScript -PathType Leaf) -and (Test-Path -LiteralPath $checkPublishedExe -PathType Leaf)) {
+        $releaseOut = Join-Path $checkTemp 'release-out'
+        $packageRun = Invoke-PowerShellScript -ScriptPath $packageScript -Arguments @('-Version', 'v9.9.9-test', '-SourceExecutable', $checkPublishedExe, '-OutputDirectory', $releaseOut)
+        Assert-Check ($packageRun.ExitCode -eq 0) "package-release.ps1 exits 0 (exit $($packageRun.ExitCode); stderr: $($packageRun.StdErr.Trim()))"
+
+        if ($packageRun.ExitCode -eq 0) {
+            $releaseZipName = 'wincontainer-console-remote-setup.zip'
+            $releaseExeName = 'wincontainer-console-host.exe'
+            $releaseBootstrapName = 'Install-WincontainerRemoteFromGitHub.ps1'
+            $expectedArtifactNames = @($releaseZipName, "$releaseZipName.sha256", $releaseExeName, "$releaseExeName.sha256", $releaseBootstrapName, "$releaseBootstrapName.sha256", 'SHA256SUMS.txt') | Sort-Object
+            $actualArtifacts = @(Get-ChildItem -LiteralPath $releaseOut -File -ErrorAction SilentlyContinue)
+            $actualArtifactNames = @($actualArtifacts | ForEach-Object { $_.Name } | Sort-Object)
+            Assert-Check (($actualArtifactNames -join '|') -ieq ($expectedArtifactNames -join '|')) 'package-release.ps1 writes exactly the seven expected flat release artifacts'
+
+            $releaseZipPath = Join-Path $releaseOut $releaseZipName
+            $releaseExePath = Join-Path $releaseOut $releaseExeName
+            $releaseBootstrapPath = Join-Path $releaseOut $releaseBootstrapName
+            $releaseSumsPath = Join-Path $releaseOut 'SHA256SUMS.txt'
+            Assert-Check (Test-Path -LiteralPath $releaseZipPath -PathType Leaf) 'release output contains the remote setup zip'
+            Assert-Check (Test-Path -LiteralPath $releaseExePath -PathType Leaf) 'release output contains the standalone host executable'
+            Assert-Check (Test-Path -LiteralPath $releaseBootstrapPath -PathType Leaf) 'release output contains the GitHub bootstrap script'
+            Assert-Check (Test-Path -LiteralPath $releaseSumsPath -PathType Leaf) 'release output contains SHA256SUMS.txt'
+
+            if ((Test-Path -LiteralPath $releaseZipPath -PathType Leaf) -and (Test-Path -LiteralPath $releaseExePath -PathType Leaf) -and (Test-Path -LiteralPath $releaseBootstrapPath -PathType Leaf) -and (Test-Path -LiteralPath $releaseSumsPath -PathType Leaf)) {
+                $releaseZipHash = (Get-FileHash -LiteralPath $releaseZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $releaseExeHash = (Get-FileHash -LiteralPath $releaseExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $releaseBootstrapHash = (Get-FileHash -LiteralPath $releaseBootstrapPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $sourceExeHash = (Get-FileHash -LiteralPath $checkPublishedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+
+                $zipSidecar = (Get-Content -Raw -LiteralPath "$releaseZipPath.sha256").Trim()
+                $exeSidecar = (Get-Content -Raw -LiteralPath "$releaseExePath.sha256").Trim()
+                $bootstrapSidecar = (Get-Content -Raw -LiteralPath "$releaseBootstrapPath.sha256").Trim()
+                Assert-Check ($zipSidecar -ceq "$releaseZipHash  $releaseZipName") 'zip .sha256 sidecar records the exact lowercase SHA-256 and file name'
+                Assert-Check ($exeSidecar -ceq "$releaseExeHash  $releaseExeName") 'host .sha256 sidecar records the exact lowercase SHA-256 and file name'
+                Assert-Check ($bootstrapSidecar -ceq "$releaseBootstrapHash  $releaseBootstrapName") 'bootstrap .sha256 sidecar records the exact lowercase SHA-256 and file name'
+                Assert-Check ($releaseExeHash -eq $sourceExeHash) 'packaged host executable is byte-identical to the published executable'
+
+                $expectedSums = @(
+                    "$releaseZipHash  $releaseZipName",
+                    "$releaseExeHash  $releaseExeName",
+                    "$releaseBootstrapHash  $releaseBootstrapName"
+                )
+                $actualSums = @(Get-Content -LiteralPath $releaseSumsPath)
+                Assert-Check ($actualSums.Count -eq 3) 'SHA256SUMS.txt contains three checksum lines'
+                Assert-Check (($actualSums -join "`n") -ceq ($expectedSums -join "`n")) 'SHA256SUMS.txt lists the zip, executable, and bootstrap checksums in order'
+
+                $releaseExtract = Join-Path $checkTemp 'release-extract'
+                Expand-Archive -LiteralPath $releaseZipPath -DestinationPath $releaseExtract -Force
+                $extractedRootFull = [System.IO.Path]::GetFullPath($releaseExtract).TrimEnd('\')
+                $extractedFiles = @(Get-ChildItem -LiteralPath $releaseExtract -Recurse -File)
+                $extractedRelative = @($extractedFiles | ForEach-Object { $_.FullName.Substring($extractedRootFull.Length + 1) } | Sort-Object)
+                $expectedRelative = @(
+                    'Install-WincontainerRemote.cmd',
+                    'README-REMOTE-SETUP.md',
+                    'RELEASE.txt',
+                    'scripts\install-common.ps1',
+                    'scripts\install-firewall.ps1',
+                    'scripts\install-remote.ps1',
+                    'wincontainer-console-host.exe'
+                ) | Sort-Object
+                Assert-Check (($extractedRelative -join '|') -ieq ($expectedRelative -join '|')) 'release zip has the exact flat package layout with scripts subfolder and no wrapper folder'
+                if (Test-Path -LiteralPath (Join-Path $releaseExtract $releaseExeName) -PathType Leaf) {
+                    Assert-Check ((Get-FileHash -LiteralPath (Join-Path $releaseExtract $releaseExeName) -Algorithm SHA256).Hash.ToLowerInvariant() -eq $sourceExeHash) 'extracted zip host executable is byte-identical to the published executable'
+                }
+                if (Test-Path -LiteralPath (Join-Path $releaseExtract 'README-REMOTE-SETUP.md') -PathType Leaf) {
+                    $packagedGuide = Get-Content -Raw -LiteralPath (Join-Path $releaseExtract 'README-REMOTE-SETUP.md')
+                    $sourceGuide = Get-Content -Raw -LiteralPath $remoteGuidePath
+                    Assert-Check ($packagedGuide -ceq $sourceGuide) 'packaged README-REMOTE-SETUP.md matches docs/remote-setup.md'
+                }
+                if (Test-Path -LiteralPath (Join-Path $releaseExtract 'RELEASE.txt') -PathType Leaf) {
+                    $releaseInfoText = Get-Content -Raw -LiteralPath (Join-Path $releaseExtract 'RELEASE.txt')
+                    Assert-Check ($releaseInfoText -match '(?m)^Version: v9\.9\.9-test\s*$') 'RELEASE.txt records the package version'
+                    Assert-Check ($releaseInfoText -match '(?m)^Commit: unknown\s*$') 'RELEASE.txt records unknown commit outside GitHub Actions'
+                    Assert-Check ($releaseInfoText -match '(?m)^Built \(UTC\): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s*$') 'RELEASE.txt records the UTC build time'
+                    Assert-Check ($releaseInfoText -match 'Install-WincontainerRemote\.cmd') 'RELEASE.txt points to the one-click launcher'
+                }
+
+                $packageDryOut = Join-Path $checkTemp 'release-dry-out'
+                $packageDryRun = Invoke-PowerShellScript -ScriptPath $packageScript -Arguments @('-Version', 'v9.9.9-test', '-SourceExecutable', $checkPublishedExe, '-OutputDirectory', $packageDryOut, '-DryRun')
+                Assert-Check ($packageDryRun.ExitCode -eq 0) "package-release.ps1 -DryRun exits 0 (exit $($packageDryRun.ExitCode); stderr: $($packageDryRun.StdErr.Trim()))"
+                if ($packageDryRun.ExitCode -eq 0) {
+                    $packageDryPlan = $null
+                    try { $packageDryPlan = ConvertFrom-JsonOutput -Text $packageDryRun.StdOut -Context 'package-release dry-run output' } catch { Assert-Check $false $_.Exception.Message }
+                    if ($null -ne $packageDryPlan) {
+                        Assert-Check ($packageDryPlan.dryRun -eq $true) 'package-release dry-run reports dryRun=true'
+                        Assert-Check ([string]$packageDryPlan.version -eq 'v9.9.9-test') 'package-release dry-run reports the trimmed version'
+                        Assert-Check (Test-PathEqual ([string]$packageDryPlan.sourceExecutable) $checkPublishedExe) 'package-release dry-run reports the source executable'
+                        Assert-Check (Test-PathEqual ([string]$packageDryPlan.outputDirectory) $packageDryOut) 'package-release dry-run reports the output directory'
+                        Assert-Check (@($packageDryPlan.packageContents).Count -eq 7) 'package-release dry-run lists seven package contents'
+                        Assert-Check (@($packageDryPlan.artifacts).Count -eq 7) 'package-release dry-run lists seven release artifacts'
+                    }
+                }
+                Assert-Check (-not (Test-Path -LiteralPath $packageDryOut)) 'package-release dry-run does not create the output directory'
+
+                $invalidVersionOut = Join-Path $checkTemp 'release-invalid-version'
+                $invalidVersion = Invoke-PowerShellScript -ScriptPath $packageScript -Arguments @('-Version', 'bad/version', '-SourceExecutable', $checkPublishedExe, '-OutputDirectory', $invalidVersionOut)
+                Assert-Check ($invalidVersion.ExitCode -ne 0) 'package-release.ps1 rejects an invalid version string'
+                Assert-Check (-not (Test-Path -LiteralPath $invalidVersionOut)) 'package-release.ps1 writes nothing for an invalid version'
+
+                $missingPackSourceOut = Join-Path $checkTemp 'release-missing-source'
+                $missingPackSource = Invoke-PowerShellScript -ScriptPath $packageScript -Arguments @('-Version', 'v9.9.9-test', '-SourceExecutable', (Join-Path $checkTemp 'missing\wincontainer-console-host.exe'), '-OutputDirectory', $missingPackSourceOut)
+                Assert-Check ($missingPackSource.ExitCode -ne 0) 'package-release.ps1 fails when the source executable is missing'
+                Assert-Check (-not (Test-Path -LiteralPath $missingPackSourceOut)) 'package-release.ps1 writes nothing when the source executable is missing'
+
+                $unsafePackOut = Invoke-PowerShellScript -ScriptPath $packageScript -Arguments @('-Version', 'v9.9.9-test', '-SourceExecutable', $checkPublishedExe, '-OutputDirectory', $repoRoot)
+                Assert-Check ($unsafePackOut.ExitCode -ne 0) 'package-release.ps1 refuses to write directly into the repository root'
+                Assert-Check (($unsafePackOut.StdOut + "`n" + $unsafePackOut.StdErr) -match '(?i)Refusing') 'package-release.ps1 explains why the repository root output is refused'
+
+                Write-Host '-- one-click remote installer dry-run checks --'
+                $remoteDefault = Invoke-PowerShellScript -ScriptPath $remoteInstallerScript -Arguments @('-DryRun', '-NoStart')
+                Assert-Check ($remoteDefault.ExitCode -eq 0) "install-remote.ps1 -DryRun -NoStart exits 0 (exit $($remoteDefault.ExitCode); stderr: $($remoteDefault.StdErr.Trim()))"
+                if ($remoteDefault.ExitCode -eq 0) {
+                    $remoteDefaultPlan = $null
+                    try { $remoteDefaultPlan = ConvertFrom-JsonOutput -Text $remoteDefault.StdOut -Context 'install-remote default dry-run output' } catch { Assert-Check $false $_.Exception.Message }
+                    if ($null -ne $remoteDefaultPlan) {
+                        Assert-Check ($remoteDefaultPlan.dryRun -eq $true) 'install-remote dry-run reports dryRun=true'
+                        Assert-Check (-not [string]::IsNullOrWhiteSpace([string]$remoteDefaultPlan.account)) 'install-remote dry-run reports the current interactive account'
+                        Assert-Check ($remoteDefaultPlan.skipFirewall -eq $false) 'install-remote dry-run configures the firewall by default'
+                        Assert-Check ($remoteDefaultPlan.noStart -eq $true) 'install-remote dry-run honors -NoStart'
+                        Assert-Check ($remoteDefaultPlan.noPair -eq $false) 'install-remote dry-run pairs after install by default'
+                        Assert-Check ($remoteDefaultPlan.pairAfterInstall -eq $true) 'install-remote dry-run reports pairAfterInstall=true by default'
+                        Assert-Check ($null -eq $remoteDefaultPlan.consoleIp) 'install-remote dry-run has no ConsoleIp unless supplied'
+                        Assert-Check ($null -ne $remoteDefaultPlan.agent) 'install-remote dry-run includes the agent plan'
+                        if ($null -ne $remoteDefaultPlan.agent) {
+                            Assert-Check ($remoteDefaultPlan.agent.mode -eq 'agent') 'install-remote agent plan uses agent mode'
+                            Assert-Check ($remoteDefaultPlan.agent.taskName -eq 'Wincontainer Companion Agent') 'install-remote agent plan uses the default task name'
+                            Assert-Check ($remoteDefaultPlan.agent.dryRun -eq $true) 'install-remote agent plan is marked dryRun=true'
+                            Assert-Check ($remoteDefaultPlan.agent.requiresElevation -eq $false) 'install-remote agent plan requires no elevation'
+                            Assert-Check ($remoteDefaultPlan.agent.startAfterInstall -eq $false) 'install-remote agent plan honors -NoStart'
+                            Assert-Check ([System.IO.Path]::GetFileName([string]$remoteDefaultPlan.agent.sourceExecutable) -ieq 'wincontainer-console-host.exe') 'install-remote default agent plan resolves wincontainer-console-host.exe'
+                        }
+                        Assert-Check ($null -ne $remoteDefaultPlan.firewall) 'install-remote dry-run includes the firewall plan'
+                        if ($null -ne $remoteDefaultPlan.firewall) {
+                            Assert-Check ($remoteDefaultPlan.firewall.dryRun -eq $true) 'install-remote firewall plan is marked dryRun=true'
+                            Assert-Check ($remoteDefaultPlan.firewall.profile -eq 'Private') 'install-remote firewall plan uses the Private profile'
+                            Assert-Check ([int]$remoteDefaultPlan.firewall.localPort -eq 5443) 'install-remote firewall plan opens TCP 5443'
+                            Assert-Check ($remoteDefaultPlan.firewall.remoteAddress -eq 'LocalSubnet') 'install-remote firewall plan defaults to LocalSubnet'
+                        }
+                    }
+                }
+
+                $remoteTaskName = 'Wincontainer Packaging Check Remote ' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+                $remoteInstallDir = Join-Path $checkTemp 'remote install'
+                $remoteStateDir = Join-Path $checkTemp 'remote state'
+                $remoteCustom = Invoke-PowerShellScript -ScriptPath $remoteInstallerScript -Arguments @('-DryRun', '-NoStart', '-ConsoleIp', '192.168.50.25', '-NoPair', '-TaskName', $remoteTaskName, '-InstallDirectory', $remoteInstallDir, '-StateDirectory', $remoteStateDir, '-SourcePath', $checkPublishedExe)
+                Assert-Check ($remoteCustom.ExitCode -eq 0) "install-remote.ps1 custom -DryRun exits 0 (exit $($remoteCustom.ExitCode); stderr: $($remoteCustom.StdErr.Trim()))"
+                if ($remoteCustom.ExitCode -eq 0) {
+                    $remoteCustomPlan = $null
+                    try { $remoteCustomPlan = ConvertFrom-JsonOutput -Text $remoteCustom.StdOut -Context 'install-remote custom dry-run output' } catch { Assert-Check $false $_.Exception.Message }
+                    if ($null -ne $remoteCustomPlan) {
+                        Assert-Check ($remoteCustomPlan.dryRun -eq $true) 'install-remote custom dry-run reports dryRun=true'
+                        Assert-Check ($remoteCustomPlan.noPair -eq $true) 'install-remote custom dry-run honors -NoPair'
+                        Assert-Check ($remoteCustomPlan.pairAfterInstall -eq $false) 'install-remote custom dry-run reports pairAfterInstall=false with -NoPair'
+                        Assert-Check ($remoteCustomPlan.consoleIp -eq '192.168.50.25') 'install-remote custom dry-run reports the normalized ConsoleIp'
+                        Assert-Check ($null -ne $remoteCustomPlan.agent -and $remoteCustomPlan.agent.taskName -eq $remoteTaskName) 'install-remote custom dry-run honors -TaskName'
+                        Assert-Check ($null -ne $remoteCustomPlan.agent -and (Test-PathEqual ([string]$remoteCustomPlan.agent.installDirectory) $remoteInstallDir)) 'install-remote custom dry-run honors -InstallDirectory'
+                        Assert-Check ($null -ne $remoteCustomPlan.agent -and (Test-PathEqual ([string]$remoteCustomPlan.agent.stateDirectory) $remoteStateDir)) 'install-remote custom dry-run honors -StateDirectory'
+                        Assert-Check ($null -ne $remoteCustomPlan.agent -and (Test-PathEqual ([string]$remoteCustomPlan.agent.sourceExecutable) $checkPublishedExe)) 'install-remote custom dry-run honors -SourcePath'
+                        Assert-Check ($null -ne $remoteCustomPlan.firewall -and $remoteCustomPlan.firewall.remoteAddress -eq '192.168.50.25') 'install-remote custom dry-run narrows the firewall rule to -ConsoleIp'
+                    }
+                }
+                Assert-Check (-not (Test-Path -LiteralPath $remoteInstallDir)) 'install-remote dry-run does not create the install directory'
+                Assert-Check (-not (Test-Path -LiteralPath $remoteStateDir)) 'install-remote dry-run does not create the state directory'
+                try {
+                    $remoteDryRunTask = Get-ScheduledTask -TaskName $remoteTaskName -ErrorAction SilentlyContinue
+                }
+                catch {
+                    $remoteDryRunTask = $null
+                }
+                Assert-Check ($null -eq $remoteDryRunTask) 'install-remote dry-run does not register a scheduled task'
+
+                $remoteSkip = Invoke-PowerShellScript -ScriptPath $remoteInstallerScript -Arguments @('-DryRun', '-SkipFirewall', '-NoPair', '-NoStart')
+                Assert-Check ($remoteSkip.ExitCode -eq 0) "install-remote.ps1 -DryRun -SkipFirewall -NoPair -NoStart exits 0 (exit $($remoteSkip.ExitCode); stderr: $($remoteSkip.StdErr.Trim()))"
+                if ($remoteSkip.ExitCode -eq 0) {
+                    $remoteSkipPlan = $null
+                    try { $remoteSkipPlan = ConvertFrom-JsonOutput -Text $remoteSkip.StdOut -Context 'install-remote skip-firewall dry-run output' } catch { Assert-Check $false $_.Exception.Message }
+                    if ($null -ne $remoteSkipPlan) {
+                        Assert-Check ($remoteSkipPlan.skipFirewall -eq $true) 'install-remote dry-run honors -SkipFirewall'
+                        Assert-Check ($null -eq $remoteSkipPlan.firewall) 'install-remote dry-run omits the firewall plan with -SkipFirewall'
+                        Assert-Check ($remoteSkipPlan.pairAfterInstall -eq $false) 'install-remote dry-run reports pairAfterInstall=false with -NoPair'
+                        Assert-Check ($null -ne $remoteSkipPlan.agent -and $remoteSkipPlan.agent.dryRun -eq $true) 'install-remote -SkipFirewall still produces the dry-run agent plan'
+                    }
+                }
+
+                $remoteInvalidIp = Invoke-PowerShellScript -ScriptPath $remoteInstallerScript -Arguments @('-DryRun', '-NoStart', '-ConsoleIp', 'not-an-ip')
+                Assert-Check ($remoteInvalidIp.ExitCode -ne 0) 'install-remote.ps1 rejects an invalid -ConsoleIp value'
+                $remoteInvalidSubnet = Invoke-PowerShellScript -ScriptPath $remoteInstallerScript -Arguments @('-DryRun', '-SkipFirewall', '-NoPair', '-NoStart', '-ConsoleIp', 'LocalSubnet')
+                Assert-Check ($remoteInvalidSubnet.ExitCode -ne 0) 'install-remote.ps1 rejects LocalSubnet as -ConsoleIp even with -SkipFirewall'
+
+                $missingRemoteSource = Join-Path $checkTemp 'missing-remote\wincontainer-console-host.exe'
+                $missingRemoteInstallDir = Join-Path $checkTemp 'missing-remote-install'
+                $missingRemoteStateDir = Join-Path $checkTemp 'missing-remote-state'
+                $missingRemoteTask = 'Wincontainer Packaging Check Remote Missing ' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+                $remoteMissing = Invoke-PowerShellScript -ScriptPath $remoteInstallerScript -Arguments @('-SourcePath', $missingRemoteSource, '-InstallDirectory', $missingRemoteInstallDir, '-StateDirectory', $missingRemoteStateDir, '-TaskName', $missingRemoteTask, '-SkipFirewall', '-NoPair', '-NoStart')
+                Assert-Check ($remoteMissing.ExitCode -ne 0) 'install-remote.ps1 fails when the source executable is missing'
+                Assert-Check (-not (Test-Path -LiteralPath $missingRemoteInstallDir)) 'install-remote failure does not create the install directory'
+                Assert-Check (-not (Test-Path -LiteralPath $missingRemoteStateDir)) 'install-remote failure does not create the state directory'
+                try {
+                    $remoteMissingTask = Get-ScheduledTask -TaskName $missingRemoteTask -ErrorAction SilentlyContinue
+                }
+                catch {
+                    $remoteMissingTask = $null
+                }
+                Assert-Check ($null -eq $remoteMissingTask) 'install-remote failure does not register a scheduled task'
+
+                if (Test-Path -LiteralPath $githubBootstrapScript -PathType Leaf) {
+                    Write-Host '-- GitHub bootstrap offline package checks --'
+                    $tempFolderPattern = 'wincontainer-console-remote-*'
+                    $beforeBootstrapTemp = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter $tempFolderPattern -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+
+                    $bootstrapDry = Invoke-PowerShellScript -ScriptPath $githubBootstrapScript -Arguments @('-BundlePath', $releaseZipPath, '-DryRun')
+                    Assert-Check ($bootstrapDry.ExitCode -eq 0) "install-from-github.ps1 -BundlePath -DryRun exits 0 (exit $($bootstrapDry.ExitCode); stderr: $($bootstrapDry.StdErr.Trim()))"
+                    if ($bootstrapDry.ExitCode -eq 0) {
+                        $bootstrapPlan = $null
+                        try { $bootstrapPlan = ConvertFrom-JsonOutput -Text $bootstrapDry.StdOut -Context 'bootstrap offline dry-run output' } catch { Assert-Check $false $_.Exception.Message }
+                        if ($null -ne $bootstrapPlan) {
+                            Assert-Check ($bootstrapPlan.dryRun -eq $true) 'bootstrap -DryRun returns the orchestrator dry-run plan'
+                            Assert-Check ([string]$bootstrapPlan.agent.mode -eq 'agent') 'bootstrap dry-run agent plan uses agent mode'
+                            $bootstrapExePath = [string]$bootstrapPlan.agent.sourceExecutable
+                            Assert-Check ([System.IO.Path]::GetFileName($bootstrapExePath) -ieq 'wincontainer-console-host.exe') 'bootstrap dry-run resolves the extracted host executable'
+                            Assert-Check ([System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($bootstrapExePath)) -ieq 'extract') 'bootstrap dry-run runs the installer from the extracted temporary package'
+                            Assert-Check ($bootstrapExePath -match '(?i)wincontainer-console-remote-') 'bootstrap uses an isolated temporary package directory'
+                            Assert-Check ($null -eq $bootstrapPlan.firewall -or $bootstrapPlan.firewall.dryRun -eq $true) 'bootstrap dry-run keeps the firewall plan in dry-run mode'
+                        }
+                    }
+                    $afterBootstrapTemp = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter $tempFolderPattern -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+                    Assert-Check (@($afterBootstrapTemp | Where-Object { $beforeBootstrapTemp -notcontains $_ }).Count -eq 0) 'bootstrap removes its temporary extraction directory after a dry run'
+
+                    $badPackageDir = Join-Path $checkTemp 'bad-package'
+                    New-Item -ItemType Directory -Force -Path $badPackageDir | Out-Null
+                    $badPackageZip = Join-Path $badPackageDir 'wincontainer-console-remote-setup.zip'
+                    Copy-Item -LiteralPath $releaseZipPath -Destination $badPackageZip -Force
+                    $zeroHashLine = ('0' * 64) + "  wincontainer-console-remote-setup.zip`r`n"
+                    [System.IO.File]::WriteAllText("$badPackageZip.sha256", $zeroHashLine, [System.Text.Encoding]::ASCII)
+                    $bootstrapBadHash = Invoke-PowerShellScript -ScriptPath $githubBootstrapScript -Arguments @('-BundlePath', $badPackageZip, '-DryRun')
+                    Assert-Check ($bootstrapBadHash.ExitCode -ne 0) 'bootstrap fails when the package sidecar checksum does not match'
+                    Assert-Check (($bootstrapBadHash.StdOut + "`n" + $bootstrapBadHash.StdErr) -match 'SHA-256') 'bootstrap reports a SHA-256 checksum failure'
+
+                    $badPackageZipNoSidecar = Join-Path $badPackageDir 'no-sidecar.zip'
+                    Copy-Item -LiteralPath $releaseZipPath -Destination $badPackageZipNoSidecar -Force
+                    $bootstrapNoSidecar = Invoke-PowerShellScript -ScriptPath $githubBootstrapScript -Arguments @('-BundlePath', $badPackageZipNoSidecar, '-DryRun')
+                    Assert-Check ($bootstrapNoSidecar.ExitCode -eq 0) 'bootstrap -BundlePath allows a local zip without a sidecar (dry-run)'
+
+                    $bootstrapMissing = Invoke-PowerShellScript -ScriptPath $githubBootstrapScript -Arguments @('-BundlePath', (Join-Path $checkTemp 'does-not-exist.zip'), '-DryRun')
+                    Assert-Check ($bootstrapMissing.ExitCode -ne 0) 'bootstrap fails when the local package zip does not exist'
+
+                    $afterAllBootstrapTemp = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter $tempFolderPattern -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+                    Assert-Check (@($afterAllBootstrapTemp | Where-Object { $beforeBootstrapTemp -notcontains $_ }).Count -eq 0) 'bootstrap leaves no temporary package directories after success or failure'
+                }
+            }
+        }
+    }
 }
 finally {
     if (Test-Path -LiteralPath $checkTemp) {

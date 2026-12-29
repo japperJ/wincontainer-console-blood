@@ -197,7 +197,8 @@ function Install-WincontainerMode {
         [string]$StateDirectory,
         [string]$TaskName,
         [switch]$NoStart,
-        [switch]$DryRun
+        [switch]$DryRun,
+        [switch]$SuppressFirewallNotice
     )
 
     $account = Get-WincontainerInteractiveAccount
@@ -265,7 +266,7 @@ function Install-WincontainerMode {
     Write-Host "  Executable: $($plan.installedExecutable)"
     Write-Host "  State directory: $($plan.stateDirectory)"
     Write-Host "  Sign-in task: $($plan.taskName) (per-user, no elevation required)"
-    if ($plan.mode -eq 'agent') {
+    if ($plan.mode -eq 'agent' -and -not $SuppressFirewallNotice) {
         Write-Host '  Firewall: no rule was changed. Run scripts\install-firewall.ps1 separately if LAN pairing is needed.'
     }
     else {

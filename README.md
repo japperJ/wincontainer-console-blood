@@ -128,6 +128,49 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\packaging-checks.p
 
 See [docs/operator-guide.md](docs/operator-guide.md) for prerequisites, pairing and fingerprint confirmation, device management and every device state, Gateway-down Local Device continuity, the security model, port-in-use troubleshooting, the one-active-Wincontainer-user-per-device limit, manual updates/reinstalls/uninstall (no auto-updater), the manual UAC firewall smoke check, and legacy deployment notes.
 
+## GitHub Release and one-click Remote VM setup
+
+Every `v*` tag (and manual `Release` workflow dispatch) builds and tests the solution, publishes the self-contained Host executable, packages the remote setup zip, and publishes a GitHub Release. Open the latest release at:
+
+https://github.com/japperJ/wincontainer-console-blood/releases/latest
+
+On a new remote Windows VM, the short version is:
+
+1. Download `wincontainer-console-remote-setup.zip` (and optionally `SHA256SUMS.txt`) from the release.
+2. Unblock and extract the whole zip to a folder.
+3. Double-click `Install-WincontainerRemote.cmd`.
+4. Approve the firewall UAC prompt when it appears (the firewall step is the only elevation).
+5. In Wincontainer Console choose **Add Windows Device** and enter the host/IP, port, pairing code, and fingerprint printed by the installer.
+
+The complete step-by-step guide, including checksum verification, prerequisites, `-DryRun`, authenticated alternatives, and troubleshooting, is [docs/remote-setup.md](docs/remote-setup.md). It is also copied into the zip as `README-REMOTE-SETUP.md`.
+
+**Private repository note:** `japperJ/wincontainer-console-blood` is currently private, so downloading from the release page requires signing in to GitHub with access to the repository. Anonymous `/releases/latest/download/...` URLs return 404 while it is private. When the repository is public, this one-liner fetches the bootstrap script, verifies the release zip checksum, and runs the same installer:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/japperJ/wincontainer-console-blood/releases/latest/download/Install-WincontainerRemoteFromGitHub.ps1 | iex"
+```
+
+With GitHub CLI signed in (works for the private repository), download the bootstrap script and run it:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:TEMP\wc-setup" | Out-Null
+gh release download --repo japperJ/wincontainer-console-blood --pattern "Install-WincontainerRemoteFromGitHub.ps1" --dir "$env:TEMP\wc-setup" --clobber
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\wc-setup\Install-WincontainerRemoteFromGitHub.ps1"
+```
+
+Maintainer release commands:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+# Or run the Release workflow manually for an existing tag:
+gh workflow run release.yml -f tag=v1.0.0
+
+# Build the same release artifacts locally without publishing:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish-release.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version v1.0.0
+```
+
 ## Companion Agent (.NET 10 host)
 
 The .NET 10 C# companion host lives in `WincontainerConsole.slnx` (`src/WincontainerConsole.Core`, `src/WincontainerConsole.App`, `tests/WincontainerConsole.Tests`) and builds as `wincontainer-console-host.exe`.

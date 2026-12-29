@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and publish (for example v1.0.0)'
+        required: true
+        type: string
+      draft:
+        description: 'Create the GitHub release as a draft'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    name: Build, test, and publish release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Validate release tag
+        shell: pwsh
+        run: |
+          $tag = [string]$env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$') {
+            throw "Release tag '$tag' must start with v and look like v1.2.3 (optionally with a suffix such as -rc.1)."
+          }
+          Write-Host "Release tag: $tag"
+
+      - name: Build solution
+        shell: pwsh
+        run: dotnet build WincontainerConsole.slnx -c Release --nologo
+
+      - name: Run .NET tests
+        shell: pwsh
+        run: dotnet test WincontainerConsole.slnx -c Release --no-build --nologo
+
+      - name: Run packaging checks
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\packaging-checks.ps1
+
+      - name: Publish self-contained host executable
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\publish-release.ps1
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-release.ps1 `
+            -Version $env:RELEASE_TAG `
+            -SourceExecutable "publish\win-x64\wincontainer-console-host.exe" `
+            -OutputDirectory "publish\release"
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Wincontainer Console ${{ env.RELEASE_TAG }}
+          body: |
+            ## Remote VM one-click setup
+
+            1. Download `wincontainer-console-remote-setup.zip` and `SHA256SUMS.txt` from this release.
+            2. On the remote Windows VM, unblock and extract the zip.
+            3. Double-click `Install-WincontainerRemote.cmd` in the extracted folder.
+            4. Enter the Console PC IPv4 address (or press Enter to allow the local subnet) and approve the firewall UAC prompt.
+            5. Pair the VM from Wincontainer Console using the printed host, port, pairing code, and fingerprint.
+
+            The repository is currently private, so sign in to GitHub on the VM before downloading. Once the repository is public, the one-line bootstrap below also works:
+
+            ```powershell
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/japperJ/wincontainer-console-blood/releases/latest/download/Install-WincontainerRemoteFromGitHub.ps1 | iex"
+            ```
+
+            Verify downloads against `SHA256SUMS.txt`. `wincontainer-console-host.exe` is the standalone self-contained Host executable; it does not configure the agent task or firewall by itself.
+          files: publish/release/*
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
