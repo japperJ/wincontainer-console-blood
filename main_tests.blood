@@ -117,6 +117,18 @@ test "unavailable gateway errors are structured 503 responses" {
     assert (parsed.get("code") ?? .Null).as_str() == .Some("console-gateway-unavailable")
 }
 
+test "snapshot prefers MCP Wincontainer version and falls back to REST health" {
+    let mcp_with_version = std.json.Value.parse(r#"{"ok":true,"appVersion":"MCP App","wslcVersion":"wslc 3.0.5.0"}"#) ?? .Null
+    let rest = std.json.Value.parse(r#"{"ok":true,"appVersion":"WinContainers WSLC"}"#) ?? .Null
+    assert snapshot_wincontainer_version(mcp_with_version, rest) == "MCP App"
+    let mcp_without_version = std.json.Value.parse(r#"{"ok":true,"wslcVersion":"wslc 3.0.5.0"}"#) ?? .Null
+    assert snapshot_wincontainer_version(mcp_without_version, rest) == "WinContainers WSLC"
+    let rest_without_version = std.json.Value.parse(r#"{"ok":true}"#) ?? .Null
+    assert snapshot_wincontainer_version(mcp_without_version, rest_without_version) == ""
+    let rest_unknown = std.json.Value.parse(r#"{"appVersion":"Unknown"}"#) ?? .Null
+    assert snapshot_wincontainer_version(mcp_without_version, rest_unknown) == ""
+}
+
 test "upstream structured responses preserve gateway error codes" {
     let res = structured_upstream_response(409, r#"{"error":"Not paired","code":"pairing-revoked"}"#, "fallback")
     assert res.status == 409
