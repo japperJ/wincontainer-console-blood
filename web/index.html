@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#08111f">
   <title>Wincontainer Console</title>
-  <link rel="stylesheet" href="/app.css">
-  <link rel="stylesheet" href="/workspace.css">
-  <link rel="stylesheet" href="/stacks.css">
-  <link rel="stylesheet" href="/containers.css">
-  <link rel="stylesheet" href="/images.css">
+  <link rel="stylesheet" href="/app.css?v=1.1.2">
+  <link rel="stylesheet" href="/workspace.css?v=1.1.2">
+  <link rel="stylesheet" href="/stacks.css?v=1.1.2">
+  <link rel="stylesheet" href="/containers.css?v=1.1.2">
+  <link rel="stylesheet" href="/images.css?v=1.1.2">
   <style>
     .how-hero{display:flex;justify-content:space-between;align-items:center;gap:30px;background:linear-gradient(120deg,#142d43,#0c1c2d);border:1px solid #24445f;border-radius:10px;padding:28px 32px;margin-bottom:14px}.how-hero h3{font-size:27px;line-height:1.15;letter-spacing:-.05em;margin:10px 0}.how-hero p,.how-card p{color:var(--muted);font-size:12px;line-height:1.75}.flow-line{display:flex;align-items:center;gap:10px;color:var(--lime);font:11px 'DM Mono';white-space:nowrap}.flow-line i{display:block;width:36px;height:1px;background:linear-gradient(90deg,var(--lime),var(--cyan));position:relative}.flow-line i:after{content:'›';position:absolute;right:-2px;top:-9px;color:var(--cyan);font-size:16px}.how-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}.how-card{display:flex;gap:16px;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:20px}.how-card h3{font-size:15px;margin:8px 0 0}.how-card p{margin-bottom:0}.step-badge{width:36px;height:36px;display:grid;place-items:center;flex:none;border:1px solid #3b6175;border-radius:8px;color:var(--lime);font:11px 'DM Mono'}.how-card code,.contract-panel code{color:var(--cyan);font:11px 'DM Mono'}.contract-panel{margin-top:14px;padding:21px;background:#091523;border:1px solid var(--line);border-radius:9px}.contract-panel h3{font-size:15px;margin:8px 0 0}.contract-panel pre{margin:18px 0 0;padding:18px;background:#06101b;border:1px solid #173149;border-radius:7px;overflow:auto}.contract-panel pre code{color:#9fc1d4;line-height:1.8;white-space:pre}.diagnostics-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:12px}.diagnostic-card{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:18px}.diagnostic-card strong{display:block;font-size:17px;margin:11px 0}.diag-state{font:10px 'DM Mono'}.diag-state.ok{color:var(--lime)}.diag-state.warn{color:var(--amber)}.diagnostics-detail{margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:22px}.diagnostics-detail h3{margin:8px 0 17px;font-size:15px}.endpoint-list{display:grid;gap:1px}.endpoint-row{display:flex;justify-content:space-between;gap:20px;padding:13px 0;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}.endpoint-row code{color:var(--cyan);font:10px 'DM Mono';word-break:break-all;text-align:right}@media(max-width:1000px){.diagnostics-grid{grid-template-columns:repeat(3,1fr)}}@media(max-width:700px){.how-hero{display:block;padding:23px}.flow-line{margin-top:25px;gap:6px}.flow-line i{width:18px}.how-grid{grid-template-columns:1fr}.diagnostics-grid{grid-template-columns:repeat(2,1fr)}}
     .startup-task-panel{display:grid;grid-template-columns:1.05fr .95fr;gap:24px;align-items:start}.startup-task-copy h3{margin:8px 0 10px}.startup-task-text{color:var(--muted);font-size:12px;line-height:1.75;margin:0}.startup-task-text code{color:var(--cyan);font:11px 'DM Mono'}.startup-task-panel-status{min-width:0}.startup-task-row{align-items:baseline}.startup-task-row strong{font:11px 'DM Mono'}.startup-task-badge{color:var(--muted)}.startup-task-badge.installed{color:var(--lime)}.startup-task-badge.not-installed{color:var(--amber)}.startup-task-badge.unknown{color:var(--muted)}.startup-task-message{color:var(--muted);font-size:11px;line-height:1.65;margin:12px 0 0;min-height:18px}.startup-task-message.error{color:var(--red)}.startup-task-actions{margin-top:14px;display:flex;justify-content:flex-end}.primary-button:disabled,.secondary-button:disabled{opacity:.55;cursor:not-allowed;transform:none}.primary-button:disabled:hover{background:var(--lime)}
@@ -287,9 +287,9 @@
       </section>
       <section class="view" id="view-templates">
         <div class="section-heading"><div><span class="kicker">CATALOG / LIVE SOURCE</span><h2>Container templates</h2><p>Live template catalog from the active device's Wincontainer MCP server.</p></div><button class="primary-button" id="templates-refresh">↻ Refresh catalog</button></div>
-        <div class="filter-row"><input id="template-search" class="search-input" placeholder="Search templates..." aria-label="Search templates"><select id="template-category" class="search-input template-category-select" aria-label="Filter by category"><option value="All">All categories</option></select><span class="count-label" id="template-count"></span></div>
-        <div id="template-grid" class="template-grid"></div>
+        <div class="filter-row"><button class="secondary-button" id="template-show-all" hidden>&larr; All templates</button><input id="template-search" class="search-input" placeholder="Search templates..." aria-label="Search templates"><select id="template-category" class="search-input template-category-select" aria-label="Filter by category"><option value="All">All categories</option></select><span class="count-label" id="template-count"></span></div>
         <div id="template-detail" class="template-detail" hidden></div>
+        <div id="template-grid" class="template-grid"></div>
       </section>
       <section class="view" id="view-how-it-works">
         <div class="section-heading"><div><span class="kicker">ARCHITECTURE / LIVE DATA FLOW</span><h2>How this console works</h2><p>The browser stays focused on operations while Wincontainer keeps control of the runtime and MCP session.</p></div></div>
@@ -414,9 +414,9 @@ WSLC     live container inventory</code></pre></div>
       <div class="dialog-actions"><button type="button" class="secondary-button" id="device-remove-cancel">Cancel</button><button type="button" class="primary-button device-danger" id="device-remove-confirm">Remove Device</button></div>
     </div>
   </dialog>
-  <script src="/app.js"></script>
-  <script src="/containers.js"></script>
-  <script src="/images.js"></script>
-  <script src="/stacks.js"></script>
+  <script src="/app.js?v=1.1.2"></script>
+  <script src="/containers.js?v=1.1.2"></script>
+  <script src="/images.js?v=1.1.2"></script>
+  <script src="/stacks.js?v=1.1.2"></script>
 </body>
 </html>
