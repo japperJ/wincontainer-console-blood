@@ -1,0 +1,23 @@
+- name: MySQL
+  compose: |
+    services:
+      mysql:
+        image: mysql:8
+        ports:
+          - "3306:3306"
+        environment:
+          MYSQL_ROOT_PASSWORD: example
+        volumes:
+          - mysql_data:/var/lib/mysql
+    volumes:
+      mysql_data: {}
+- name: Caddy
+  compose: |
+    services:
+      caddy:
+        image: caddy:latest
+        ports:
+          - "18082:80"
+        volumes:
+          - ./Caddyfile:/etc/caddy/Caddyfile
+- name: Empty Compose

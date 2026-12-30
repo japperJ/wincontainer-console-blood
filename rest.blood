@@ -5,6 +5,14 @@ priv struct RestResponse {
     priv body: str,
 }
 
+priv enum RestAttempt {
+    Response(RestResponse),
+    Timeout,
+    Unavailable,
+}
+
+priv const STACK_REQUEST_TIMEOUT_MS: u64 = 1_800_000
+
 priv fn base_url(value: str) -> str {
     let trimmed = if value.ends_with("/") { value[0..value.len() - 1].clone() } else { value.clone() }
     if trimmed.ends_with("/mcp") {
@@ -16,25 +24,62 @@ priv fn base_url(value: str) -> str {
     }
 }
 
-priv fn rest_request(move req0: http.ClientRequest, device: DeviceContext) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
-    let req = mcp_header(move req0, "Accept", "application/json")?
+priv fn rest_attempt_from_error(error: http.ClientError) -> RestAttempt {
+    match error {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => .Timeout,
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .Unavailable,
+    }
+}
+
+priv fn rest_request_attempt(move req0: http.ClientRequest, device: DeviceContext, timeout: Option<u64>) -> RestAttempt needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let req = match mcp_header(move req0, "Accept", "application/json") {
+        .Some(value) => value,
+        .None => return .Unavailable,
+    }
     let token = device.token
     let use_raw = match device.host_header {
         .Some(_) => true,
         .None => false,
     }
-    let req = if token.is_empty() { req } else { mcp_bearer(move req, token)? }
+    let req = if token.is_empty() { req } else {
+        match mcp_bearer(move req, token) {
+            .Some(value) => value,
+            .None => return .Unavailable,
+        }
+    }
     let req = match device.host_header {
-        .Some(host) => mcp_header(move req, "Host", host)?,
+        .Some(host) => match mcp_header(move req, "Host", host) {
+            .Some(value) => value,
+            .None => return .Unavailable,
+        },
+        .None => req,
+    }
+    let req = match timeout {
+        .Some(timeout_ms) => req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }),
         .None => req,
     }
     if use_raw {
-        let raw = raw_http_exchange(req)?
-        return .Some(RestResponse { status: raw.status, body: raw.body })
+        let raw = match raw_http_exchange(req) {
+            .Some(value) => value,
+            .None => return .Unavailable,
+        }
+        return .Response(RestResponse { status: raw.status, body: raw.body })
     }
-    let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
-    let text = try { resp.text()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
-    .Some(RestResponse { status: resp.status, body: text })
+    let resp = try { http.Client.execute(req)? } catch {
+        err => return rest_attempt_from_error(err),
+    }
+    let text = try { resp.text()? } catch {
+        err => return rest_attempt_from_error(err),
+    }
+    .Response(RestResponse { status: resp.status, body: text })
+}
+
+priv fn rest_request(move req0: http.ClientRequest, device: DeviceContext) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    match rest_request_attempt(move req0, device, .None) {
+        RestAttempt.Response(response) => .Some(response),
+        RestAttempt.Timeout => .None,
+        RestAttempt.Unavailable => .None,
+    }
 }
 
 priv fn rest_get(device: DeviceContext, path: str) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
@@ -49,16 +94,30 @@ priv fn rest_post(device: DeviceContext, path: str, body: str) -> Option<RestRes
     rest_request(move req, device)
 }
 
-priv fn rest_post_timed(device: DeviceContext, path: str, body: str, timeout_ms: u64) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+priv fn rest_post_timed_attempt(device: DeviceContext, path: str, body: str, timeout_ms: u64) -> RestAttempt needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let url = "${device.rest_base_url}${path}"
     let req = http.ClientRequest.post(url).with_json_body(body)
-    let req = mcp_header(move req, "Content-Type", "application/json")?
-    let req = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: timeout_ms, idle_ms: 30_000 })
-    rest_request(move req, device)
+    let req = match mcp_header(move req, "Content-Type", "application/json") {
+        .Some(value) => value,
+        .None => return .Unavailable,
+    }
+    rest_request_attempt(move req, device, .Some(timeout_ms))
+}
+
+priv fn rest_post_timed(device: DeviceContext, path: str, body: str, timeout_ms: u64) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    match rest_post_timed_attempt(device, path, body, timeout_ms) {
+        RestAttempt.Response(response) => .Some(response),
+        RestAttempt.Timeout => .None,
+        RestAttempt.Unavailable => .None,
+    }
 }
 
 priv fn rest_post_value(device: DeviceContext, path: str, body: std.json.Value) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
     rest_post(device, path, body.encode())
+}
+
+priv fn rest_post_value_timed(device: DeviceContext, path: str, body: std.json.Value, timeout_ms: u64) -> RestAttempt needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    rest_post_timed_attempt(device, path, body.encode(), timeout_ms)
 }
 
 priv fn rest_delete(device: DeviceContext, path: str) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
@@ -120,9 +179,10 @@ priv fn handle_stack_review(device: DeviceContext, req: http.Request) -> http.Re
     payload.push("operation", jstr(operation))
     payload.push("profiles", profiles)
     let path = "/api/compose/projects/${name}/review"
-    let response = match rest_post_value(device, path, payload.finish()) {
-        .Some(value) => value,
-        .None => return upstream_unavailable(device),
+    let response = match rest_post_value_timed(device, path, payload.finish(), STACK_REQUEST_TIMEOUT_MS) {
+        .Response(value) => value,
+        .Timeout => return upstream_timeout(device),
+        .Unavailable => return upstream_unavailable(device),
     }
     if response.status >= 300 {
         return proxy_upstream(response)
@@ -161,9 +221,10 @@ priv fn handle_stack_apply(device: DeviceContext, req: http.Request) -> http.Res
     payload.push("reviewToken", jstr(review_token))
     payload.push("profiles", value_to_profiles(field_value(body, "profiles")))
     let path = "/api/compose/projects/${name}/${op_path}"
-    let response = match rest_post_value(device, path, payload.finish()) {
-        .Some(value) => value,
-        .None => return upstream_unavailable(device),
+    let response = match rest_post_value_timed(device, path, payload.finish(), STACK_REQUEST_TIMEOUT_MS) {
+        .Response(value) => value,
+        .Timeout => return upstream_timeout(device),
+        .Unavailable => return upstream_unavailable(device),
     }
     if response.status >= 300 {
         return proxy_upstream(response)
@@ -187,9 +248,10 @@ priv fn handle_stack_import(device: DeviceContext, req: http.Request) -> http.Re
     payload.push("yaml", jstr(yaml))
     let name = field_str(body, "name")
     if !name.is_empty() { payload.push("name", jstr(name)) }
-    let response = match rest_post_value(device, "/api/compose/projects", payload.finish()) {
-        .Some(value) => value,
-        .None => return upstream_unavailable(device),
+    let response = match rest_post_value_timed(device, "/api/compose/projects", payload.finish(), STACK_REQUEST_TIMEOUT_MS) {
+        .Response(value) => value,
+        .Timeout => return upstream_timeout(device),
+        .Unavailable => return upstream_unavailable(device),
     }
     if response.status >= 300 {
         return proxy_upstream(response)
@@ -197,5 +259,188 @@ priv fn handle_stack_import(device: DeviceContext, req: http.Request) -> http.Re
     match rest_json(response) {
         .Some(value) => with_cors(http.Response.json(200, value)),
         .None => with_cors(json_error(502, "Wincontainer returned an invalid Compose import response")),
+    }
+}
+
+priv const TEMPLATE_CATALOG_URL: str = "https://raw.githubusercontent.com/japperj/wincontainer-templates/67107bded020aa03c71b0cd97c68dfd965b456cd/templates.yaml"
+priv const TEMPLATE_CATALOG_SHA256: str = "f321273be0817d752c1a5eb502440d2e6ab08eed7963ed4541f0c97cd3be9b81"
+
+priv enum TemplateCatalogFailure {
+    Unavailable,
+    ChecksumMismatch,
+    Invalid,
+}
+
+priv struct TemplateCatalog {
+    priv source: str,
+    priv sha256: str,
+    priv text: str,
+}
+
+priv enum TemplateComposeLookup {
+    Found { name: str, compose: str },
+    NotFound,
+    Invalid,
+}
+
+priv fn template_catalog_slugify(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len)
+    let pending_dash = false
+    for i in 0..lower.len {
+        let c = lower.byte(i)
+        let is_alphanumeric: bool = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if is_alphanumeric {
+            if pending_dash && !out.is_empty() {
+                out.push_byte(45u8)
+            }
+            pending_dash = false
+            out.push_byte(c)
+        } else {
+            pending_dash = true
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn template_catalog_normalize(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn template_catalog_hash(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn template_catalog_expected_sha256() -> str needs { std.sys.Env } {
+    let configured = std.sys.Env.var("WINCONTAINER_TEMPLATES_SHA256") ?? ""
+    if configured.is_empty() {
+        TEMPLATE_CATALOG_SHA256.clone()
+    } else {
+        std.text.ascii_lower_str(configured)
+    }
+}
+
+priv fn fetch_template_catalog(url: str) -> Option<str> needs { http.Client } {
+    let base = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 })
+    let request = try { base.with_header("Accept", "text/yaml, application/yaml, */*")? } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let response = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    if response.status < 200 || response.status >= 300 { return .None }
+    let text = try { response.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn load_template_catalog() -> Result<TemplateCatalog, TemplateCatalogFailure> needs { std.sys.Env, std.sys.Fs, http.Client } {
+    let file_path = std.sys.Env.var("WINCONTAINER_TEMPLATES_FILE") ?? ""
+    let source: str = if file_path.is_empty() { "url" } else { "file" }
+    let raw = if !file_path.is_empty() {
+        try {
+            std.sys.Fs.read_text(file_path)?
+        } catch {
+            std.sys.IoError { .. } => return .Err(.Unavailable),
+            std.Malformed { .. } => return .Err(.Unavailable),
+        }
+    } else {
+        let configured_url = std.sys.Env.var("WINCONTAINER_TEMPLATES_URL") ?? ""
+        let url = if configured_url.is_empty() { TEMPLATE_CATALOG_URL.clone() } else { configured_url }
+        match fetch_template_catalog(url) {
+            .Some(text) => text,
+            .None => return .Err(.Unavailable),
+        }
+    }
+    let normalized = template_catalog_normalize(raw)
+    let actual = template_catalog_hash(normalized)
+    let expected = template_catalog_expected_sha256()
+    if std.text.ascii_lower_str(actual) != std.text.ascii_lower_str(expected) {
+        return .Err(.ChecksumMismatch)
+    }
+    .Ok(TemplateCatalog { source: source.clone(), sha256: actual, text: normalized })
+}
+
+priv fn lookup_template_compose(text: str, id: str) -> TemplateComposeLookup {
+    let doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { .. } => return .Invalid,
+    }
+    let root = match yaml.Doc.root_id(doc) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    match yaml.Doc.kind(doc, root) {
+        .Seq => (),
+        _ => return .Invalid,
+    }
+    let count = yaml.Doc.child_count(doc, root)
+    if count == 0 {
+        return .Invalid
+    }
+    for i in 0..count {
+        match yaml.Doc.at(doc, root, i) {
+            .Some(entry) => {
+                match yaml.Doc.get(doc, entry, "name") {
+                    .Some(name_node) => {
+                        match yaml.Doc.as_str(doc, name_node) {
+                            .Some(entry_name) => {
+                                if template_catalog_slugify(entry_name) == id {
+                                    let compose_text = match yaml.Doc.get(doc, entry, "compose") {
+                                        .Some(compose_node) => yaml.Doc.as_str(doc, compose_node) ?? "",
+                                        .None => "",
+                                    }
+                                    if compose_text.trim().is_empty() {
+                                        return .NotFound
+                                    }
+                                    return .Found { name: entry_name, compose: compose_text }
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    .NotFound
+}
+
+priv fn template_compose_error(status: u16, code: str, message: str) -> http.Response {
+    with_cors(json_error_code(status, code, message))
+}
+
+pub fn handle_template_compose(id: str) -> http.Response needs { std.sys.Env, std.sys.Fs, http.Client } {
+    let catalog = match load_template_catalog() {
+        .Ok(loaded) => loaded,
+        .Err(.Unavailable) => return template_compose_error(502, "template-catalog-unavailable", "The template catalog could not be loaded"),
+        .Err(.ChecksumMismatch) => return template_compose_error(502, "template-catalog-checksum-mismatch", "The template catalog did not match the expected SHA-256"),
+        .Err(.Invalid) => return template_compose_error(502, "template-catalog-invalid", "The template catalog is not a valid template list"),
+    }
+    let lookup = lookup_template_compose(catalog.text.clone(), id.clone())
+    match lookup {
+        .Found { name, compose } => {
+            let catalog_json: std.json.ObjectBuilder = std.json.object()
+            catalog_json.push("source", jstr(catalog.source.clone()))
+            catalog_json.push("sha256", jstr(catalog.sha256.clone()))
+            catalog_json.push("verified", jbool(true))
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("templateId", jstr(id.clone()))
+            ob.push("name", jstr(name))
+            ob.push("suggestedStackName", jstr(id))
+            ob.push("composeYaml", jstr(compose))
+            ob.push("catalog", catalog_json.finish())
+            with_cors(http.Response.json(200, ob.finish()))
+        },
+        .NotFound => template_compose_error(404, "template-compose-not-found", "The template catalog has no Compose definition for '${id}'"),
+        .Invalid => template_compose_error(502, "template-catalog-invalid", "The template catalog is not a valid template list"),
     }
 }

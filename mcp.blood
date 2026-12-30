@@ -114,8 +114,19 @@ priv fn mcp_post(args: McpPostArgs) -> Result<McpPostResult, McpFailure> needs {
 }
 
 priv fn mcp_initialize(endpoint: str, token: str, host_header: Option<str>) -> Result<McpPostResult, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
-    let payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"wincontainer-console","version":"0.1.0"}}}"#
-    mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), host_header: host_header.clone(), session: "", body: payload })
+    let payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"wincontainer-console","version":"0.1.0"}}}"#
+    let initialized = match mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), host_header: host_header.clone(), session: "", body: payload }) {
+        .Ok(value) => value,
+        .Err(failure) => return .Err(failure),
+    }
+    if initialized.session.is_empty() {
+        return .Ok(initialized)
+    }
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    match mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), host_header: host_header.clone(), session: initialized.session.clone(), body: note }) {
+        .Ok(_) => .Ok(initialized),
+        .Err(failure) => .Err(failure),
+    }
 }
 
 priv fn parse_sse_payload(text: str) -> Option<std.json.Value> {
@@ -183,6 +194,290 @@ priv fn mcp_tools_call(endpoint: str, token: str, host_header: Option<str>, sess
     .Ok(decode_tool_text(text))
 }
 
+priv struct McpInstallApproval {
+    priv allow: bool,
+    priv secrets: std.json.Value,
+}
+
+priv fn mcp_endpoint_host(endpoint: str) -> Option<str> {
+    let url = try { http.parse_url(endpoint)? } catch { http.BadUrl { .. } => return .None }
+    match url.scheme {
+        http.Scheme.Http => (),
+        http.Scheme.Https => return .None,
+    }
+    if url.port == 80 {
+        .Some(url.host.clone())
+    } else {
+        .Some("${url.host}:${url.port}")
+    }
+}
+
+priv fn mcp_sse_data(event_text: str) -> Option<str> {
+    let builder = std.text.Builder.new()
+    let any = false
+    for line in event_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("data:") {
+            let rest = trimmed["data:".len()..trimmed.len()]
+            let payload = if rest.starts_with(" ") { rest[1..rest.len()] } else { rest }
+            if any {
+                builder.push_str("\n")
+            }
+            builder.push_str(payload.clone())
+            any = true
+        }
+    }
+    if any { .Some(builder.finish()) } else { .None }
+}
+
+priv fn mcp_approval_payload(msg: std.json.Value, approval: McpInstallApproval) -> std.json.Value {
+    let result: std.json.ObjectBuilder = std.json.object()
+    if !approval.allow {
+        result.push("action", jstr("deny"))
+    } else {
+        result.push("action", jstr("accept"))
+        let content: std.json.ObjectBuilder = std.json.object()
+        content.push("Allow", jstr("allow"))
+        match approval.secrets {
+            .Object { keys, values } => {
+                let i: u64 = 0
+                while i < keys.len() {
+                    let key = keys[i].clone()
+                    if key != "Allow" {
+                        match values[i] {
+                            .Str { value } => content.push(key, jstr(value.clone())),
+                            _ => (),
+                        }
+                    }
+                    i = i + 1
+                }
+            },
+            _ => (),
+        }
+        result.push("content", content.finish())
+    }
+    let response: std.json.ObjectBuilder = std.json.object()
+    response.push("jsonrpc", jstr("2.0"))
+    response.push("id", field_value(msg, "id"))
+    response.push("result", result.finish())
+    response.finish()
+}
+
+priv fn mcp_handle_install_event(event_text: str, endpoint: str, token: str, host_header: Option<str>, session: str, approval: McpInstallApproval) -> Result<Option<str>, McpFailure> needs { std.sys.Net, std.sys.Dns, http.Client } {
+    let data = match mcp_sse_data(event_text) {
+        .Some(value) => value,
+        .None => return .Ok(.None),
+    }
+    if data.trim().is_empty() {
+        return .Ok(.None)
+    }
+    let msg = try { std.json.Value.parse(data)? } catch { std.json.Bad { .. } => return .Ok(.None) }
+    if field_str(msg, "method") == "elicitation/create" {
+        let payload = mcp_approval_payload(msg, approval).encode()
+        return match mcp_post(McpPostArgs { endpoint: endpoint.clone(), token: token.clone(), host_header: host_header.clone(), session: session.clone(), body: payload }) {
+            .Ok(_) => .Ok(.None),
+            .Err(failure) => .Err(failure),
+        }
+    }
+    if msg.get_view("result") is .Some(_) || msg.get_view("error") is .Some(_) {
+        return match mcp_result_text(msg) {
+            .Ok(text) => .Ok(.Some(text.clone())),
+            .Err(failure) => .Err(failure),
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn mcp_read_install_stream(fd: std.os.Fd, endpoint: str, token: str, host_header: Option<str>, session: str, approval: McpInstallApproval) -> Result<str, McpFailure> needs { std.sys.Net, std.sys.Dns, http.Client } {
+    let raw = std.bytes.Bytes.new()
+    let pending: Vec<u8> = []
+    let have_head = false
+    let status: u16 = 0
+    let headers: str = ""
+    let body_start: u64 = 0
+    let chunked = false
+    let decoded_seen: u64 = 0
+    let eof = false
+    let final_text: Option<str> = .None
+    let failure: Option<McpFailure> = .None
+    while !eof && failure.is_none() && final_text.is_none() {
+        let n = try { std.sys.Net.recv_upto(fd, mut raw, 65536)? } catch {
+            std.sys.IoError { .. } => { failure = .Some(.Transport); 0 }
+        }
+        if failure is .Some(_) {
+            break
+        }
+        if n == 0 {
+            eof = true
+        }
+        if raw.len() > 33554432 {
+            failure = .Some(.Protocol { message: "Wincontainer MCP stream exceeded the size limit" })
+            break
+        }
+        let view = raw.view_of()
+        if !have_head {
+            match raw_http_parse_head(view) {
+                .Some(head) => {
+                    status = head.status
+                    headers = head.headers
+                    body_start = head.body_start
+                    chunked = match raw_header_value(headers.clone(), "transfer-encoding") {
+                        .Some(value) => std.text.ascii_lower_str(value).contains("chunked"),
+                        .None => false,
+                    }
+                    have_head = true
+                    if status != 200 {
+                        failure = .Some(.Http { status: status, body: "" })
+                    }
+                },
+                .None => {
+                    if raw.len() > 1048576 {
+                        failure = .Some(.Protocol { message: "Wincontainer MCP returned an invalid response" })
+                    }
+                    continue
+                },
+            }
+        }
+        if failure is .Some(_) {
+            break
+        }
+        if body_start <= view.len() {
+            let body_view = view[body_start..view.len()]
+            if chunked {
+                let progress = raw_decode_chunked_partial(body_view)
+                if progress.invalid {
+                    failure = .Some(.Protocol { message: "Wincontainer MCP returned an invalid response" })
+                    break
+                }
+                if progress.data.len() > decoded_seen {
+                    let i = decoded_seen
+                    while i < progress.data.len() {
+                        pending.push(progress.data[i])
+                        i = i + 1
+                    }
+                    decoded_seen = progress.data.len()
+                }
+            } else if body_view.len() > decoded_seen {
+                let i = decoded_seen
+                while i < body_view.len() {
+                    pending.push(body_view[i])
+                    i = i + 1
+                }
+                decoded_seen = body_view.len()
+            }
+        }
+        let scanning = true
+        while scanning && failure.is_none() && final_text.is_none() {
+            let pview = pending.view_of()
+            match raw_find_sse_separator(pview) {
+                .Some(sep) => {
+                    let event_text = try { std.text.from_utf8_slice(pview[0..sep.at])? } catch {
+                        std.Malformed { .. } => {
+                            failure = .Some(.Protocol { message: "Wincontainer MCP returned an invalid response" })
+                            ""
+                        },
+                    }
+                    let next: Vec<u8> = []
+                    let j = sep.at + sep.len
+                    while j < pending.len() {
+                        next.push(pending[j])
+                        j = j + 1
+                    }
+                    pending = next
+                    if failure.is_none() {
+                        let event_approval = McpInstallApproval { allow: approval.allow, secrets: approval.secrets.clone() }
+                        match mcp_handle_install_event(event_text, endpoint.clone(), token.clone(), host_header.clone(), session.clone(), event_approval) {
+                            .Ok(.Some(text)) => { final_text = .Some(text) },
+                            .Ok(.None) => (),
+                            .Err(failed) => { failure = .Some(failed) },
+                        }
+                    }
+                },
+                .None => { scanning = false },
+            }
+        }
+        if pending.len() > 4194304 {
+            failure = .Some(.Protocol { message: "Wincontainer MCP stream event exceeded the size limit" })
+            break
+        }
+    }
+    if failure.is_none() && final_text.is_none() && !pending.is_empty() {
+        let pview = pending.view_of()
+        let tail = try { std.text.from_utf8_slice(pview)? } catch {
+            std.Malformed { .. } => ""
+        }
+        if !tail.trim().is_empty() {
+            let event_approval = McpInstallApproval { allow: approval.allow, secrets: approval.secrets.clone() }
+            match mcp_handle_install_event(tail, endpoint.clone(), token.clone(), host_header.clone(), session.clone(), event_approval) {
+                .Ok(.Some(text)) => { final_text = .Some(text) },
+                .Ok(.None) => (),
+                .Err(failed) => { failure = .Some(failed) },
+            }
+        }
+    }
+    match failure {
+        .Some(failed) => return .Err(failed),
+        .None => (),
+    }
+    if status != 200 {
+        return .Err(.Http { status: status, body: "" })
+    }
+    match final_text {
+        .Some(text) => .Ok(text),
+        .None => .Err(.Protocol { message: "Wincontainer MCP stream ended without a result" }),
+    }
+}
+
+priv fn mcp_stream_install_request(endpoint: str, token: str, host_header: Option<str>, session: str, id: u64, preview_id: str, approval: McpInstallApproval) -> Result<str, McpFailure> needs { std.sys.Net, std.sys.Dns, http.Client } {
+    let args: std.json.ObjectBuilder = std.json.object()
+    args.push("previewId", jstr(preview_id))
+    let params: std.json.ObjectBuilder = std.json.object()
+    params.push("name", jstr(mcp_tool_name("install_template")))
+    params.push("arguments", args.finish())
+    let body: std.json.ObjectBuilder = std.json.object()
+    body.push("jsonrpc", jstr("2.0"))
+    body.push("id", std.json.Value.from_u64(id))
+    body.push("method", jstr("tools/call"))
+    body.push("params", params.finish())
+    let req = http.ClientRequest.post(endpoint).with_json_body(body.finish().encode())
+    let req = match mcp_header(move req, "Content-Type", "application/json") {
+        .Some(value) => value,
+        .None => return .Err(.Transport),
+    }
+    let req = match mcp_header(move req, "Accept", "application/json, text/event-stream") {
+        .Some(value) => value,
+        .None => return .Err(.Transport),
+    }
+    let req = match mcp_header(move req, "Mcp-Session-Id", session) {
+        .Some(value) => value,
+        .None => return .Err(.Transport),
+    }
+    let req = if token.is_empty() { req } else {
+        match mcp_bearer(move req, token.clone()) {
+            .Some(value) => value,
+            .None => return .Err(.Transport),
+        }
+    }
+    let host = match host_header {
+        .Some(value) => value.clone(),
+        .None => match mcp_endpoint_host(endpoint) {
+            .Some(value) => value,
+            .None => return .Err(.Transport),
+        },
+    }
+    let req = match mcp_header(move req, "Host", host) {
+        .Some(value) => value,
+        .None => return .Err(.Transport),
+    }
+    let fd = match raw_http_open_stream(req) {
+        .Some(value) => value,
+        .None => return .Err(.Transport),
+    }
+    let outcome = mcp_read_install_stream(fd, endpoint, token, host_header, session, approval)
+    try { std.sys.Net.close(fd)? } catch { std.sys.IoError { .. } => () }
+    outcome
+}
+
 // Calls one Wincontainer MCP tool, lazily initializing and reusing the session for that device.
 priv fn mcp_call(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, tool: str, args: std.json.Value) -> Result<std.json.Value, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let endpoint = match device.mcp_endpoint {
@@ -221,6 +516,54 @@ priv fn mcp_call(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, de
                 let result = mcp_tools_call(endpoint, token, host_header, st.session, call_id, tool, args)
                 map.insert(device_id, st)
                 result
+            },
+        }
+    })
+}
+
+priv fn mcp_stream_install(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, preview_id: str, approval: McpInstallApproval) -> Result<std.json.Value, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let endpoint = match device.mcp_endpoint {
+        .Some(value) => value.clone(),
+        .None => return .Err(.Transport),
+    }
+    let token = device.token.clone()
+    let device_id = device.id.clone()
+    let host_header = device.host_header
+    std.sync.Shared.with_mutex<Map<str, McpState>, Result<std.json.Value, McpFailure>>(states, |mut map: Map<str, McpState>| -> Result<std.json.Value, McpFailure> {
+        let st = match map.remove(device_id.clone()) {
+            .Some(existing) => existing,
+            .None => McpState { session: "", next_id: 0 },
+        }
+        let init_failure: Option<McpFailure> = if st.session.is_empty() {
+            match mcp_initialize(endpoint.clone(), token.clone(), host_header.clone()) {
+                .Ok(resp) => {
+                    if resp.session.is_empty() {
+                        .Some(.Protocol { message: "Wincontainer MCP did not establish a session" })
+                    } else {
+                        st.session = resp.session
+                        st.next_id = 1
+                        .None
+                    }
+                },
+                .Err(failure) => .Some(failure),
+            }
+        } else {
+            .None
+        }
+        match init_failure {
+            .Some(failure) => {
+                map.insert(device_id, st)
+                .Err(failure)
+            },
+            .None => {
+                st.next_id += 1
+                let call_id = st.next_id
+                let outcome = mcp_stream_install_request(endpoint, token, host_header, st.session.clone(), call_id, preview_id, approval)
+                map.insert(device_id, st)
+                match outcome {
+                    .Ok(text) => .Ok(decode_tool_text(text)),
+                    .Err(failure) => .Err(failure),
+                }
             },
         }
     })
@@ -920,9 +1263,11 @@ priv fn template_install_ports(service: std.json.Value) -> std.json.Value {
             for i in 0..items.len() {
                 let port = items.get(i)
                 let ob: std.json.ObjectBuilder = std.json.object()
-                let container = field_value(port, "container")
+                let raw_container = field_value(port, "container")
+                let container = if raw_container.is_null() { field_value(port, "containerPort") } else { raw_container }
                 if !container.is_null() { ob.push("container", container) }
-                let host = field_value(port, "host")
+                let raw_host = field_value(port, "host")
+                let host = if raw_host.is_null() { field_value(port, "hostPort") } else { raw_host }
                 if !host.is_null() { ob.push("host", host) }
                 let protocol = field_str(port, "protocol")
                 ob.push("protocol", jstr(if protocol.is_empty() { "tcp" } else { protocol }))
@@ -1125,6 +1470,369 @@ pub fn handle_live_template_detail(states: std.sync.Shared<std.sync.Mutex<Map<st
         return with_cors(json_error_code(502, "template-response-invalid", "Wincontainer returned an invalid template detail"))
     }
     with_cors(http.Response.json(200, template_detail_object(tpl)))
+}
+
+priv struct TemplateEnvelopeParts {
+    priv success: bool,
+    priv result: std.json.Value,
+    priv failure: std.json.Value,
+    priv guidance: str,
+}
+
+priv fn template_envelope_parts(root: std.json.Value) -> Result<TemplateEnvelopeParts, TemplateEnvelopeError> {
+    if root is .Object {
+        let success_value = field_value(root, "success")
+        let result_value = field_value(root, "result")
+        let failure_value = field_value(root, "failure")
+        let has_success = success_value is .Bool
+        let has_result_text = result_value is .Str
+        let has_failure = !failure_value.is_null()
+        if has_success || has_result_text || has_failure {
+            let success = match success_value {
+                .Bool { value } => value,
+                _ => true,
+            }
+            let guidance = field_str(root, "guidance")
+            let result: std.json.Value = match result_value {
+                .Str { value } => {
+                    if value.trim().is_empty() {
+                        .Null
+                    } else {
+                        match template_parse_json(value) {
+                            .Some(parsed) => parsed,
+                            .None => if success {
+                                return .Err(.Invalid { message: "Wincontainer returned an unreadable template result" })
+                            } else {
+                                .Null
+                            },
+                        }
+                    }
+                },
+                _ => result_value,
+            }
+            return .Ok(TemplateEnvelopeParts { success, result, failure: failure_value, guidance })
+        }
+    }
+    .Ok(TemplateEnvelopeParts { success: true, result: root.clone(), failure: .Null, guidance: "" })
+}
+
+priv fn template_warnings_list(raw: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match raw {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Object { .. } => {
+                        let warning = items.get(i)
+                        let ob: std.json.ObjectBuilder = std.json.object()
+                        ob.push("code", jstr(field_str(warning, "code")))
+                        ob.push("message", jstr(field_str(warning, "message")))
+                        out.push(ob.finish())
+                    },
+                    .Str { value } => {
+                        let ob: std.json.ObjectBuilder = std.json.object()
+                        ob.push("code", jstr(""))
+                        ob.push("message", jstr(value))
+                        out.push(ob.finish())
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn template_preview_parameters(raw: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match raw {
+        .List { items } => {
+            for i in 0..items.len() {
+                let param = items.get(i)
+                let ob: std.json.ObjectBuilder = std.json.object()
+                ob.push("name", jstr(field_str(param, "name")))
+                ob.push("label", jstr(field_str(param, "label")))
+                ob.push("type", jstr(field_str(param, "type")))
+                ob.push("target", jstr(field_str(param, "target")))
+                ob.push("value", field_value(param, "value"))
+                out.push(ob.finish())
+            }
+        },
+        _ => (),
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn template_preview_secrets(raw: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match raw {
+        .List { items } => {
+            for i in 0..items.len() {
+                let secret = items.get(i)
+                let ob: std.json.ObjectBuilder = std.json.object()
+                ob.push("name", jstr(field_str(secret, "name")))
+                ob.push("label", jstr(field_str(secret, "label")))
+                out.push(ob.finish())
+            }
+        },
+        _ => (),
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn template_preview_object(raw: std.json.Value) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("previewId", jstr(field_str(raw, "previewId")))
+    ob.push("templateId", jstr(field_str(raw, "templateId")))
+    for key in ["createdAt", "expiresAt", "schemaVersion"] {
+        let extra = field_value(raw, key)
+        if !extra.is_null() { ob.push(key, extra) }
+    }
+    let catalog_raw = field_value(raw, "catalog")
+    let catalog_ob: std.json.ObjectBuilder = std.json.object()
+    let identity = field_value(catalog_raw, "identity")
+    catalog_ob.push("identity", if identity.is_null() { jstr("") } else { identity })
+    let revision = field_value(catalog_raw, "revision")
+    catalog_ob.push("revision", if revision.is_null() { jstr("") } else { revision })
+    ob.push("catalog", catalog_ob.finish())
+    ob.push("image", jstr(field_str(raw, "image")))
+    let image_digest = field_value(raw, "imageDigest")
+    ob.push("imageDigest", if image_digest.is_null() { jstr("") } else { image_digest })
+    let service = field_value(raw, "service")
+    let svc_ob: std.json.ObjectBuilder = std.json.object()
+    let svc_name = field_str(service, "name")
+    let container_name = field_str(service, "containerName")
+    svc_ob.push("name", jstr(svc_name))
+    svc_ob.push("containerName", jstr(if container_name.is_empty() { svc_name } else { container_name }))
+    svc_ob.push("ports", template_install_ports(service))
+    svc_ob.push("volumes", template_install_volumes(service))
+    let network = field_value(service, "network")
+    if !network.is_null() { svc_ob.push("network", network) }
+    ob.push("service", svc_ob.finish())
+    ob.push("parameters", template_preview_parameters(field_value(raw, "parameters")))
+    ob.push("secrets", template_preview_secrets(field_value(raw, "secrets")))
+    ob.push("readiness", template_readiness_object(field_value(raw, "readiness")))
+    ob.push("warnings", template_warnings_list(field_value(raw, "warnings")))
+    ob.finish()
+}
+
+priv fn template_failure_object(raw: std.json.Value) -> std.json.Value {
+    if !(raw is .Object) { return empty_object() }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    for key in ["reason", "message", "detail", "previewId", "templateId", "containerName", "lastCompletedStep"] {
+        let text = field_str(raw, key)
+        if !text.is_empty() { ob.push(key, jstr(text)) }
+    }
+    for key in ["conflicts", "missingSecrets", "parameterFailures", "createdResources", "state", "logs", "readiness"] {
+        let value = field_value(raw, key)
+        if !value.is_null() { ob.push(key, value) }
+    }
+    let warnings = field_value(raw, "warnings")
+    if !warnings.is_null() { ob.push("warnings", template_warnings_list(warnings)) }
+    ob.finish()
+}
+
+priv fn template_failure_status(reason: str) -> u16 {
+    if reason == "template_not_found" {
+        404
+    } else if reason == "install_conflict" || reason == "preview_expired" || reason == "catalog_revision_changed" || reason == "repreview_required" {
+        409
+    } else if reason == "runtime_unavailable" {
+        503
+    } else if reason == "human_approval_denied" || reason == "elicitation_unsupported" {
+        403
+    } else if reason == "invalid_preview" || reason == "invalid_parameters" || reason == "invalid_ports" || reason == "missing_secret" || reason == "not_installable" || reason == "invalid_request" {
+        400
+    } else {
+        502
+    }
+}
+
+priv fn template_failure_response(stage: str, reason: str, message: str, guidance: str, failure: std.json.Value) -> http.Response {
+    let status = template_failure_status(reason)
+    let code = if stage == "preview" { "template-preview-failed" } else { "template-install-failed" }
+    let detail: str = if !message.is_empty() {
+        message.clone()
+    } else if !guidance.is_empty() {
+        guidance.clone()
+    } else if !reason.is_empty() {
+        reason.clone()
+    } else {
+        "Wincontainer template operation failed"
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    if stage == "install" {
+        ob.push("installed", jbool(false))
+    } else {
+        ob.push("previewed", jbool(false))
+    }
+    ob.push("error", jstr(detail.clone()))
+    ob.push("code", jstr(code))
+    ob.push("reason", jstr(reason))
+    ob.push("message", jstr(detail))
+    ob.push("guidance", jstr(guidance))
+    if failure is .Object { ob.push("failure", template_failure_object(failure)) }
+    with_cors(http.Response.json(status, ob.finish()))
+}
+
+priv fn template_install_result_object(raw: std.json.Value, guidance: str) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("installed", jbool(true))
+    for key in ["templateId", "containerName", "image", "imageDigest", "lastCompletedStep"] {
+        ob.push(key, jstr(field_str(raw, key)))
+    }
+    let recorded = match field_value(raw, "provenanceRecorded") {
+        .Bool { value } => value,
+        _ => false,
+    }
+    ob.push("provenanceRecorded", jbool(recorded))
+    for key in ["state", "logs", "provenance"] {
+        let value = field_value(raw, key)
+        if !value.is_null() { ob.push(key, value) }
+    }
+    let readiness = field_value(raw, "readiness")
+    if !readiness.is_null() { ob.push("readiness", readiness) }
+    ob.push("warnings", template_warnings_list(field_value(raw, "warnings")))
+    ob.push("guidance", jstr(guidance))
+    ob.finish()
+}
+
+pub fn handle_live_template_preview(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, body: std.json.Value) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    if device.mcp_endpoint is .None { return upstream_unavailable(device) }
+    if !(body is .Object) {
+        return with_cors(json_error_code(400, "invalid-request", "A JSON object with a templateId is required"))
+    }
+    let template_id_raw = field_str(body, "templateId")
+    let template_id = template_id_raw.trim().clone()
+    if template_id.is_empty() {
+        return with_cors(json_error_code(400, "invalid-request", "A templateId is required"))
+    }
+    let raw_parameters = field_value(body, "parameters")
+    let parameters: std.json.Value = if raw_parameters.is_null() {
+        empty_object()
+    } else if raw_parameters is .Object {
+        raw_parameters
+    } else {
+        return with_cors(json_error_code(400, "invalid-request", "Template parameters must be a JSON object of string values"))
+    }
+    match parameters {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                match values[i] {
+                    .Str { .. } => (),
+                    _ => return with_cors(json_error_code(400, "invalid-request", "Template parameters must be string values")),
+                }
+                i = i + 1
+            }
+        },
+        _ => (),
+    }
+    let args: std.json.ObjectBuilder = std.json.object()
+    args.push("templateId", jstr(template_id))
+    args.push("parameters", parameters)
+    let call = mcp_call_or_response(states, device, "wincontainer_preview_template_install", args.finish())
+    if call.response is .Some(response) { return response }
+    let parts = match template_envelope_parts(call.value) {
+        .Ok(found) => found,
+        .Err(error) => return template_envelope_error_response(error),
+    }
+    if !parts.success || !parts.failure.is_null() {
+        let failure = parts.failure
+        let reason = template_failure_reason(failure)
+        let message = field_str(failure, "message")
+        return template_failure_response("preview", reason, message, parts.guidance, failure)
+    }
+    let raw = match parts.result {
+        .Object { .. } => {
+            let nested = field_value(parts.result, "preview")
+            if nested is .Object && !field_str(nested, "previewId").is_empty() { nested } else { parts.result }
+        },
+        _ => parts.result,
+    }
+    if !(raw is .Object) || field_str(raw, "previewId").is_empty() {
+        return with_cors(json_error_code(502, "template-response-invalid", "Wincontainer returned an invalid template preview"))
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("previewed", jbool(true))
+    let preview = template_preview_object(raw)
+    match preview {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                ob.push(keys[i].clone(), values[i].clone())
+                i = i + 1
+            }
+        },
+        _ => (),
+    }
+    with_cors(http.Response.json(200, ob.finish()))
+}
+
+pub fn handle_live_template_install(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, body: std.json.Value) -> http.Response needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    if device.mcp_endpoint is .None { return upstream_unavailable(device) }
+    if !(body is .Object) {
+        return with_cors(json_error_code(400, "invalid-request", "A JSON object with a previewId and allow flag is required"))
+    }
+    let preview_id_raw = field_str(body, "previewId")
+    let preview_id = preview_id_raw.trim().clone()
+    if preview_id.is_empty() {
+        return with_cors(json_error_code(400, "invalid-request", "A previewId is required"))
+    }
+    let allow = match field_value(body, "allow") {
+        .Bool { value } => value,
+        _ => return with_cors(json_error_code(400, "invalid-request", "allow must be true or false")),
+    }
+    let raw_secrets = field_value(body, "secrets")
+    let secrets: std.json.Value = if raw_secrets.is_null() {
+        empty_object()
+    } else if raw_secrets is .Object {
+        raw_secrets
+    } else {
+        return with_cors(json_error_code(400, "invalid-request", "Secrets must be a JSON object of string values"))
+    }
+    match secrets {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                match values[i] {
+                    .Str { .. } => (),
+                    _ => return with_cors(json_error_code(400, "invalid-request", "Secret values must be strings")),
+                }
+                i = i + 1
+            }
+        },
+        _ => (),
+    }
+    if !allow {
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("installed", jbool(false))
+        ob.push("cancelled", jbool(true))
+        ob.push("reason", jstr("human_approval_denied"))
+        ob.push("message", jstr("Installation was cancelled. Nothing was installed."))
+        ob.push("guidance", jstr("The preview was not used. You can approve it before it expires."))
+        return with_cors(http.Response.json(200, ob.finish()))
+    }
+    let approval = McpInstallApproval { allow: true, secrets: secrets }
+    let call = match mcp_stream_install(states, device.clone(), preview_id, approval) {
+        .Ok(value) => value,
+        .Err(failure) => return mcp_failure_response(device, failure),
+    }
+    let parts = match template_envelope_parts(call) {
+        .Ok(found) => found,
+        .Err(error) => return template_envelope_error_response(error),
+    }
+    if !parts.success || !parts.failure.is_null() {
+        let failure = parts.failure
+        let reason = template_failure_reason(failure)
+        let message = field_str(failure, "message")
+        return template_failure_response("install", reason, message, parts.guidance, failure)
+    }
+    if !(parts.result is .Object) {
+        return with_cors(json_error_code(502, "template-response-invalid", "Wincontainer returned an invalid template install result"))
+    }
+    with_cors(http.Response.json(200, template_install_result_object(parts.result, parts.guidance)))
 }
 
 priv fn rest_probe_value(response: Option<RestResponse>) -> std.json.Value {

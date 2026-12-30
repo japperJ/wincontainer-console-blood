@@ -316,6 +316,8 @@ Probe/test states (`test.state` and the `test` object in pairing/edit responses)
 | `wincontainer-not-running` | The Companion is reachable and authenticated, but Wincontainer is unavailable/stopped (`5xx` or unhealthy `/api/health`). |
 | `incompatible-companion` | Companion health failed, protocol version is not `1`, or the endpoint returned an unexpected `4xx`. |
 | `console-gateway-unavailable` | Returned by the Console backend (HTTP `503`) when the Console cannot reach the Gateway for device management or Remote Device data-plane calls; Local Device operations remain direct. |
+| `console-gateway-timeout` | Returned by the Console backend (HTTP `504`) when a Remote Device Compose stack review, apply, or import request through the Gateway exceeds the Console request timeout (30 minutes). |
+| `wincontainer-timeout` | Returned by the Console backend (HTTP `504`) when a Local Device Compose stack review, apply, or import request exceeds the Console request timeout (30 minutes). |
 
 Version and `containerCount` fields are omitted for every non-`ready` probe state; a component reporting `unknown`, `unavailable`, or `not available` is treated as not reported.
 

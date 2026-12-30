@@ -151,30 +151,46 @@
     }
   }
 
+  let templateImportSwitching=false;
+
+  async function importStackProject(name,yaml,options={}){
+    const status=stackEl('stack-import-status');
+    if(!yaml){
+      const error=new Error('Paste a Compose YAML file first.');
+      if(status)status.textContent=error.message;
+      throw error;
+    }
+    if(status)status.textContent=options.importingStatus||'Importing and reviewing…';
+    const result=await api('/api/stacks/import',{method:'POST',body:JSON.stringify({name,yaml})});
+    const project=result.project||{};
+    const imported=project.projectName||name||'Compose Project';
+    if(status)status.textContent=options.successStatus?options.successStatus(imported,project):`Imported ${imported}.`;
+    const yamlBox=stackEl('stack-import-yaml');if(yamlBox)yamlBox.value='';
+    const nameBox=stackEl('stack-import-name');if(nameBox)nameBox.value='';
+    toast(`Imported ${imported}`,'success');
+    addActivity(`Imported Compose Project ${project.projectName||name||''}`);
+    await loadStacks();
+    let review=null;
+    if(project.projectName){
+      const importedProject=project.projectName;
+      stackState.outcome=null;
+      stackState.review={name:importedProject,operation:'Up',profiles:[],review:null};
+      review=await api('/api/stacks/review',{method:'POST',nonBlockingSwitch:true,body:JSON.stringify({name:importedProject,operation:'Up',profiles:[]})});
+      stackState.review={name:importedProject,operation:'Up',profiles:[],review};
+    }
+    renderStackReview();
+    const resultName=project.projectName||imported;
+    return {name:resultName,projectName:resultName,operation:'Up',profiles:[],review,project,result};
+  }
+
   async function importStackYaml(){
     if(fixtureBlocked())return;
     const name=(stackEl('stack-import-name')?.value||'').trim();
     const yaml=(stackEl('stack-import-yaml')?.value||'').trim();
     const status=stackEl('stack-import-status');
     if(!yaml){if(status)status.textContent='Paste a Compose YAML file first.';return}
-    if(status)status.textContent='Importing and reviewing…';
     try{
-      const result=await api('/api/stacks/import',{method:'POST',body:JSON.stringify({name,yaml})});
-      const project=result.project||{};
-      if(status)status.textContent=`Imported ${project.projectName||name||'Compose Project'}.`;
-      const yamlBox=stackEl('stack-import-yaml');if(yamlBox)yamlBox.value='';
-      const nameBox=stackEl('stack-import-name');if(nameBox)nameBox.value='';
-      toast(`Imported ${project.projectName||name||'Compose Project'}`,'success');
-      addActivity(`Imported Compose Project ${project.projectName||name||''}`);
-      await loadStacks();
-      if(project.projectName){
-        const imported=project.projectName;
-        stackState.outcome=null;
-        stackState.review={name:imported,operation:'Up',profiles:[],review:null};
-        const review=await api('/api/stacks/review',{method:'POST',nonBlockingSwitch:true,body:JSON.stringify({name:imported,operation:'Up',profiles:[]})});
-        stackState.review={name:imported,operation:'Up',profiles:[],review};
-        renderStackReview();
-      }
+      await importStackProject(name,yaml);
     }catch(error){
       if(status)status.textContent=error.message;
       toast(error.message,'error');
@@ -182,7 +198,76 @@
     }
   }
 
+  function stackProjectName(project){return String((project&&(project.projectName||project.name))||'').trim()}
+
+  window.importTemplateAsStack=async function(options){
+    const opts=(options&&typeof options==='object')?options:{};
+    const templateId=String(opts.templateId||'').trim();
+    const yaml=typeof opts.yaml==='string'?opts.yaml:'';
+    const status=stackEl('stack-import-status');
+    const fail=error=>{
+      const message=(error&&error.message)?error.message:(String(error||'')||'Compose import failed');
+      if(status)status.textContent=message;
+      toast(message,'error');
+      addActivity('Compose import failed','error');
+      return (error instanceof Error)?error:new Error(message);
+    };
+    if(fixtureBlocked())throw new Error(typeof fixtureReadOnlyMessage==='function'?fixtureReadOnlyMessage():'Fixture Mode is read-only');
+    if(!yaml.trim())throw fail(new Error('This template has no Compose YAML in the pinned catalog.'));
+    templateImportSwitching=true;
+    try{
+      if(typeof window.showView==='function')window.showView('stacks');
+      else{
+        document.querySelectorAll('.view').forEach(view=>view.classList.toggle('active',view.id==='view-stacks'));
+        document.querySelectorAll('.nav-item').forEach(nav=>nav.classList.toggle('active',nav.dataset.view==='stacks'));
+        renderStacks();
+        renderStackReview();
+      }
+    }finally{templateImportSwitching=false}
+    try{
+      await loadStacks();
+      if(stackState.error)throw new Error(`Could not load existing Stacks to check name collisions: ${stackState.error}`);
+      const existing=new Set();
+      stackState.items.forEach(project=>{const projectName=stackProjectName(project).toLowerCase();if(projectName)existing.add(projectName)});
+      const base=String(opts.suggestedName||'').trim()||templateId||'stack';
+      let chosen=base;
+      let renamed=false;
+      if(existing.has(base.toLowerCase())){
+        const suffixLimit=100;
+        let unique=null;
+        for(let index=2;index<=suffixLimit+1;index+=1){
+          const candidate=`${base}-${index}`;
+          if(!existing.has(candidate.toLowerCase())){unique=candidate;break}
+        }
+        if(!unique)throw new Error(`No unique Stack name is available for "${base}".`);
+        chosen=unique;
+        renamed=true;
+      }
+      const nameBox=stackEl('stack-import-name');
+      const yamlBox=stackEl('stack-import-yaml');
+      if(!nameBox||!yamlBox)throw new Error('Stacks view is unavailable.');
+      nameBox.value=chosen;
+      yamlBox.value=yaml;
+      const displayName=String(opts.displayName||'').trim()||templateId||chosen;
+      const editNote='Relative file/env references in the YAML may need editing before Apply.';
+      const importingStatus=renamed
+        ?`Existing project "${base}" kept; importing as "${chosen}". ${editNote}`
+        :`Found Compose definition for ${displayName}; importing as "${chosen}". ${editNote}`;
+      if(status)status.textContent=importingStatus;
+      const imported=await importStackProject(chosen,yaml,{
+        importingStatus,
+        successStatus:importedName=>renamed
+          ?`Imported ${importedName}. Existing project "${base}" kept. ${editNote}`
+          :`Imported ${importedName}. ${editNote}`
+      });
+      return {...imported,chosenName:chosen,renamed};
+    }catch(error){
+      throw fail(error);
+    }
+  };
+
   function showStacks(){
+    if(templateImportSwitching){renderStacks();renderStackReview();return}
     if(!stackState.items.length&&!stackState.loading)loadStacks();
     else renderStacks();
     renderStackReview();

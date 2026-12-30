@@ -117,6 +117,102 @@ test "unavailable gateway errors are structured 503 responses" {
     assert (parsed.get("code") ?? .Null).as_str() == .Some("console-gateway-unavailable")
 }
 
+test "timeout gateway errors are structured 504 responses" {
+    let res = gateway_timeout()
+    assert res.status == 504
+    assert res.content_type == "application/json"
+    let body = match res.body {
+        http.Body.Text(text) => text,
+        _ => "",
+    }
+    let parsed = std.json.Value.parse(body) ?? .Null
+    assert (parsed.get("code") ?? .Null).as_str() == .Some("console-gateway-timeout")
+    assert (parsed.get("error") ?? .Null).as_str() == .Some("The Console Gateway request timed out")
+}
+
+test "timeout Wincontainer errors are structured 504 responses" {
+    let res = wincontainer_timeout()
+    assert res.status == 504
+    assert res.content_type == "application/json"
+    let body = match res.body {
+        http.Body.Text(text) => text,
+        _ => "",
+    }
+    let parsed = std.json.Value.parse(body) ?? .Null
+    assert (parsed.get("code") ?? .Null).as_str() == .Some("wincontainer-timeout")
+    assert (parsed.get("error") ?? .Null).as_str() == .Some("Wincontainer request timed out")
+}
+
+test "upstream timeouts pick the device-specific 504 code" {
+    let local = DeviceContext {
+        id: "local",
+        display_name: "This PC",
+        is_local: true,
+        rest_base_url: "http://127.0.0.1:5123",
+        mcp_endpoint: .None,
+        token: "",
+        host_header: .None,
+    }
+    let local_res = upstream_timeout(local)
+    assert local_res.status == 504
+    let local_body = match local_res.body {
+        http.Body.Text(text) => text,
+        _ => "",
+    }
+    let local_parsed = std.json.Value.parse(local_body) ?? .Null
+    assert (local_parsed.get("code") ?? .Null).as_str() == .Some("wincontainer-timeout")
+    let remote = DeviceContext {
+        id: "IT1_MEGA",
+        display_name: "IT1_MEGA",
+        is_local: false,
+        rest_base_url: "http://192.0.2.10:5123",
+        mcp_endpoint: .None,
+        token: "",
+        host_header: .None,
+    }
+    let remote_res = upstream_timeout(remote)
+    assert remote_res.status == 504
+    let remote_body = match remote_res.body {
+        http.Body.Text(text) => text,
+        _ => "",
+    }
+    let remote_parsed = std.json.Value.parse(remote_body) ?? .Null
+    assert (remote_parsed.get("code") ?? .Null).as_str() == .Some("console-gateway-timeout")
+}
+
+test "client timeouts map to timeout attempts" {
+    let timeout_err = http.ClientError.Request {
+        method: http.Method.Post,
+        url: "http://127.0.0.1:5123/api/compose/projects/demo/up",
+        kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Header },
+    }
+    match rest_attempt_from_error(timeout_err) {
+        RestAttempt.Timeout => (),
+        _ => assert false,
+    }
+    let connect_err = http.ClientError.Request {
+        method: http.Method.Post,
+        url: "http://127.0.0.1:5123/api/compose/projects/demo/up",
+        kind: http.RequestError.Connect { detail: "connection refused" },
+    }
+    match rest_attempt_from_error(connect_err) {
+        RestAttempt.Unavailable => (),
+        _ => assert false,
+    }
+    let response_err = http.ClientError.Response {
+        method: http.Method.Post,
+        url: "http://127.0.0.1:5123/api/compose/projects/demo/up",
+        status: 502,
+        headers: http.ClientHeaders.new(),
+        body: Vec.new(),
+        kind: http.ResponseError.Status,
+    }
+    match rest_attempt_from_error(response_err) {
+        RestAttempt.Unavailable => (),
+        _ => assert false,
+    }
+}
+
 test "snapshot prefers MCP Wincontainer version and falls back to REST health" {
     let mcp_with_version = std.json.Value.parse(r#"{"ok":true,"appVersion":"MCP App","wslcVersion":"wslc 3.0.5.0"}"#) ?? .Null
     let rest = std.json.Value.parse(r#"{"ok":true,"appVersion":"WinContainers WSLC"}"#) ?? .Null
@@ -147,4 +243,44 @@ test "upstream structured responses preserve gateway error codes" {
     }
     let plain_parsed = std.json.Value.parse(plain_body) ?? .Null
     assert (plain_parsed.get("error") ?? .Null).as_str() == .Some("Gateway is down")
+}
+
+test "template catalog slugs match console template ids" {
+    assert template_catalog_slugify("MySQL") == "mysql"
+    assert template_catalog_slugify("Apache HTTP Server") == "apache-http-server"
+    assert template_catalog_slugify("Caddy") == "caddy"
+    assert template_catalog_slugify("PostgreSQL") == "postgresql"
+    assert template_catalog_slugify("  --Foo__Bar!!Baz--  ") == "foo-bar-baz"
+    assert template_catalog_slugify("!!!") == ""
+    assert template_catalog_slugify("") == ""
+}
+
+test "template catalog line endings normalize to LF before hashing" {
+    let normalized = template_catalog_normalize("services:\r\n  web:\r\n    image: nginx\r\n")
+    assert normalized == "services:\n  web:\n    image: nginx\n"
+    assert template_catalog_normalize("a\rb\r\nc") == "a\nb\nc"
+    assert template_catalog_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "template catalog extracts compose definitions by slug" {
+    let catalog = "- name: MySQL\n  compose: |\n    services:\n      mysql:\n        image: mysql:8\n- name: Empty Compose\n- name: Blank Compose\n  compose: \"\"\n"
+    match lookup_template_compose(catalog, "mysql") {
+        .Found { name, compose } => {
+            assert name == "MySQL"
+            assert compose.trim() == "services:\n  mysql:\n    image: mysql:8"
+        },
+        _ => assert false,
+    }
+    match lookup_template_compose(catalog, "empty-compose") {
+        .NotFound => (),
+        _ => assert false,
+    }
+    match lookup_template_compose(catalog, "blank-compose") {
+        .NotFound => (),
+        _ => assert false,
+    }
+    match lookup_template_compose("not: a sequence", "mysql") {
+        .Invalid => (),
+        _ => assert false,
+    }
 }

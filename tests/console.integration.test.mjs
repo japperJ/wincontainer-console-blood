@@ -1,8 +1,11 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { buildConsole, startConsole, apiRequest, getFreePort, repoRoot } from './support.mjs';
+import { buildConsole, startConsole, apiRequest, getFreePort, repoRoot, templatesFixturePath, templatesCatalogSha256 } from './support.mjs';
 import { startFakeWincontainer } from './fake-wincontainer.mjs';
 import { startFakeGateway } from './fake-gateway.mjs';
 
@@ -34,6 +37,8 @@ test('device-independent routes stay available and device-scoped routes require 
       ['POST', '/api/action'],
       ['GET', '/api/templates'],
       ['GET', '/api/templates/detail?id=demo'],
+      ['POST', '/api/templates/preview'],
+      ['POST', '/api/templates/install'],
       ['GET', '/api/diagnostics'],
       ['GET', '/api/stacks'],
       ['POST', '/api/stacks/review'],
@@ -91,6 +96,7 @@ test('device-independent routes stay available and device-scoped routes require 
     const routes = [
       ['GET', '/api/snapshot'], ['GET', '/api/inspect?id=c-running&type=container'], ['GET', '/api/logs?id=c-running'],
       ['POST', '/api/exec'], ['POST', '/api/action'], ['GET', '/api/templates'], ['GET', '/api/templates/detail?id=demo'],
+      ['POST', '/api/templates/preview'], ['POST', '/api/templates/install'],
       ['GET', '/api/stacks'], ['POST', '/api/stacks/review'], ['POST', '/api/stacks/apply'], ['POST', '/api/stacks/import'],
       ['GET', '/api/containers/list'], ['POST', '/api/containers/c-running/start'], ['POST', '/api/containers/c-running/stop'],
       ['DELETE', '/api/containers/c-running'], ['POST', '/api/containers/c-running/exec'],
@@ -107,6 +113,8 @@ test('device-independent routes stay available and device-scoped routes require 
       'POST /api/stacks/review': { name: 'demo', operation: 'Up' },
       'POST /api/stacks/apply': { name: 'demo', operation: 'up', reviewToken: 'review-token-1' },
       'POST /api/stacks/import': { yaml: 'services:\n  demo:\n    image: nginx:latest\n' },
+      'POST /api/templates/preview': { templateId: 'demo', parameters: {} },
+      'POST /api/templates/install': { previewId: 'stub-preview-1', allow: true, secrets: {} },
       'POST /api/containers/c-running/exec': { command: 'echo hi' },
       'POST /api/containers/c-running/access': { port: 8096 },
       'POST /api/images/pull': { image: 'nginx:latest' },
@@ -752,6 +760,296 @@ test('live template catalog unwraps Wincontainer envelopes and returns normalize
   assert.equal(invalidCatalog.json?.code, 'template-response-invalid');
 });
 
+test('template preview validates input and returns normalized, pinned install metadata', async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'secret-token',
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  const missingDeviceHeader = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', device: null, body: { templateId: 'demo', parameters: {} },
+  });
+  assert.equal(missingDeviceHeader.status, 400, missingDeviceHeader.text);
+  assert.equal(missingDeviceHeader.json?.code, 'device-required');
+
+  for (const body of [{}, { templateId: '  ' }, { templateId: 'demo', parameters: [] }, { templateId: 'demo', parameters: { port: 18081 } }]) {
+    const invalid = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', { method: 'POST', body });
+    assert.equal(invalid.status, 400, `${JSON.stringify(body)}: ${invalid.text}`);
+    assert.equal(invalid.json?.code, 'invalid-request');
+  }
+
+  const preview = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST',
+    body: { templateId: 'demo', parameters: { container_name: 'wc-demo', port: '18081' } },
+  });
+  assert.equal(preview.status, 200, preview.text);
+  assert.equal(preview.json?.previewed, true);
+  assert.equal(preview.json?.previewId, 'stub-preview-1');
+  assert.equal(preview.json?.templateId, 'demo');
+  assert.equal(preview.json?.image, 'nginx:latest');
+  assert.equal(preview.json?.imageDigest, `sha256:${'a'.repeat(64)}`);
+  assert.equal(preview.json?.service?.containerName, 'wc-demo');
+  assert.deepEqual(preview.json?.service?.ports, [{ container: 80, host: 18081, protocol: 'tcp' }]);
+  assert.deepEqual(preview.json?.parameters?.map((row) => [row.name, row.type, row.value]), [['container_name', 'string', 'wc-demo'], ['port', 'port', '18081']]);
+  assert.deepEqual(preview.json?.secrets, []);
+  assert.deepEqual(preview.json?.readiness, { kind: 'http', port: 80, path: '/', expectedStatus: 200 });
+  assert.deepEqual(preview.json?.catalog, { identity: 'wincontainer.first-party', revision: 'fake-revision-1' });
+  assert.equal(typeof preview.json?.expiresAt, 'string');
+  assert.ok(stub.templateState.previews.has('stub-preview-1'));
+  assert.equal(stub.templateState.approvals.length, 0);
+
+  const postgres = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'postgres', parameters: {} },
+  });
+  assert.equal(postgres.status, 200, postgres.text);
+  assert.deepEqual(postgres.json?.secrets, [{ name: 'POSTGRES_PASSWORD', label: 'Postgres password' }]);
+  assert.deepEqual(postgres.json?.service?.ports, [{ container: 5432, host: 15432, protocol: 'tcp' }]);
+  assert.deepEqual(postgres.json?.service?.volumes, [{ name: 'postgres-data', containerPath: '/var/lib/postgresql/data' }]);
+  assert.deepEqual(postgres.json?.readiness, { kind: 'tcp', port: 5432 });
+  assert.equal(postgres.json?.secrets?.[0]?.value, undefined, 'secret values must never appear in a preview');
+
+  const invalidPort = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: { port: '70000' } },
+  });
+  assert.equal(invalidPort.status, 400, invalidPort.text);
+  assert.equal(invalidPort.json?.code, 'template-preview-failed');
+  assert.equal(invalidPort.json?.previewed, false);
+  assert.equal(invalidPort.json?.reason, 'invalid_ports');
+  assert.equal(invalidPort.json?.failure?.parameterFailures?.[0]?.name, 'port');
+
+  const badName = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: { container_name: 'bad name' } },
+  });
+  assert.equal(badName.status, 400, badName.text);
+  assert.equal(badName.json?.reason, 'invalid_parameters');
+  assert.equal(badName.json?.failure?.parameterFailures?.[0]?.name, 'container_name');
+
+  const unknownParam = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: { surprise: 'x' } },
+  });
+  assert.equal(unknownParam.status, 400, unknownParam.text);
+  assert.equal(unknownParam.json?.failure?.parameterFailures?.[0]?.reason, 'unknown_parameter');
+
+  const notInstallable = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'mysql', parameters: {} },
+  });
+  assert.equal(notInstallable.status, 400, notInstallable.text);
+  assert.equal(notInstallable.json?.reason, 'not_installable');
+  assert.match(notInstallable.json?.error ?? '', /no installable definition/i);
+
+  const unknownTemplate = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'missing-template', parameters: {} },
+  });
+  assert.equal(unknownTemplate.status, 404, unknownTemplate.text);
+  assert.equal(unknownTemplate.json?.reason, 'template_not_found');
+});
+
+test('template installation requires approval, streams the MCP elicitation, and consumes previews exactly once', async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'secret-token',
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  for (const body of [{}, { previewId: '', allow: true }, { previewId: 'stub-preview-1', allow: 'yes' }, { previewId: 'stub-preview-1', allow: true, secrets: [] }]) {
+    const invalid = await apiRequest(consoleServer.baseUrl, '/api/templates/install', { method: 'POST', body });
+    assert.equal(invalid.status, 400, `${JSON.stringify(body)}: ${invalid.text}`);
+    assert.equal(invalid.json?.code, 'invalid-request');
+  }
+
+  const denied = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: 'stub-preview-1', allow: false, secrets: {} },
+  });
+  assert.equal(denied.status, 200, denied.text);
+  assert.deepEqual(denied.json, {
+    installed: false,
+    cancelled: true,
+    reason: 'human_approval_denied',
+    message: 'Installation was cancelled. Nothing was installed.',
+    guidance: 'The preview was not used. You can approve it before it expires.',
+  });
+  assert.equal(stub.templateState.approvals.length, 0, 'denial must not start an upstream install or elicitation');
+
+  const preview = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: { container_name: 'wc-install', port: '18082' } },
+  });
+  assert.equal(preview.status, 200, preview.text);
+  const previewId = preview.json?.previewId;
+
+  const missingSecrets = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'postgres', parameters: {} },
+  });
+  assert.equal(missingSecrets.status, 200, missingSecrets.text);
+  const missingSecretInstall = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: missingSecrets.json?.previewId, allow: true, secrets: {} },
+  });
+  assert.equal(missingSecretInstall.status, 400, missingSecretInstall.text);
+  assert.equal(missingSecretInstall.json?.installed, false);
+  assert.equal(missingSecretInstall.json?.code, 'template-install-failed');
+  assert.equal(missingSecretInstall.json?.reason, 'missing_secret');
+  assert.deepEqual(missingSecretInstall.json?.failure?.missingSecrets, ['POSTGRES_PASSWORD']);
+  assert.equal(missingSecretInstall.json?.failure?.lastCompletedStep, 'approval_received');
+  const postgresApproval = stub.templateState.approvals.at(-1);
+  assert.equal(postgresApproval?.result?.action, 'accept');
+  assert.equal(postgresApproval?.result?.content?.Allow, 'allow');
+
+  const forbiddenSecrets = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'postgres', parameters: {} },
+  });
+  assert.equal(forbiddenSecrets.status, 200, forbiddenSecrets.text);
+  const postgresInstall = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: forbiddenSecrets.json?.previewId, allow: true, secrets: { POSTGRES_PASSWORD: 'correct horse battery staple' } },
+  });
+  assert.equal(postgresInstall.status, 200, postgresInstall.text);
+  assert.equal(postgresInstall.json?.installed, true);
+  assert.equal(postgresInstall.json?.templateId, 'postgres');
+  assert.equal(postgresInstall.json?.containerName, 'postgres-db');
+  assert.equal(postgresInstall.json?.lastCompletedStep, 'readiness_checked');
+  assert.equal(postgresInstall.json?.readiness?.kind, 'tcp');
+  assert.equal(postgresInstall.json?.readiness?.outcome, 'passed');
+  assert.equal(postgresInstall.json?.readiness?.ready, true);
+  assert.equal(postgresInstall.json?.provenanceRecorded, true);
+  assert.equal(postgresInstall.json?.provenance?.templateId, 'postgres');
+  assert.equal(postgresInstall.json?.state?.[0]?.Name, '/postgres-db');
+  assert.equal(postgresInstall.json?.state?.[0]?.State?.Status, 'running');
+  assert.match(JSON.stringify(postgresInstall.json?.logs), /Readiness check passed/);
+  assert.doesNotMatch(postgresInstall.text, /correct horse battery staple/, 'secret values must never be echoed back');
+  const upstreamApproval = stub.templateState.approvals.at(-1);
+  assert.equal(upstreamApproval?.result?.content?.POSTGRES_PASSWORD, 'correct horse battery staple');
+  assert.ok(stub.volumes.some((volume) => volume.Name === 'postgres-data'));
+  assert.ok(stub.containers.some((container) => container.Names === 'postgres-db'));
+
+  const installed = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId, allow: true, secrets: {} },
+  });
+  assert.equal(installed.status, 200, installed.text);
+  assert.equal(installed.json?.installed, true);
+  assert.equal(installed.json?.templateId, 'demo');
+  assert.equal(installed.json?.containerName, 'wc-install');
+  assert.equal(installed.json?.image, 'nginx:latest');
+  assert.equal(installed.json?.imageDigest, `sha256:${'a'.repeat(64)}`);
+  assert.deepEqual(installed.json?.readiness, {
+    kind: 'http', port: 80, path: '/', expectedStatus: 200, outcome: 'passed', ready: true, observedStatus: 200,
+  });
+  assert.equal(installed.json?.state?.[0]?.State?.Status, 'running');
+  assert.equal(stub.templateState.approvals.length, 3);
+  const demoApproval = stub.templateState.approvals.at(-1);
+  assert.equal(demoApproval?.previewId, previewId);
+  assert.equal(demoApproval?.result?.action, 'accept');
+  assert.deepEqual(demoApproval?.result?.content, { Allow: 'allow' });
+  assert.ok(stub.containers.some((container) => container.Names === 'wc-install'));
+
+  const replay = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId, allow: true, secrets: {} },
+  });
+  assert.equal(replay.status, 400, replay.text);
+  assert.equal(replay.json?.installed, false);
+  assert.equal(replay.json?.reason, 'invalid_preview');
+  assert.match(replay.json?.error ?? '', /already used|unknown/i);
+  assert.equal(stub.templateState.approvals.length, 3, 'a consumed preview must not reach a second elicitation');
+});
+
+test('template installation surfaces conflicts, injected failures, and expired previews as structured failures', async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'secret-token',
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  const conflicting = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: { container_name: 'api-web' } },
+  });
+  assert.equal(conflicting.status, 200, conflicting.text);
+  const conflictInstall = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: conflicting.json?.previewId, allow: true, secrets: {} },
+  });
+  assert.equal(conflictInstall.status, 409, conflictInstall.text);
+  assert.equal(conflictInstall.json?.installed, false);
+  assert.equal(conflictInstall.json?.code, 'template-install-failed');
+  assert.equal(conflictInstall.json?.reason, 'install_conflict');
+  assert.match(conflictInstall.json?.error ?? '', /api-web/);
+  assert.deepEqual(conflictInstall.json?.failure?.conflicts, [
+    { kind: 'container', name: 'api-web', message: 'A container with this name already exists.' },
+  ]);
+  assert.equal(conflictInstall.json?.failure?.lastCompletedStep, 'conflict_check');
+  assert.deepEqual(conflictInstall.json?.failure?.createdResources, []);
+  assert.equal(conflictInstall.json?.failure?.containerName, 'api-web');
+
+  const conflictReplay = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: conflicting.json?.previewId, allow: true, secrets: {} },
+  });
+  assert.equal(conflictReplay.status, 400, conflictReplay.text);
+  assert.equal(conflictReplay.json?.reason, 'invalid_preview', 'an allow attempt consumes the preview even when installation fails');
+
+  stub.templateState.failNextInstall = ({ approval }) => ({
+    failure: {
+      reason: 'runtime_unavailable',
+      message: 'Runtime is unavailable while creating the container.',
+      lastCompletedStep: 'container_creation',
+      createdResources: [`container:${approval.content?.Allow === 'allow' ? 'wc-injected' : 'unexpected'}`],
+    },
+    guidance: 'Review the created resources and try again with a new preview.',
+  });
+  const injectedPreview = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: { container_name: 'wc-injected' } },
+  });
+  assert.equal(injectedPreview.status, 200, injectedPreview.text);
+  const injected = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: injectedPreview.json?.previewId, allow: true, secrets: {} },
+  });
+  assert.equal(injected.status, 503, injected.text);
+  assert.equal(injected.json?.installed, false);
+  assert.equal(injected.json?.reason, 'runtime_unavailable');
+  assert.equal(injected.json?.failure?.lastCompletedStep, 'container_creation');
+  assert.deepEqual(injected.json?.failure?.createdResources, ['container:wc-injected']);
+  assert.equal(injected.json?.guidance, 'Review the created resources and try again with a new preview.');
+
+  const expiredPreview = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: { container_name: 'wc-expired' } },
+  });
+  assert.equal(expiredPreview.status, 200, expiredPreview.text);
+  const stored = stub.templateState.previews.get(expiredPreview.json?.previewId);
+  stored.expiresAt = new Date(Date.now() - 1000).toISOString();
+  const expired = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: expiredPreview.json?.previewId, allow: true, secrets: {} },
+  });
+  assert.equal(expired.status, 409, expired.text);
+  assert.equal(expired.json?.installed, false);
+  assert.equal(expired.json?.reason, 'preview_expired');
+  assert.match(expired.json?.guidance ?? '', /Generate a new preview/i);
+});
+
+test('template deployment reports upstream transport failures without promising success', async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'secret-token',
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  const preview = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: {} },
+  });
+  assert.equal(preview.status, 200, preview.text);
+
+  await stub.stop();
+  const install = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: preview.json?.previewId, allow: true, secrets: {} },
+  });
+  assert.ok(install.status >= 500, install.text);
+  assert.notEqual(install.json?.installed, true);
+  assert.equal(typeof install.json?.error, 'string');
+  assert.equal(stub.templateState.approvals.length, 0);
+});
+
 test('legacy bare template responses remain compatible with catalog and detail endpoints', async (t) => {
   const stub = await startFakeWincontainer({ templateMode: 'legacy' });
   const consoleServer = await startConsole({
@@ -777,6 +1075,108 @@ test('legacy bare template responses remain compatible with catalog and detail e
   assert.deepEqual(detail.json?.setupNotes, ['Legacy setup note']);
   assert.deepEqual(detail.json?.access?.urls, ['http://localhost:8080']);
   assert.equal(detail.json?.install, undefined);
+});
+
+test('template compose route serves pinned catalog YAML for not-installable templates without a device header', async (t) => {
+  const consoleServer = await startConsole();
+  t.after(async () => { await consoleServer.stop(); });
+
+  const expectedHash = createHash('sha256').update(readFileSync(templatesFixturePath, 'utf8').replace(/\r\n/g, '\n'), 'utf8').digest('hex');
+  assert.equal(templatesCatalogSha256(), expectedHash);
+
+  const mysql = await apiRequest(consoleServer.baseUrl, '/api/templates/compose?id=mysql', { device: null });
+  assert.equal(mysql.status, 200, mysql.text);
+  assert.equal(mysql.json?.templateId, 'mysql');
+  assert.equal(mysql.json?.name, 'MySQL');
+  assert.equal(mysql.json?.suggestedStackName, 'mysql');
+  assert.match(mysql.json?.composeYaml ?? '', /^services:/m);
+  assert.match(mysql.json?.composeYaml ?? '', /^\s+mysql:/m);
+  assert.match(mysql.json?.composeYaml ?? '', /mysql:8/);
+  assert.match(mysql.json?.composeYaml ?? '', /mysql_data:\/var\/lib\/mysql/);
+  assert.equal(mysql.json?.catalog?.source, 'file');
+  assert.equal(mysql.json?.catalog?.verified, true);
+  assert.equal(mysql.json?.catalog?.sha256, expectedHash);
+
+  const withDevice = await apiRequest(consoleServer.baseUrl, '/api/templates/compose?id=mysql', { device: 'local' });
+  assert.equal(withDevice.status, 200, withDevice.text);
+  assert.equal(withDevice.json?.catalog?.sha256, expectedHash);
+
+  const caddy = await apiRequest(consoleServer.baseUrl, '/api/templates/compose?id=caddy', { device: null });
+  assert.equal(caddy.status, 200, caddy.text);
+  assert.equal(caddy.json?.templateId, 'caddy');
+  assert.equal(caddy.json?.name, 'Caddy');
+  assert.equal(caddy.json?.suggestedStackName, 'caddy');
+  assert.match(caddy.json?.composeYaml ?? '', /caddy:latest/);
+  assert.match(caddy.json?.composeYaml ?? '', /18082:80/);
+  assert.match(caddy.json?.composeYaml ?? '', /\.\/Caddyfile:\/etc\/caddy\/Caddyfile/);
+  assert.equal(caddy.json?.catalog?.verified, true);
+  assert.equal(caddy.json?.catalog?.sha256, expectedHash);
+});
+
+test('template compose route validates request shape and missing catalog entries', async (t) => {
+  const consoleServer = await startConsole();
+  t.after(async () => { await consoleServer.stop(); });
+
+  for (const route of ['/api/templates/compose', '/api/templates/compose?id=', '/api/templates/compose?id=%20%20']) {
+    const invalid = await apiRequest(consoleServer.baseUrl, route, { device: null });
+    assert.equal(invalid.status, 400, `${route}: ${invalid.text}`);
+    assert.equal(invalid.json?.code, 'invalid-request', route);
+    assert.equal(typeof invalid.json?.error, 'string', route);
+  }
+
+  const unknown = await apiRequest(consoleServer.baseUrl, '/api/templates/compose?id=does-not-exist', { device: null });
+  assert.equal(unknown.status, 404, unknown.text);
+  assert.equal(unknown.json?.code, 'template-compose-not-found');
+  assert.equal(typeof unknown.json?.error, 'string');
+
+  const emptyCompose = await apiRequest(consoleServer.baseUrl, '/api/templates/compose?id=empty-compose', { device: null });
+  assert.equal(emptyCompose.status, 404, emptyCompose.text);
+  assert.equal(emptyCompose.json?.code, 'template-compose-not-found');
+  assert.equal(typeof emptyCompose.json?.error, 'string');
+});
+
+test('template compose route normalizes CRLF catalog bytes and reports catalog failures', async (t) => {
+  const crlfPath = path.join(repoRoot, 'tests', 'fixtures', `.templates-catalog-crlf-${process.pid}.yaml`);
+  const lfContent = readFileSync(templatesFixturePath, 'utf8').replace(/\r\n/g, '\n');
+  const crlfContent = lfContent.replace(/\n/g, '\r\n');
+  writeFileSync(crlfPath, crlfContent, 'utf8');
+  const expectedHash = createHash('sha256').update(crlfContent.replace(/\r\n/g, '\n'), 'utf8').digest('hex');
+  assert.equal(expectedHash, templatesCatalogSha256());
+  const missingFixturePath = path.join(repoRoot, 'tests', 'fixtures', 'does-not-exist.yaml');
+
+  const crlfConsole = await startConsole({
+    WINCONTAINER_TEMPLATES_FILE: crlfPath,
+    WINCONTAINER_TEMPLATES_SHA256: expectedHash,
+  });
+  const mismatchConsole = await startConsole({
+    WINCONTAINER_TEMPLATES_SHA256: '0'.repeat(64),
+  });
+  const missingConsole = await startConsole({
+    WINCONTAINER_TEMPLATES_FILE: missingFixturePath,
+  });
+  t.after(async () => {
+    await crlfConsole.stop();
+    await mismatchConsole.stop();
+    await missingConsole.stop();
+    rmSync(crlfPath, { force: true });
+  });
+
+  const crlf = await apiRequest(crlfConsole.baseUrl, '/api/templates/compose?id=mysql', { device: null });
+  assert.equal(crlf.status, 200, crlf.text);
+  assert.equal(crlf.json?.catalog?.sha256, expectedHash);
+  assert.equal(crlf.json?.catalog?.verified, true);
+  assert.equal(crlf.json?.catalog?.source, 'file');
+  assert.equal(crlf.json?.suggestedStackName, 'mysql');
+
+  const mismatch = await apiRequest(mismatchConsole.baseUrl, '/api/templates/compose?id=mysql', { device: null });
+  assert.equal(mismatch.status, 502, mismatch.text);
+  assert.equal(mismatch.json?.code, 'template-catalog-checksum-mismatch');
+  assert.equal(typeof mismatch.json?.error, 'string');
+
+  const missing = await apiRequest(missingConsole.baseUrl, '/api/templates/compose?id=mysql', { device: null });
+  assert.equal(missing.status, 502, missing.text);
+  assert.equal(missing.json?.code, 'template-catalog-unavailable');
+  assert.equal(typeof missing.json?.error, 'string');
 });
 
 test('REST workflows remain available on the Local Device without fixture data', async (t) => {
@@ -1230,12 +1630,14 @@ test('Remote MCP sessions and request ids are isolated per device and evicted wh
   const mcpRequests = gateway.requests.filter((request) => request.path.endsWith('/mcp'));
   const deviceARequests = mcpRequests.filter((request) => request.path === `/d/${deviceA}/mcp`);
   const deviceBRequests = mcpRequests.filter((request) => request.path === `/d/${deviceB}/mcp`);
-  assert.equal(deviceARequests.length, 3);
-  assert.equal(deviceBRequests.length, 3);
+  assert.equal(deviceARequests.length, 4);
+  assert.equal(deviceBRequests.length, 4);
   assert.equal(deviceARequests[0].headers['mcp-session-id'], undefined);
   assert.equal(deviceARequests[1].headers['mcp-session-id'], 'stub-session-1');
+  assert.match(deviceARequests[1].body, /notifications\/initialized/);
   assert.equal(deviceBRequests[0].headers['mcp-session-id'], undefined);
   assert.equal(deviceBRequests[1].headers['mcp-session-id'], 'stub-session-1');
+  assert.match(deviceBRequests[1].body, /notifications\/initialized/);
 
   const removeA = await apiRequest(consoleServer.baseUrl, `/api/devices/${deviceA}`, { method: 'DELETE', device: null });
   assert.equal(removeA.status, 200, removeA.text);
@@ -1584,6 +1986,8 @@ test('Fixture Mode is explicit opt-in and exposes one read-only Demo Device with
     ['POST', '/api/stacks/review', { name: 'demo', operation: 'Up' }, DEMO_DEVICE_ID],
     ['POST', '/api/stacks/apply', { name: 'demo', operation: 'Up', reviewToken: 'x' }, DEMO_DEVICE_ID],
     ['POST', '/api/stacks/import', { name: 'demo', yaml: 'services: {}' }, DEMO_DEVICE_ID],
+    ['POST', '/api/templates/preview', { templateId: 'demo', parameters: {} }, DEMO_DEVICE_ID],
+    ['POST', '/api/templates/install', { previewId: 'stub-preview-1', allow: true, secrets: {} }, DEMO_DEVICE_ID],
     ['POST', '/api/containers/demo-7f3a/start', {}, DEMO_DEVICE_ID],
     ['POST', '/api/containers/demo-7f3a/stop', {}, DEMO_DEVICE_ID],
     ['DELETE', '/api/containers/demo-7f3a', undefined, DEMO_DEVICE_ID],

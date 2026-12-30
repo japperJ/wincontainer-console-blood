@@ -1,7 +1,7 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { buildConsole, startConsole, getFreePort } from './support.mjs';
+import { buildConsole, startConsole, getFreePort, apiRequest } from './support.mjs';
 import { startFakeWincontainer } from './fake-wincontainer.mjs';
 import { startFakeGateway } from './fake-gateway.mjs';
 
@@ -16,7 +16,7 @@ async function launchPage(baseUrl, requests) {
   page.on('request', (request) => {
     const url = new URL(request.url());
     if (url.origin === baseUrl && url.pathname.startsWith('/api/')) {
-      requests.push({ method: request.method(), path: url.pathname, headers: request.headers() });
+      requests.push({ method: request.method(), path: url.pathname, headers: request.headers(), postData: request.postData() });
     }
   });
   return { browser, page };
@@ -31,6 +31,29 @@ function assertDeviceHeaders(requests) {
       `${request.method} ${request.path} must carry the active device header`,
     );
   }
+}
+
+async function openTemplatesView(page) {
+  const catalogResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates');
+  await page.locator('.nav-item[data-view="templates"]').click();
+  assert.equal((await catalogResponse).status(), 200);
+  await page.locator('#template-grid .template-card').first().waitFor({ state: 'visible' });
+}
+
+async function selectTemplate(page, templateId) {
+  const detailResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/detail' && new URL(response.url()).searchParams.get('id') === templateId);
+  await page.locator(`[data-tpl-select="${templateId}"]`).first().click();
+  assert.equal((await detailResponse).status(), 200);
+}
+
+function trackPageErrors(page) {
+  const pageErrors = [];
+  const consoleErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('console', (message) => {
+    if (message.type() === 'error' && !/fonts\.googleapis|fonts\.gstatic|ERR_FAILED|favicon/i.test(message.text())) consoleErrors.push(message.text());
+  });
+  return { pageErrors, consoleErrors };
 }
 
 test('browser UI shows the local device, live data, and attaches the device header to every device-scoped call', { timeout: 60000 }, async (t) => {
@@ -339,8 +362,23 @@ test('Templates view renders live summaries, searches, and loads normalized temp
   assert.match(demoDetail, /http:\/\/localhost:18080/);
   assert.match(demoDetail, /Review the install parameters before starting/);
   assert.match(demoDetail, /https:\/\/example\.test\/demo\/docs/);
-  assert.match(demoDetail, /Guided installation is not yet available in Console/);
   assert.equal(await page.locator('#template-detail [data-tpl-create], #template-detail [data-tpl-pull], #template-detail [data-tpl-create-all]').count(), 0);
+  assert.equal(await page.locator('#template-detail #tpl-compose-deploy-button, #template-detail [data-tpl-compose-deploy]').count(), 0, 'installable templates keep the guided deploy flow and must not offer the Compose bridge');
+  const demoDeploy = page.locator('#template-deploy');
+  await demoDeploy.getByRole('heading', { name: 'Deploy template', exact: true }).waitFor({ state: 'visible' });
+  assert.doesNotMatch(await demoDeploy.innerText(), /Fixture mode is read-only/);
+  const demoNameInput = demoDeploy.locator('[data-tpl-param="container_name"]');
+  assert.equal(await demoNameInput.inputValue(), 'demo-web');
+  assert.equal(await demoNameInput.evaluate((el) => { new RegExp(el.pattern, 'v'); return el.checkValidity(); }), true);
+  await demoNameInput.fill('-invalid');
+  assert.equal(await demoNameInput.evaluate((el) => el.validity.patternMismatch), true, 'browser pattern validation must reject an invalid container name');
+  await demoNameInput.fill('demo-web');
+  assert.equal(await demoDeploy.locator('[data-tpl-param="port"]').inputValue(), '18080');
+  const demoPreviewButton = demoDeploy.locator('[data-tpl-preview-submit]');
+  assert.equal((await demoPreviewButton.innerText()).trim(), 'Preview installation');
+  assert.equal(await demoPreviewButton.isEnabled(), true);
+  assert.equal(await demoDeploy.locator('#tpl-preview-result').count(), 0);
+  assert.equal(await demoDeploy.locator('[data-tpl-secret]').count(), 0);
 
   const postgresDetailResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/detail' && new URL(response.url()).searchParams.get('id') === 'postgres');
   await page.locator('[data-tpl-select="postgres"]').first().click();
@@ -354,6 +392,12 @@ test('Templates view renders live summaries, searches, and loads normalized temp
   assert.match(postgresDetail, /Readiness tcp/);
   assert.match(postgresDetail, /port 5432/);
   assert.match(postgresDetail, /Set POSTGRES_PASSWORD before starting/);
+  const postgresDeploy = page.locator('#template-deploy');
+  await postgresDeploy.getByRole('heading', { name: 'Deploy template', exact: true }).waitFor({ state: 'visible' });
+  assert.equal(await postgresDeploy.locator('#tpl-preview-form').count(), 1);
+  assert.equal(await postgresDeploy.locator('[data-tpl-secret]').count(), 0, 'secret fields are only requested after a preview');
+  assert.match(await postgresDeploy.innerText(), /Nothing is installed until you explicitly approve/);
+  assert.equal(await page.locator('#template-detail #tpl-compose-deploy-button, #template-detail [data-tpl-compose-deploy]').count(), 0, 'installable templates must not offer the Compose bridge');
 
   const mysqlDetailResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/detail' && new URL(response.url()).searchParams.get('id') === 'mysql');
   await page.locator('[data-tpl-select="mysql"]').first().click();
@@ -364,6 +408,12 @@ test('Templates view renders live summaries, searches, and loads normalized temp
   assert.match(mysqlDetail, /No versioned installable definition was found for this template/);
   assert.equal(await page.locator('#template-detail').getByRole('heading', { name: 'Install definition', exact: true }).count(), 0);
   assert.doesNotMatch(mysqlDetail, /Pinned image/i);
+  assert.equal(await page.locator('#template-deploy').count(), 0, 'templates without an install definition must not render deploy controls');
+  const composeBridgeButton = page.locator('#tpl-compose-deploy-button');
+  await composeBridgeButton.waitFor({ state: 'visible' });
+  assert.equal(await composeBridgeButton.getAttribute('data-tpl-compose-deploy'), 'mysql');
+  assert.match(mysqlDetail, /Compose deployment/i);
+  assert.equal(await page.locator('#tpl-compose-status').count(), 1);
 
   const detailCalls = stub.mcpCalls.filter((call) => call.name === 'get_template').map((call) => call.args?.templateId);
   assert.deepEqual(detailCalls, ['demo', 'postgres', 'mysql']);
@@ -372,6 +422,468 @@ test('Templates view renders live summaries, searches, and loads normalized temp
   assertDeviceHeaders(requests.filter((request) => !request.path.startsWith('/api/devices')));
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
+});
+
+test('Compose bridge imports a not-installable template into Stacks review without applying until the user approves', { timeout: 90000 }, async (t) => {
+  const stub = await startFakeWincontainer();
+  const gateway = await startFakeGateway();
+  const consoleServer = await startConsole({
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+  });
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close();
+    await consoleServer.stop();
+    await stub.stop();
+    await gateway.stop();
+  });
+
+  const requests = [];
+  const launched = await launchPage(consoleServer.baseUrl, requests);
+  browser = launched.browser;
+  const { page } = launched;
+  const { pageErrors, consoleErrors } = trackPageErrors(page);
+
+  await page.goto(consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible' });
+  await openTemplatesView(page);
+  await selectTemplate(page, 'mysql');
+  await page.locator('#template-detail').getByText('Not installable').first().waitFor({ state: 'visible' });
+
+  const bridgeButton = page.locator('#tpl-compose-deploy-button');
+  await bridgeButton.waitFor({ state: 'visible' });
+  assert.equal(await bridgeButton.getAttribute('data-tpl-compose-deploy'), 'mysql');
+  assert.match(await page.locator('#template-detail').innerText(), /Compose deployment/i);
+  assert.equal(await page.locator('#template-deploy').count(), 0);
+  assert.equal(await page.locator('#tpl-compose-status').count(), 1);
+
+  const composeResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/compose' && new URL(response.url()).searchParams.get('id') === 'mysql');
+  const importResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/stacks/import' && response.request().method() === 'POST');
+  const reviewResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/stacks/review' && response.request().method() === 'POST');
+  await bridgeButton.click();
+  assert.equal((await composeResponsePromise).status(), 200);
+  assert.equal((await importResponsePromise).status(), 200);
+  assert.equal((await reviewResponsePromise).status(), 200);
+
+  await page.locator('#view-stacks.active').waitFor({ state: 'visible' });
+  const reviewPanel = page.locator('#stack-review-panel');
+  await reviewPanel.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => {
+    const panel = document.querySelector('#stack-review-panel');
+    return Boolean(panel && !panel.hidden && /COMPATIBILITY REVIEW \/ UP/i.test(panel.innerText || '') && /mysql/i.test(panel.innerText || ''));
+  });
+  const reviewText = await reviewPanel.innerText();
+  assert.match(reviewText, /COMPATIBILITY REVIEW \/ UP/i);
+  assert.match(reviewText, /mysql/);
+  assert.match(reviewText, /Apply reviewed Up/);
+  const applyButton = page.locator('#stack-apply-button');
+  await applyButton.waitFor({ state: 'visible' });
+  assert.equal(await applyButton.isEnabled(), true);
+
+  assert.equal(requests.filter((request) => request.path === '/api/stacks/apply').length, 0, 'the bridge must never auto-apply the reviewed stack');
+  assert.equal(stub.composeOps.length, 0, 'no compose up operation may be recorded before the user applies');
+  const importedProject = stub.composeProjects.find((project) => project.name === 'mysql');
+  assert.ok(importedProject, 'the bridge must import the compose project through the stub upstream');
+  assert.match(importedProject.yaml, /^services:/m);
+  assert.match(importedProject.yaml, /mysql:8/);
+  assert.match(importedProject.yaml, /mysql_data:\/var\/lib\/mysql/);
+
+  // The pointer left over from the bridge button can sit on the apply button's 1px hover-transform
+  // boundary, which makes Playwright's stability check oscillate; park it away before clicking.
+  await page.mouse.move(0, 0);
+  const applyResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/stacks/apply' && response.request().method() === 'POST');
+  await applyButton.click();
+  assert.equal((await applyResponsePromise).status(), 200);
+  const outcome = page.locator('.stack-outcome-panel');
+  await outcome.waitFor({ state: 'visible' });
+  const outcomeText = await outcome.innerText();
+  assert.match(outcomeText, /Operation completed/);
+  assert.match(outcomeText, /mysql/);
+  assert.equal(stub.composeOps.length, 1);
+  assert.deepEqual(stub.composeOps[0], { name: 'mysql', operation: 'up', reviewToken: 'review-token-mysql', profiles: [] });
+  assert.ok(requests.some((request) => request.path === '/api/templates/compose'));
+  assertDeviceHeaders(requests.filter((request) => request.path !== '/api/templates/compose' && !request.path.startsWith('/api/devices')));
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('Compose bridge picks a collision-free project name when the suggested stack already exists', { timeout: 90000 }, async (t) => {
+  const stub = await startFakeWincontainer();
+  const gateway = await startFakeGateway();
+  const consoleServer = await startConsole({
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+  });
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close();
+    await consoleServer.stop();
+    await stub.stop();
+    await gateway.stop();
+  });
+
+  const seeded = await apiRequest(consoleServer.baseUrl, '/api/stacks/import', {
+    method: 'POST',
+    body: { name: 'mysql', yaml: 'services:\n  other:\n    image: alpine:latest\n' },
+  });
+  assert.equal(seeded.status, 200, seeded.text);
+  assert.equal(seeded.json?.name, 'mysql');
+  const seededProject = stub.composeProjects.find((project) => project.name === 'mysql');
+  assert.ok(seededProject);
+  assert.match(seededProject.yaml, /alpine:latest/);
+
+  const requests = [];
+  const launched = await launchPage(consoleServer.baseUrl, requests);
+  browser = launched.browser;
+  const { page } = launched;
+  const { pageErrors, consoleErrors } = trackPageErrors(page);
+
+  await page.goto(consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible' });
+  await openTemplatesView(page);
+  await selectTemplate(page, 'mysql');
+  await page.locator('#template-detail').getByText('Not installable').first().waitFor({ state: 'visible' });
+
+  const bridgeButton = page.locator('#tpl-compose-deploy-button');
+  await bridgeButton.waitFor({ state: 'visible' });
+  const composeResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/compose');
+  const importResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/stacks/import' && response.request().method() === 'POST');
+  const reviewResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/stacks/review' && response.request().method() === 'POST');
+  await bridgeButton.click();
+  assert.equal((await composeResponsePromise).status(), 200);
+  const importResponse = await importResponsePromise;
+  assert.equal(importResponse.status(), 200);
+  const importRequest = JSON.parse(importResponse.request().postData() || '{}');
+  assert.equal(importRequest.name, 'mysql-2', 'the bridge must pick a collision-free project name');
+  assert.equal((await reviewResponsePromise).status(), 200);
+
+  await page.locator('#view-stacks.active').waitFor({ state: 'visible' });
+  const reviewPanel = page.locator('#stack-review-panel');
+  await reviewPanel.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => {
+    const panel = document.querySelector('#stack-review-panel');
+    return Boolean(panel && !panel.hidden && /mysql-2/.test(panel.innerText || ''));
+  });
+  assert.match(await reviewPanel.innerText(), /COMPATIBILITY REVIEW \/ UP/i);
+  assert.match(await reviewPanel.innerText(), /mysql-2/);
+
+  const originalProject = stub.composeProjects.find((project) => project.name === 'mysql');
+  assert.ok(originalProject, 'the pre-existing project must be preserved');
+  assert.match(originalProject.yaml, /alpine:latest/);
+  assert.doesNotMatch(originalProject.yaml, /mysql:8/);
+  const bridgedProject = stub.composeProjects.find((project) => project.name === 'mysql-2');
+  assert.ok(bridgedProject, 'the bridged stack must be imported as mysql-2');
+  assert.match(bridgedProject.yaml, /mysql:8/);
+  assert.equal(requests.filter((request) => request.path === '/api/stacks/apply').length, 0);
+  assert.equal(stub.composeOps.length, 0);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('template deployment previews pinned metadata, denies without installing, then installs only after approval', { timeout: 60000 }, async (t) => {
+  const stub = await startFakeWincontainer();
+  const gateway = await startFakeGateway();
+  const consoleServer = await startConsole({
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+  });
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close();
+    await consoleServer.stop();
+    await stub.stop();
+    await gateway.stop();
+  });
+
+  const requests = [];
+  const launched = await launchPage(consoleServer.baseUrl, requests);
+  browser = launched.browser;
+  const { page } = launched;
+  const pageErrors = [];
+  const consoleErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('console', (message) => {
+    if (message.type() === 'error' && !/fonts\.googleapis|fonts\.gstatic|ERR_FAILED|favicon/i.test(message.text())) consoleErrors.push(message.text());
+  });
+
+  await page.goto(consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible' });
+  const catalogResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates');
+  await page.locator('.nav-item[data-view="templates"]').click();
+  assert.equal((await catalogResponse).status(), 200);
+  await page.locator('#template-grid .template-card').first().waitFor({ state: 'visible' });
+
+  const detailResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/detail' && new URL(response.url()).searchParams.get('id') === 'demo');
+  await page.locator('[data-tpl-select="demo"]').first().click();
+  assert.equal((await detailResponse).status(), 200);
+  const deploy = page.locator('#template-deploy');
+  await deploy.getByRole('heading', { name: 'Deploy template', exact: true }).waitFor({ state: 'visible' });
+
+  const previewResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/preview' && response.request().method() === 'POST');
+  await deploy.locator('[data-tpl-preview-submit]').click();
+  const previewResponse = await previewResponsePromise;
+  assert.equal(previewResponse.status(), 200);
+  const previewBody = await previewResponse.json();
+  assert.equal(previewBody.previewId, 'stub-preview-1');
+  const preview = deploy.locator('#tpl-preview-result');
+  await preview.waitFor({ state: 'visible' });
+  const previewText = await preview.innerText();
+  assert.match(previewText, /Review preview/);
+  assert.match(previewText, /nginx:latest/);
+  assert.match(previewText, new RegExp(`sha256:a{64}`));
+  assert.match(previewText, /demo-web/);
+  assert.match(previewText, /service web/);
+  assert.match(previewText, /18080 → 80\/tcp/);
+  assert.match(previewText, /http · port 80 · path \/ · expected HTTP 200/);
+  assert.match(previewText, /Catalog: wincontainer\.first-party revision fake-revision-1/);
+  assert.match(previewText, /Nothing has been installed yet/);
+  assert.equal(await deploy.locator('[data-tpl-secret]').count(), 0);
+  assert.equal(stub.templateState.approvals.length, 0);
+  assert.equal(stub.containers.some((container) => container.Names === 'demo-web'), false);
+  const previewRequests = requests.filter((request) => request.method === 'POST' && request.path === '/api/templates/preview');
+  assert.equal(previewRequests.length, 1);
+  assert.deepEqual(JSON.parse(previewRequests[0].postData), {
+    templateId: 'demo',
+    parameters: { container_name: 'demo-web', port: '18080' },
+  });
+
+  const denyResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/install' && response.request().method() === 'POST');
+  await deploy.locator('[data-tpl-deny]').click();
+  const denyResponse = await denyResponsePromise;
+  assert.equal(denyResponse.status(), 200);
+  const denied = await denyResponse.json();
+  assert.equal(denied.cancelled, true);
+  assert.equal(denied.installed, false);
+  const deniedNotice = deploy.locator('#tpl-deploy-denied');
+  await deniedNotice.waitFor({ state: 'visible' });
+  assert.match(await deniedNotice.innerText(), /Cancelled/);
+  assert.match(await deniedNotice.innerText(), /Nothing was installed/);
+  assert.equal(await preview.count(), 1, 'denial leaves the preview available for a later approval');
+  assert.ok(await deploy.locator('[data-tpl-approve]').isEnabled());
+  assert.equal(stub.templateState.approvals.length, 0, 'denial must not send an approval to Wincontainer');
+  assert.equal(stub.containers.some((container) => container.Names === 'demo-web'), false);
+  const deniedInstall = requests.filter((request) => request.method === 'POST' && request.path === '/api/templates/install').at(-1);
+  assert.deepEqual(JSON.parse(deniedInstall.postData), { previewId: 'stub-preview-1', allow: false, secrets: {} });
+
+  const approveResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/install' && response.request().method() === 'POST');
+  await deploy.locator('[data-tpl-approve]').click();
+  const approveResponse = await approveResponsePromise;
+  assert.equal(approveResponse.status(), 200);
+  const installed = await approveResponse.json();
+  assert.equal(installed.installed, true);
+  const result = page.locator('#tpl-deploy-result');
+  await result.waitFor({ state: 'visible' });
+  const resultText = await result.innerText();
+  assert.match(resultText, /Installation complete/i);
+  assert.match(resultText, /demo-web/);
+  assert.match(resultText, /nginx:latest/);
+  assert.match(resultText, /Provenance recorded: Yes/);
+  assert.match(resultText, /http · port 80 · path \/ · expected HTTP 200 · observed HTTP 200 · outcome passed · ready/);
+  assert.match(resultText, new RegExp(`/demo-web — sha256:${'c'.repeat(64)} · running`));
+  assert.equal(resultText.includes('[object Object]'), false, 'nested runtime state objects must render readable text');
+  assert.equal(await deploy.locator('#tpl-preview-result').count(), 0, 'the consumed preview is cleared after installation');
+  assert.equal(stub.templateState.approvals.length, 1);
+  const approval = stub.templateState.approvals[0];
+  assert.equal(approval.previewId, 'stub-preview-1');
+  assert.equal(approval.result.action, 'accept');
+  assert.deepEqual(approval.result.content, { Allow: 'allow' });
+  const container = stub.containers.find((item) => item.Names === 'demo-web');
+  assert.ok(container, 'approval installs the container in Wincontainer');
+  assert.equal(container.Image, 'nginx:latest');
+  assert.equal(container.State, 'running');
+  assert.equal(stub.templateState.previews.size, 0);
+  const approvedInstall = requests.filter((request) => request.method === 'POST' && request.path === '/api/templates/install').at(-1);
+  assert.deepEqual(JSON.parse(approvedInstall.postData), { previewId: 'stub-preview-1', allow: true, secrets: {} });
+
+  assertDeviceHeaders(requests.filter((request) => !request.path.startsWith('/api/devices')));
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('template deployment validates required secrets, invalidates stale previews, and reports structured install failures', { timeout: 90000 }, async (t) => {
+  const stub = await startFakeWincontainer();
+  const gateway = await startFakeGateway();
+  const consoleServer = await startConsole({
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+  });
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close();
+    await consoleServer.stop();
+    await stub.stop();
+    await gateway.stop();
+  });
+
+  const requests = [];
+  const launched = await launchPage(consoleServer.baseUrl, requests);
+  browser = launched.browser;
+  const { page } = launched;
+  const pageErrors = [];
+  const consoleErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('console', (message) => {
+    if (message.type() === 'error' && !/fonts\.googleapis|fonts\.gstatic|ERR_FAILED|favicon/i.test(message.text())) consoleErrors.push(message.text());
+  });
+
+  await page.goto(consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible' });
+  const catalogResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates');
+  await page.locator('.nav-item[data-view="templates"]').click();
+  assert.equal((await catalogResponse).status(), 200);
+  await page.locator('#template-grid .template-card').first().waitFor({ state: 'visible' });
+  const detailResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/detail' && new URL(response.url()).searchParams.get('id') === 'postgres');
+  await page.locator('[data-tpl-select="postgres"]').first().click();
+  assert.equal((await detailResponse).status(), 200);
+  const deploy = page.locator('#template-deploy');
+  await deploy.getByRole('heading', { name: 'Deploy template', exact: true }).waitFor({ state: 'visible' });
+
+  const nameInput = deploy.locator('[data-tpl-param="container_name"]');
+  await nameInput.fill('pg-e2e');
+  const firstPreviewResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/preview' && response.request().method() === 'POST');
+  await deploy.locator('[data-tpl-preview-submit]').click();
+  assert.equal((await firstPreviewResponse).status(), 200);
+  const preview = deploy.locator('#tpl-preview-result');
+  await preview.waitFor({ state: 'visible' });
+  let previewText = await preview.innerText();
+  assert.match(previewText, /postgres:17/);
+  assert.match(previewText, new RegExp(`sha256:b{64}`));
+  assert.match(previewText, /pg-e2e/);
+  assert.match(previewText, /15432 → 5432\/tcp/);
+  assert.match(previewText, /postgres-data → \/var\/lib\/postgresql\/data/);
+  assert.match(previewText, /Secrets required/);
+  assert.match(previewText, /POSTGRES_PASSWORD/);
+  assert.match(previewText, /tcp · port 5432/);
+  assert.match(previewText, /Values are requested only below, after you approve\. They are never shown in the preview\./);
+  assert.equal(await deploy.locator('#tpl-install-secrets [data-tpl-secret="POSTGRES_PASSWORD"]').count(), 1);
+  const firstPreviewRequests = requests.filter((request) => request.method === 'POST' && request.path === '/api/templates/preview');
+  assert.equal(firstPreviewRequests.length, 1);
+  assert.deepEqual(JSON.parse(firstPreviewRequests[0].postData), {
+    templateId: 'postgres',
+    parameters: { container_name: 'pg-e2e', port: '15432' },
+  });
+
+  await nameInput.fill('pg-changed');
+  const staleNotice = deploy.locator('#tpl-preview-stale');
+  await staleNotice.waitFor({ state: 'visible' });
+  assert.equal((await staleNotice.innerText()).trim(), 'Parameters changed. Generate a new preview before installing.');
+  assert.equal(await deploy.locator('#tpl-preview-result').count(), 0, 'editing parameters invalidates the preview');
+  assert.equal(await deploy.locator('[data-tpl-approve], [data-tpl-deny]').count(), 0);
+  assert.equal(stub.templateState.approvals.length, 0);
+  await nameInput.fill('pg-e2e');
+  assert.equal((await staleNotice.innerText()).trim(), 'Parameters changed. Generate a new preview before installing.');
+
+  const secondPreviewResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/preview' && response.request().method() === 'POST');
+  await deploy.locator('[data-tpl-preview-submit]').click();
+  const secondPreview = await secondPreviewResponse;
+  assert.equal(secondPreview.status(), 200);
+  assert.equal((await secondPreview.json()).previewId, 'stub-preview-2');
+  await preview.waitFor({ state: 'visible' });
+  previewText = await preview.innerText();
+  assert.match(previewText, /pg-e2e/);
+  assert.equal(await deploy.locator('#tpl-preview-stale').count(), 0, 'a fresh preview clears the stale notice');
+
+  const installPostCount = () => requests.filter((request) => request.method === 'POST' && request.path === '/api/templates/install').length;
+  await deploy.locator('[data-tpl-approve]').click();
+  const missingError = deploy.locator('#tpl-deploy-error');
+  await missingError.waitFor({ state: 'visible' });
+  const missingText = await missingError.innerText();
+  assert.match(missingText, /Secrets required/);
+  assert.match(missingText, /Enter a value for every required secret before approving: POSTGRES_PASSWORD\./);
+  assert.match(missingText, /Missing secrets POSTGRES_PASSWORD/);
+  assert.equal(installPostCount(), 0, 'required secrets are validated before sending an approval');
+  assert.equal(stub.templateState.approvals.length, 0);
+  assert.equal(await preview.count(), 1, 'a local validation error keeps the preview for correction');
+
+  stub.templateState.failNextInstall = {
+    failure: {
+      reason: 'install_conflict',
+      message: 'Container name "pg-e2e" is already in use.',
+      lastCompletedStep: 'conflict_check',
+      conflicts: [{ kind: 'container', name: 'pg-e2e', message: 'A container with this name already exists.' }],
+      state: [{ Name: 'pg-existing', Image: 'postgres:17', State: { Status: 'running', Running: true, ExitCode: 0 } }],
+      createdResources: [],
+    },
+    guidance: 'Choose another name or remove the existing container, then generate a new preview.',
+  };
+  await deploy.locator('[data-tpl-secret="POSTGRES_PASSWORD"]').fill('first-secret');
+  const failureResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/install' && response.request().method() === 'POST');
+  await deploy.locator('[data-tpl-approve]').click();
+  const failureResponse = await failureResponsePromise;
+  assert.equal(failureResponse.status(), 409);
+  const failure = await failureResponse.json();
+  assert.equal(failure.installed, false);
+  assert.equal(failure.reason, 'install_conflict');
+  const installError = deploy.locator('#tpl-deploy-error');
+  await installError.waitFor({ state: 'visible' });
+  const installErrorText = await installError.innerText();
+  assert.match(installErrorText, /Installation failed/);
+  assert.match(installErrorText, /Container name "pg-e2e" is already in use\./);
+  assert.match(installErrorText, /reason install_conflict/);
+  assert.match(installErrorText, /Last completed step: conflict_check/);
+  assert.match(installErrorText, /Conflicts/);
+  assert.match(installErrorText, /A container with this name already exists\./);
+  assert.match(installErrorText, /Runtime state/);
+  assert.match(installErrorText, /pg-existing — postgres:17 · running/);
+  assert.equal(installErrorText.includes('[object Object]'), false, 'nested runtime state objects must render readable text');
+  assert.match(installErrorText, /Choose another name or remove the existing container, then generate a new preview\./);
+  assert.equal(await deploy.locator('#tpl-preview-result').count(), 0, 'a failed approval consumed its preview');
+  assert.equal(await deploy.locator('#tpl-deploy-result').count(), 0, 'a failed install must not claim success');
+  assert.equal(stub.templateState.approvals.length, 1);
+  assert.deepEqual(stub.templateState.approvals[0].result, { action: 'accept', content: { Allow: 'allow', POSTGRES_PASSWORD: 'first-secret' } });
+  assert.equal(stub.containers.some((container) => container.Names === 'pg-e2e'), false);
+  assert.equal(stub.volumes.some((volume) => volume.Name === 'postgres-data'), false);
+  assert.equal((await page.content()).includes('first-secret'), false, 'secret values must not be persisted into the page');
+  const failedInstall = requests.filter((request) => request.method === 'POST' && request.path === '/api/templates/install').at(-1);
+  assert.deepEqual(JSON.parse(failedInstall.postData), {
+    previewId: 'stub-preview-2',
+    allow: true,
+    secrets: { POSTGRES_PASSWORD: 'first-secret' },
+  });
+
+  const retryPreviewResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/preview' && response.request().method() === 'POST');
+  await deploy.locator('[data-tpl-preview-submit]').click();
+  const retryPreview = await retryPreviewResponse;
+  assert.equal(retryPreview.status(), 200);
+  assert.equal((await retryPreview.json()).previewId, 'stub-preview-3');
+  await preview.waitFor({ state: 'visible' });
+  await deploy.locator('[data-tpl-secret="POSTGRES_PASSWORD"]').fill('second-secret');
+  const retryResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/install' && response.request().method() === 'POST');
+  await deploy.locator('[data-tpl-approve]').click();
+  const retryResponse = await retryResponsePromise;
+  assert.equal(retryResponse.status(), 200);
+  assert.equal((await retryResponse.json()).installed, true);
+  const result = page.locator('#tpl-deploy-result');
+  await result.waitFor({ state: 'visible' });
+  const resultText = await result.innerText();
+  assert.match(resultText, /Installation complete/i);
+  assert.match(resultText, /pg-e2e/);
+  assert.match(resultText, /postgres:17/);
+  assert.match(resultText, new RegExp(`sha256:b{64}`));
+  assert.match(resultText, /Provenance recorded: Yes/);
+  assert.match(resultText, /tcp · port 5432 · outcome passed · ready/);
+  assert.match(resultText, new RegExp(`/pg-e2e — sha256:${'c'.repeat(64)} · running`));
+  assert.equal(resultText.includes('[object Object]'), false, 'nested runtime state objects must render readable text');
+  assert.equal(await deploy.locator('#tpl-preview-result').count(), 0);
+  assert.equal(await deploy.locator('#tpl-deploy-error').count(), 0);
+  assert.equal((await page.content()).includes('second-secret'), false, 'secret values must not be persisted after a successful install');
+  assert.equal(stub.templateState.approvals.length, 2);
+  assert.deepEqual(stub.templateState.approvals[1].result, { action: 'accept', content: { Allow: 'allow', POSTGRES_PASSWORD: 'second-secret' } });
+  assert.equal(stub.containers.some((container) => container.Names === 'pg-e2e'), true);
+  assert.equal(stub.volumes.some((volume) => volume.Name === 'postgres-data'), true);
+
+  assertDeviceHeaders(requests.filter((request) => !request.path.startsWith('/api/devices')));
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(
+    consoleErrors.filter((message) => message !== 'Failed to load resource: the server responded with a status of 409 (Conflict)'),
+    [],
+    'only the injected conflict 409 may appear as a browser console error',
+  );
 });
 
 test('Diagnostics reports the Gateway startup task, installs it in one click, and surfaces failures without losing status', { timeout: 90000 }, async (t) => {

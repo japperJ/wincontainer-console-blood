@@ -285,6 +285,8 @@ These states can appear in the switcher/Manage Devices probe results, device API
 | `pairing-revoked` | Pairing revoked | Companion rejected the Device Token (`401`/`403`), the stored token was replaced by re-pairing, or the token could not be decrypted (for example, the Gateway runs under a different Windows account than the one that stored it). | On the Remote Device issue a fresh code with `agent pair`, confirm the fingerprint, and pair again. Ensure Gateway and Console run under the account that owns the Gateway state directory. |
 | `incompatible-companion` | Incompatible companion | Companion health failed or reported a protocol version other than `1`, or an unexpected `4xx` was returned. | Update the Agent and the Console/Gateway host to matching current builds. If the mismatch persists, the versions are not compatible. |
 | `console-gateway-unavailable` | Gateway unavailable | Returned by the Console backend (`503`) when it cannot reach the Console Gateway for device management or Remote Device calls. Local Device operations stay direct. | Start or restart the `Wincontainer Console Gateway` sign-in task on the Console PC and verify `http://127.0.0.1:5444/api/devices` responds. Check `WINCONTAINER_GATEWAY_URL`/port configuration and that the Console is running as the expected user. |
+| `console-gateway-timeout` | Gateway request timed out | Returned by the Console backend (`504`) when a Remote Device Compose stack review, apply, or import request through the Gateway exceeds the Console request timeout (30 minutes). | Check Gateway and Remote Device/Wincontainer logs for the slow operation. The stack operation may still have completed on the device, so reload the stack list before retrying. |
+| `wincontainer-timeout` | Wincontainer request timed out | Returned by the Console backend (`504`) when a Local Device Compose stack review, apply, or import request exceeds the Console request timeout (30 minutes). | Check Wincontainer logs for the slow operation. The stack operation may still have completed, so reload the stack list before retrying. |
 | `device-not-found` | Not found (error, not a probe state) | Management/data-plane request named a device ID not present in the Device Registry (for example, a stale tab after the device was removed, or a bad ID in an API call). | Reload the Console UI. Re-add the device if it was removed. Ensure URLs/automation use current device IDs. |
 | `unavailable` | Unavailable (diagnostics fallback) | `/api/diagnostics` received a non-JSON 4xx from a probe and had no structured error code; not a Probe state. | Inspect the detailed diagnostics status and Console/Gateway logs; verify the Gateway and Agent are current and reachable. |
 
@@ -311,6 +313,51 @@ If the Console Gateway stops or is unreachable:
 - Local Device operations continue to work because the Console calls loopback Wincontainer directly without the Gateway: runtime snapshot, containers, images, networks, volumes, stacks, logs, exec, and Local Device actions all remain available.
 - Existing Remote Device views fail with the structured Gateway-unavailable error until the Gateway returns; no fixture data is substituted.
 - Start the Gateway task again, confirm `curl.exe -s http://127.0.0.1:5444/api/devices`, then reload the Console page to reload the Device Registry and Remote Devices. The persistent registry is unchanged by the outage.
+
+## Templates and guided installation
+
+The **Templates** page lists the live catalog from the active device's Wincontainer MCP endpoint, with search and filters. Templates that are marked not installable show the reason; templates with install metadata (for example `nginx`, `postgres`, `redis`, `home-assistant`, and `n8n`) use the guided preview/approval flow below, while Compose-only templates are deployed through the Stacks bridge described in [Compose-only templates (Deploy via Stacks)](#compose-only-templates-deploy-via-stacks).
+
+To deploy a template:
+
+1. Open **Templates**, choose an installable template, and fill in required parameters. Editing parameters invalidates any existing preview, so preview again before installing.
+2. Select **Preview**. The backend asks Wincontainer to resolve the template and pins the exact image digest, ports, readiness check, parameters, and any required secret names into a single-use preview token with an expiry. Review the pinned summary before continuing.
+3. If the template requires secrets, enter them only after the preview. Required secret values are validated locally before any install request is sent.
+4. Choose **Allow** to install or **Deny** to cancel. Denying cancels the preview without installing or consuming it; you can still approve the same preview before it expires. Approving sends the preview ID and secrets only in the install request.
+5. On success the page shows the container name, pinned image digest, provenance record, readiness outcome, runtime state, logs, and any warnings. On failure it shows structured details such as conflicts, the failed step, and guidance.
+
+A preview is server-pinned and single-use: after a successful install, a changed template, or expiry, create a new preview. Secrets are never stored in the Console or included in logs. In Fixture Mode the Templates page stays read-only and install controls are disabled.
+
+### Compose-only templates (Deploy via Stacks)
+
+Most catalog templates (the `not_installable` ones) publish only Compose text, not install metadata. For these, the template detail view shows a **Compose deployment** section with a **Deploy via Stacks…** button that bridges them into the existing Stacks import/review/apply flow:
+
+1. Selecting **Deploy via Stacks…** calls `GET /api/templates/compose?id=<templateId>`. The Console backend fetches the template's Compose YAML from the SHA-256-pinned public catalog (`https://raw.githubusercontent.com/japperj/wincontainer-templates/67107bded020aa03c71b0cd97c68dfd965b456cd/templates.yaml`).
+2. The catalog's SHA-256 digest is verified after normalizing CRLF line endings to LF.
+3. The Console switches to the **Stacks** view, prefills the project name and Compose YAML, imports the project, and opens the **Compatibility Review** panel. Nothing is applied automatically: review the compatibility report and explicitly select **Apply**.
+4. If a Compose project with the suggested name already exists, the existing project is kept and the import uses a suffixed name (`<name>-2`, `<name>-3`, …).
+
+The bridge never bypasses the runtime's Compatibility Review or the explicit Apply step. Images are pulled by the runtime as part of the Compose apply flow. Templates whose Compose YAML references host files or env files (for example Caddy's `./Caddyfile:/etc/caddy/Caddyfile`) require editing the YAML in the Stacks import box before importing or applying.
+
+The installable templates (for example `nginx`, `postgres`, `redis`, `home-assistant`, and `n8n`) keep the guided preview/approval flow above.
+
+#### API and operator overrides
+
+`GET /api/templates/compose?id=<templateId>` is device-independent. Its success response includes `templateId`, `name`, `suggestedStackName`, `composeYaml`, and `catalog` (`source`, `sha256`, `verified`). Structured errors:
+
+| Code | HTTP | Meaning |
+| --- | --- | --- |
+| `invalid-request` | `400` | The `id` query parameter is missing. |
+| `template-compose-not-found` | `404` | Unknown template, or the template publishes no Compose text. |
+| `template-catalog-unavailable` | `502` | The catalog could not be reached or read. |
+| `template-catalog-checksum-mismatch` | `502` | The LF-normalized catalog did not match the expected SHA-256. |
+| `template-catalog-invalid` | `502` | The catalog YAML could not be parsed. |
+
+Environment overrides for the catalog source (for offline/air-gapped deployments or a pinned local catalog):
+
+- `WINCONTAINER_TEMPLATES_FILE` — path to a local catalog YAML file; used instead of the network when non-empty.
+- `WINCONTAINER_TEMPLATES_URL` — overrides the catalog URL when `WINCONTAINER_TEMPLATES_FILE` is unset.
+- `WINCONTAINER_TEMPLATES_SHA256` — overrides the expected SHA-256 hex digest of the LF-normalized catalog (defaults to the pinned digest).
 
 ## Security model
 
