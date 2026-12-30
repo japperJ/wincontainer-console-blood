@@ -64,6 +64,7 @@
         <button class="nav-item" data-view="toolbox"><span>⌘</span> Toolbox</button>
         <button class="nav-item" data-view="how-it-works"><span>◎</span> How it works</button>
         <button class="nav-item" data-view="diagnostics"><span>⌁</span> Diagnostics</button>
+        <button class="nav-item" data-view="output"><span>≡</span> Output log</button>
       </nav>
       <div class="sidebar-foot"><div class="device-heading"><span class="live-dot" aria-hidden="true"></span> Active device</div><div class="device-name" id="active-device-label">This PC</div><div class="adapter-note" id="adapter-label">Connecting</div></div>
     </aside>
@@ -126,6 +127,11 @@
           <p class="startup-task-text remote-update-intro">This action updates only a remote Companion Agent. The Gateway and Console are updated separately, and Wincontainer and containers are left untouched. Agents installed before remote update support was added must be upgraded once manually with the new release setup package; after that, future updates can be started here.</p>
           <div id="remote-update-devices" class="remote-update-list"></div>
         </div>
+      </section>
+      <section class="view" id="view-output">
+        <div class="section-heading"><div><span class="kicker">WINCONTAINER / DIAGNOSTICS</span><h2>Output log</h2><p>Live output from the active Wincontainer Device.</p></div><div class="output-actions"><button type="button" class="secondary-button" id="output-refresh">Refresh</button><button type="button" class="secondary-button" id="output-pause">Pause</button><button type="button" class="secondary-button" id="output-popout">Pop out</button><span id="output-detached" class="ct-muted" hidden aria-label="Output log detached">Detached</span><button type="button" class="secondary-button" id="output-reattach" hidden>Re-attach</button><button type="button" class="secondary-button" id="output-clear">Clear log</button></div></div>
+        <div class="output-toolbar"><span id="output-status" role="status" aria-live="polite">Waiting for output…</span><span id="output-device" class="detail-device-context"></span></div>
+        <div id="output-log" class="output-log" role="log" aria-live="polite"><div class="empty">No output yet.</div></div>
       </section>
 
       <section class="view" id="view-containers">
@@ -422,5 +428,6 @@ WSLC     live container inventory</code></pre></div>
   <script src="/containers.js?v=1.1.3"></script>
   <script src="/images.js?v=1.1.3"></script>
   <script src="/stacks.js?v=1.1.3"></script>
+  <script src="/output.js?v=1.1.5"></script>
 </body>
 </html>

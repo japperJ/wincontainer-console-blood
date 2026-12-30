@@ -299,6 +299,7 @@ function createHold(match) {
 export async function startFakeWincontainer(options = {}) {
   const requests = [];
   const mcpCalls = [];
+  const outputEntries = [{ level: 'Warning', message: 'Runtime log entry' }];
   const holds = [];
   let nextSession = 1;
   const activeSessions = new Map();
@@ -640,6 +641,11 @@ export async function startFakeWincontainer(options = {}) {
     if (path === '/api/health') return json(res, 200, { ok: options.healthy !== false, wslcAvailable: true, wslcVersion: `wslc ${wslcVersion}`, appVersion });
     if (path === '/api/info') return json(res, 200, { version: appVersion, os: 'windows' });
     if (path === '/api/runtime/version') return json(res, 200, { version: `wslc ${wslcVersion}` });
+    if (path === '/api/output' && req.method === 'GET') return json(res, 200, { entries: outputEntries });
+    if (path === '/api/output' && req.method === 'DELETE') {
+      outputEntries.length = 0;
+      return json(res, 200, { ok: true });
+    }
     if (path === '/api/containers' && req.method === 'GET') return json(res, 200, { output: containers.map((row) => JSON.stringify(row)).join('\n') + '\n' });
     if (path === '/api/images' && req.method === 'GET') return json(res, 200, { output: images.map((row) => JSON.stringify(row)).join('\n') + '\n' });
     if (path === '/api/networks' && req.method === 'GET') return json(res, 200, { output: networks.map((row) => JSON.stringify(row)).join('\n') + '\n' });

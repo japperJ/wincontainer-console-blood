@@ -309,6 +309,7 @@ fn fixture_read(rid: u32, req: http.Request) -> http.Response needs { std.sys.Cl
     if rid == ROUTE_TEMPLATES { return fixture_templates() }
     if rid == ROUTE_TEMPLATE_DETAIL { return fixture_template_detail(req) }
     if rid == ROUTE_DIAGNOSTICS { return fixture_diagnostics() }
+    if rid == ROUTE_OUTPUT { return fixture_json(200, std.json.Value.parse("{\"entries\":[]}") ?? .Null) }
     if rid == ROUTE_STACKS { return fixture_stacks() }
     if rid == ROUTE_CONTAINERS_LIST { return fixture_containers_list() }
     if rid == ROUTE_CONTAINER_LOGS { return fixture_logs(container_param(req)) }

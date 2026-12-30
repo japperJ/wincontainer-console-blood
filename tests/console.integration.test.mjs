@@ -20,10 +20,13 @@ test('device-independent routes stay available and device-scoped routes require 
   t.after(async () => { await consoleServer.stop(); await gateway.stop(); });
 
   await t.test('liveness and static assets do not require a device header', async () => {
-    for (const route of ['/healthz', '/', '/index.html', '/app.css', '/workspace.css', '/app.js', '/stacks.js', '/containers.js', '/images.js']) {
+    for (const route of ['/healthz', '/', '/index.html', '/app.css', '/workspace.css', '/app.js', '/stacks.js', '/containers.js', '/images.js', '/output.js', '/output-popout.html', '/output-popout.js']) {
       const response = await apiRequest(consoleServer.baseUrl, route, { device: null });
       assert.equal(response.status, 200, `${route} should be device-independent`);
     }
+    const index = await apiRequest(consoleServer.baseUrl, '/index.html', { device: null });
+    assert.match(index.text, /data-view="output"/);
+    assert.match(index.text, /id="view-output"/);
     const health = await apiRequest(consoleServer.baseUrl, '/healthz', { device: null });
     assert.equal(health.json?.ok, true);
   });
@@ -40,6 +43,8 @@ test('device-independent routes stay available and device-scoped routes require 
       ['POST', '/api/templates/preview'],
       ['POST', '/api/templates/install'],
       ['GET', '/api/diagnostics'],
+      ['GET', '/api/output'],
+      ['DELETE', '/api/output'],
       ['GET', '/api/stacks'],
       ['POST', '/api/stacks/review'],
       ['POST', '/api/stacks/apply'],
@@ -502,6 +507,7 @@ test('Local Device resolves live MCP lazily and forwards token and Host header',
     WINCONTAINER_HOST_HEADER: 'wincontainer.internal',
     WINCONTAINER_GATEWAY_URL: `http://127.0.0.1:${closedGatewayPort}`,
   });
+
   t.after(async () => { await consoleServer.stop(); await stub.stop(); });
 
   await apiRequest(consoleServer.baseUrl, '/healthz', { device: null });
@@ -552,6 +558,27 @@ test('Local Device resolves live MCP lazily and forwards token and Host header',
   assert.equal(diagnostics.json?.wincontainerVersion, 'WinContainers WSLC');
   assert.equal(diagnostics.json?.wslcVersion, 'wslc 2.9.4.0');
   assert.doesNotMatch(diagnostics.text, /secret-token|Bearer|wincontainer\.internal|authorization|tls/i);
+});
+
+test('Output log is available in the Console and can be cleared on the Active Device', async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINER_GATEWAY_URL: `http://127.0.0.1:${await getFreePort()}`,
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  const output = await apiRequest(consoleServer.baseUrl, '/api/output');
+  assert.equal(output.status, 200);
+  assert.deepEqual(output.json?.entries, [{ level: 'Warning', message: 'Runtime log entry' }]);
+  const clear = await apiRequest(consoleServer.baseUrl, '/api/output', { method: 'DELETE' });
+  assert.equal(clear.status, 200);
+  assert.equal(clear.json?.ok, true);
+  const emptyOutput = await apiRequest(consoleServer.baseUrl, '/api/output');
+  assert.deepEqual(emptyOutput.json?.entries, []);
+  assert.ok(stub.requests.some((request) => request.path === '/api/output' && request.method === 'GET'));
+  assert.ok(stub.requests.some((request) => request.path === '/api/output' && request.method === 'DELETE'));
 });
 
 test('Local Device derives REST base from WINCONTAINER_MCP_URL and uses derived base live', async (t) => {
@@ -1414,6 +1441,9 @@ test('Remote Device REST, MCP, diagnostics and structured upstream errors route 
   const containers = await remote('/api/containers/list');
   assert.equal(containers.status, 200, containers.text);
   assert.ok(containers.json?.containers?.some((row) => row.Name === 'api-web'));
+  const remoteOutput = await remote('/api/output');
+  assert.equal(remoteOutput.status, 200, remoteOutput.text);
+  assert.deepEqual(remoteOutput.json?.entries, [{ level: 'Warning', message: 'Runtime log entry' }]);
   for (const [method, route, body] of [
     ['POST', '/api/containers/c-running/start', {}],
     ['POST', '/api/containers/c-running/stop', {}],
