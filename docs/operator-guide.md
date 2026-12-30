@@ -314,6 +314,10 @@ If the Console Gateway stops or is unreachable:
 - Existing Remote Device views fail with the structured Gateway-unavailable error until the Gateway returns; no fixture data is substituted.
 - Start the Gateway task again, confirm `curl.exe -s http://127.0.0.1:5444/api/devices`, then reload the Console page to reload the Device Registry and Remote Devices. The persistent registry is unchanged by the outage.
 
+### Wincontainer output log
+
+Open **Output log** in the Console sidebar to view the Active Device's recent Wincontainer output. The view refreshes every two seconds while open; **Pause** stops polling, **Pop out** opens a live window pinned to the Active Device selected when opened, and **Re-attach** closes that window and returns to the inline view. The popout continues polling independently of the main Console window. **Clear log** empties the in-memory output buffer on that Device. Wincontainer retains at most 1,000 entries. Fixture Mode remains read-only and does not allow clearing.
+
 ## Templates and guided installation
 
 The **Templates** page lists the live catalog from the active device's Wincontainer MCP endpoint, with search and filters. Templates that are marked not installable show the reason; templates with install metadata (for example `nginx`, `postgres`, `redis`, `home-assistant`, and `n8n`) use the guided preview/approval flow below, while Compose-only templates are deployed through the Stacks bridge described in [Compose-only templates (Deploy via Stacks)](#compose-only-templates-deploy-via-stacks).

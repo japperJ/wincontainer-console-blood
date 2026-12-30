@@ -57,6 +57,11 @@ priv const ROUTE_DEVICE_AGENT_UPDATE_START: u32 = 53
 priv const ROUTE_TEMPLATE_PREVIEW: u32 = 54
 priv const ROUTE_TEMPLATE_INSTALL: u32 = 55
 priv const ROUTE_TEMPLATE_COMPOSE: u32 = 56
+priv const ROUTE_OUTPUT: u32 = 57
+priv const ROUTE_OUTPUT_CLEAR: u32 = 58
+priv const ROUTE_OUTPUT_JS: u32 = 59
+priv const ROUTE_OUTPUT_POPOUT_HTML: u32 = 60
+priv const ROUTE_OUTPUT_POPOUT_JS: u32 = 61
 
 priv const SUPPORTED_TOOLS: str = "|wincontainer_health_check|wincontainer_get_version|wincontainer_list_containers|wincontainer_list_images|wincontainer_list_networks|wincontainer_list_volumes|wincontainer_inspect_container|wincontainer_inspect_image|wincontainer_inspect_volume|wincontainer_get_container_logs|wincontainer_exec_command|wincontainer_pull_image|wincontainer_load_image|wincontainer_remove_image|wincontainer_create_network|wincontainer_remove_network|wincontainer_create_volume|wincontainer_remove_volume|wincontainer_run_container|wincontainer_start_container|wincontainer_stop_container|wincontainer_restart_container|wincontainer_remove_container|wincontainer_rename_container|wincontainer_start_image_upload|wincontainer_upload_image_chunk|wincontainer_finish_image_upload|wincontainer_redeploy_web_only|"
 pub const CORS_ALLOW_ORIGIN: str = "*"
@@ -119,6 +124,9 @@ priv fn is_device_independent(rid: u32) -> bool {
     || rid == ROUTE_CONTAINERS_CSS
     || rid == ROUTE_IMAGES_JS
     || rid == ROUTE_IMAGES_CSS
+    || rid == ROUTE_OUTPUT_JS
+    || rid == ROUTE_OUTPUT_POPOUT_HTML
+    || rid == ROUTE_OUTPUT_POPOUT_JS
     || rid == ROUTE_DEVICES
     || rid == ROUTE_DEVICES_ACTIVE
     || rid == ROUTE_DEVICE_ADD
@@ -168,6 +176,7 @@ pub fn is_fixture_mutation(rid: u32) -> bool {
     || rid == ROUTE_DEVICE_AGENT_UPDATE_START
     || rid == ROUTE_TEMPLATE_PREVIEW
     || rid == ROUTE_TEMPLATE_INSTALL
+    || rid == ROUTE_OUTPUT_CLEAR
 }
 
 pub fn is_fixture_static(rid: u32) -> bool {
@@ -182,6 +191,9 @@ pub fn is_fixture_static(rid: u32) -> bool {
     || rid == ROUTE_CONTAINERS_CSS
     || rid == ROUTE_IMAGES_JS
     || rid == ROUTE_IMAGES_CSS
+    || rid == ROUTE_OUTPUT_JS
+    || rid == ROUTE_OUTPUT_POPOUT_HTML
+    || rid == ROUTE_OUTPUT_POPOUT_JS
 }
 
 pub fn gateway_unavailable() -> http.Response {
@@ -526,6 +538,9 @@ priv fn serve_static(rid: u32) -> http.Response needs { std.sys.Fs, std.sys.Env 
     if rid == ROUTE_CONTAINERS_CSS { return serve_asset("containers.css", "text/css; charset=utf-8") }
     if rid == ROUTE_IMAGES_JS { return serve_asset("images.js", "text/javascript; charset=utf-8") }
     if rid == ROUTE_IMAGES_CSS { return serve_asset("images.css", "text/css; charset=utf-8") }
+    if rid == ROUTE_OUTPUT_JS { return serve_asset("output.js", "text/javascript; charset=utf-8") }
+    if rid == ROUTE_OUTPUT_POPOUT_HTML { return serve_asset("output-popout.html", "text/html; charset=utf-8") }
+    if rid == ROUTE_OUTPUT_POPOUT_JS { return serve_asset("output-popout.js", "text/javascript; charset=utf-8") }
     with_cors(json_error(404, "not found"))
 }
 
@@ -635,6 +650,11 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
         b.add(.Get, "/api/fs/dirs", ROUTE_FS_DIRS)?
         b.add(.Get, "/images.js", ROUTE_IMAGES_JS)?
         b.add(.Get, "/images.css", ROUTE_IMAGES_CSS)?
+        b.add(.Get, "/output.js", ROUTE_OUTPUT_JS)?
+        b.add(.Get, "/output-popout.html", ROUTE_OUTPUT_POPOUT_HTML)?
+        b.add(.Get, "/output-popout.js", ROUTE_OUTPUT_POPOUT_JS)?
+        b.add(.Get, "/api/output", ROUTE_OUTPUT)?
+        b.add(.Delete, "/api/output", ROUTE_OUTPUT_CLEAR)?
         b.add(.Get, "/api/devices", ROUTE_DEVICES)?
         b.add(.Put, "/api/devices/active", ROUTE_DEVICES_ACTIVE)?
         b.add(.Post, "/api/devices", ROUTE_DEVICE_ADD)?
@@ -784,6 +804,18 @@ layer ConsoleApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.s
             return handle_live_template_install(mcp_states, device, body)
         }
         if rid == ROUTE_DIAGNOSTICS { return handle_diagnostics(mcp_states, known_remote_devices, device) }
+        if rid == ROUTE_OUTPUT {
+            return match rest_get(device, "/api/output") {
+                .Some(response) => proxy_upstream(response),
+                .None => upstream_unavailable(device),
+            }
+        }
+        if rid == ROUTE_OUTPUT_CLEAR {
+            return match rest_delete(device, "/api/output") {
+                .Some(response) => proxy_upstream(response),
+                .None => upstream_unavailable(device),
+            }
+        }
         if rid == ROUTE_STACKS { return handle_stacks(device) }
         if rid == ROUTE_STACKS_REVIEW { return handle_stack_review(device, req) }
         if rid == ROUTE_STACKS_APPLY { return handle_stack_apply(device, req) }

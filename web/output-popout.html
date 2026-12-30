@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Output log</title>
+  <style>
+    html,body{height:100%;margin:0}
+    body{display:flex;flex-direction:column;background:#06130f;color:#a9d2b4;font-family:"DM Mono",Consolas,monospace}
+    .bar{display:flex;align-items:center;gap:12px;padding:10px 14px;background:#0b1929;border-bottom:1px solid #173149;color:#7890a6;font-size:11px}
+    #output-popout-status{margin-left:auto}
+    #output-popout-log{flex:1;min-height:0;overflow:auto;box-sizing:border-box;padding:14px}
+    .output-entry{display:grid;grid-template-columns:4.7rem minmax(0,1fr);gap:.65rem;padding:.16rem 0;border-bottom:1px solid #142234;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.65 "DM Mono",Consolas,monospace}
+    .output-entry-level{font-weight:700;text-transform:uppercase}
+    .output-entry.debug .output-entry-level{color:#7890a6}
+    .output-entry.info .output-entry-level{color:#55d6ff}
+    .output-entry.warning .output-entry-level{color:#f5bd4f}
+    .output-entry.error .output-entry-level{color:#ff7373}
+    .output-entry-message{color:#c7d5e2}
+    .empty{padding:18px;color:#7890a6}
+  </style>
+  <script src="/output-popout.js?v=1.1.5" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <strong>Output log</strong>
+    <span id="output-popout-device"></span>
+    <span id="output-popout-status" role="status" aria-live="polite">Loading…</span>
+  </header>
+  <main id="output-popout-log" role="log" aria-live="polite"></main>
+</body>
+</html>

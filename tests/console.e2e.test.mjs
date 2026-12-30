@@ -107,6 +107,51 @@ test('browser UI shows the local device, live data, and attaches the device head
   assert.equal(stub.mcpCalls.some((call) => call.method === 'initialize'), true, 'live MCP session should initialize');
 });
 
+test('Output log displays, pops out, reattaches, and clears live Wincontainer output', { timeout: 60000 }, async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINER_GATEWAY_URL: `http://127.0.0.1:${await getFreePort()}`,
+  });
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close();
+    await consoleServer.stop();
+    await stub.stop();
+  });
+
+  const requests = [];
+  const launched = await launchPage(consoleServer.baseUrl, requests);
+  browser = launched.browser;
+  const { page } = launched;
+  await page.goto(consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+
+  const outputResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/output' && response.request().method() === 'GET');
+  await page.locator('.nav-item[data-view="output"]').click();
+  assert.equal((await outputResponse).status(), 200);
+  await page.locator('#output-log').getByText('Runtime log entry').waitFor({ state: 'visible' });
+  await page.locator('#output-log').getByText('Warning', { exact: true }).waitFor({ state: 'visible' });
+  assert.equal((await page.locator('#output-device').innerText()).trim(), 'This PC');
+
+  const popupPromise = page.waitForEvent('popup');
+  await page.locator('#output-popout').click();
+  const popup = await popupPromise;
+  await popup.locator('#output-popout-log').getByText('Runtime log entry').waitFor({ state: 'visible' });
+  await page.locator('#output-reattach').waitFor({ state: 'visible' });
+  const popupClosePromise = popup.waitForEvent('close');
+  await page.locator('#output-reattach').click();
+  await popupClosePromise;
+  await page.locator('#output-reattach').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#output-log').getByText('Runtime log entry').isVisible(), true);
+
+  const clearResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/output' && response.request().method() === 'DELETE');
+  await page.locator('#output-clear').click();
+  assert.equal((await clearResponse).status(), 200);
+  assert.equal(await page.locator('#output-log').getByText('No output yet.').isVisible(), true);
+  assertDeviceHeaders(requests.filter((request) => request.path === '/api/output'));
+});
+
 test('browser shows an accessible offline state naming the active device and recovers with Retry', { timeout: 60000 }, async (t) => {
   const fakePort = await getFreePort();
   let stub = await startFakeWincontainer({ port: fakePort });
