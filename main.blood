@@ -188,8 +188,16 @@ pub fn gateway_unavailable() -> http.Response {
     with_cors(json_error_code(503, "console-gateway-unavailable", "The Console Gateway is not available"))
 }
 
+pub fn gateway_timeout() -> http.Response {
+    with_cors(json_error_code(504, "console-gateway-timeout", "The Console Gateway request timed out"))
+}
+
 pub fn upstream_unavailable(device: DeviceContext) -> http.Response {
     if device.is_local { wincontainer_unavailable() } else { gateway_unavailable() }
+}
+
+pub fn upstream_timeout(device: DeviceContext) -> http.Response {
+    if device.is_local { wincontainer_timeout() } else { gateway_timeout() }
 }
 
 pub fn unknown_device_response() -> http.Response {
@@ -558,6 +566,10 @@ priv fn is_supported_tool(tool: str) -> bool {
 
 pub fn wincontainer_unavailable() -> http.Response {
     with_cors(json_error_code(502, "wincontainer-not-running", "Wincontainer is not running or could not be reached"))
+}
+
+pub fn wincontainer_timeout() -> http.Response {
+    with_cors(json_error_code(504, "wincontainer-timeout", "Wincontainer request timed out"))
 }
 
 priv fn serve_asset(path: str, content_type: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {

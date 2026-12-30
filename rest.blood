@@ -5,6 +5,14 @@ priv struct RestResponse {
     priv body: str,
 }
 
+priv enum RestAttempt {
+    Response(RestResponse),
+    Timeout,
+    Unavailable,
+}
+
+priv const STACK_REQUEST_TIMEOUT_MS: u64 = 1_800_000
+
 priv fn base_url(value: str) -> str {
     let trimmed = if value.ends_with("/") { value[0..value.len() - 1].clone() } else { value.clone() }
     if trimmed.ends_with("/mcp") {
@@ -16,25 +24,62 @@ priv fn base_url(value: str) -> str {
     }
 }
 
-priv fn rest_request(move req0: http.ClientRequest, device: DeviceContext) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
-    let req = mcp_header(move req0, "Accept", "application/json")?
+priv fn rest_attempt_from_error(error: http.ClientError) -> RestAttempt {
+    match error {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => .Timeout,
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .Unavailable,
+    }
+}
+
+priv fn rest_request_attempt(move req0: http.ClientRequest, device: DeviceContext, timeout: Option<u64>) -> RestAttempt needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let req = match mcp_header(move req0, "Accept", "application/json") {
+        .Some(value) => value,
+        .None => return .Unavailable,
+    }
     let token = device.token
     let use_raw = match device.host_header {
         .Some(_) => true,
         .None => false,
     }
-    let req = if token.is_empty() { req } else { mcp_bearer(move req, token)? }
+    let req = if token.is_empty() { req } else {
+        match mcp_bearer(move req, token) {
+            .Some(value) => value,
+            .None => return .Unavailable,
+        }
+    }
     let req = match device.host_header {
-        .Some(host) => mcp_header(move req, "Host", host)?,
+        .Some(host) => match mcp_header(move req, "Host", host) {
+            .Some(value) => value,
+            .None => return .Unavailable,
+        },
+        .None => req,
+    }
+    let req = match timeout {
+        .Some(timeout_ms) => req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }),
         .None => req,
     }
     if use_raw {
-        let raw = raw_http_exchange(req)?
-        return .Some(RestResponse { status: raw.status, body: raw.body })
+        let raw = match raw_http_exchange(req) {
+            .Some(value) => value,
+            .None => return .Unavailable,
+        }
+        return .Response(RestResponse { status: raw.status, body: raw.body })
     }
-    let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
-    let text = try { resp.text()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
-    .Some(RestResponse { status: resp.status, body: text })
+    let resp = try { http.Client.execute(req)? } catch {
+        err => return rest_attempt_from_error(err),
+    }
+    let text = try { resp.text()? } catch {
+        err => return rest_attempt_from_error(err),
+    }
+    .Response(RestResponse { status: resp.status, body: text })
+}
+
+priv fn rest_request(move req0: http.ClientRequest, device: DeviceContext) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    match rest_request_attempt(move req0, device, .None) {
+        RestAttempt.Response(response) => .Some(response),
+        RestAttempt.Timeout => .None,
+        RestAttempt.Unavailable => .None,
+    }
 }
 
 priv fn rest_get(device: DeviceContext, path: str) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
@@ -49,16 +94,30 @@ priv fn rest_post(device: DeviceContext, path: str, body: str) -> Option<RestRes
     rest_request(move req, device)
 }
 
-priv fn rest_post_timed(device: DeviceContext, path: str, body: str, timeout_ms: u64) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+priv fn rest_post_timed_attempt(device: DeviceContext, path: str, body: str, timeout_ms: u64) -> RestAttempt needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let url = "${device.rest_base_url}${path}"
     let req = http.ClientRequest.post(url).with_json_body(body)
-    let req = mcp_header(move req, "Content-Type", "application/json")?
-    let req = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: timeout_ms, idle_ms: 30_000 })
-    rest_request(move req, device)
+    let req = match mcp_header(move req, "Content-Type", "application/json") {
+        .Some(value) => value,
+        .None => return .Unavailable,
+    }
+    rest_request_attempt(move req, device, .Some(timeout_ms))
+}
+
+priv fn rest_post_timed(device: DeviceContext, path: str, body: str, timeout_ms: u64) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    match rest_post_timed_attempt(device, path, body, timeout_ms) {
+        RestAttempt.Response(response) => .Some(response),
+        RestAttempt.Timeout => .None,
+        RestAttempt.Unavailable => .None,
+    }
 }
 
 priv fn rest_post_value(device: DeviceContext, path: str, body: std.json.Value) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
     rest_post(device, path, body.encode())
+}
+
+priv fn rest_post_value_timed(device: DeviceContext, path: str, body: std.json.Value, timeout_ms: u64) -> RestAttempt needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    rest_post_timed_attempt(device, path, body.encode(), timeout_ms)
 }
 
 priv fn rest_delete(device: DeviceContext, path: str) -> Option<RestResponse> needs { std.sys.Net, std.sys.Dns,  http.Client } {
@@ -120,9 +179,10 @@ priv fn handle_stack_review(device: DeviceContext, req: http.Request) -> http.Re
     payload.push("operation", jstr(operation))
     payload.push("profiles", profiles)
     let path = "/api/compose/projects/${name}/review"
-    let response = match rest_post_value(device, path, payload.finish()) {
-        .Some(value) => value,
-        .None => return upstream_unavailable(device),
+    let response = match rest_post_value_timed(device, path, payload.finish(), STACK_REQUEST_TIMEOUT_MS) {
+        .Response(value) => value,
+        .Timeout => return upstream_timeout(device),
+        .Unavailable => return upstream_unavailable(device),
     }
     if response.status >= 300 {
         return proxy_upstream(response)
@@ -161,9 +221,10 @@ priv fn handle_stack_apply(device: DeviceContext, req: http.Request) -> http.Res
     payload.push("reviewToken", jstr(review_token))
     payload.push("profiles", value_to_profiles(field_value(body, "profiles")))
     let path = "/api/compose/projects/${name}/${op_path}"
-    let response = match rest_post_value(device, path, payload.finish()) {
-        .Some(value) => value,
-        .None => return upstream_unavailable(device),
+    let response = match rest_post_value_timed(device, path, payload.finish(), STACK_REQUEST_TIMEOUT_MS) {
+        .Response(value) => value,
+        .Timeout => return upstream_timeout(device),
+        .Unavailable => return upstream_unavailable(device),
     }
     if response.status >= 300 {
         return proxy_upstream(response)
@@ -187,9 +248,10 @@ priv fn handle_stack_import(device: DeviceContext, req: http.Request) -> http.Re
     payload.push("yaml", jstr(yaml))
     let name = field_str(body, "name")
     if !name.is_empty() { payload.push("name", jstr(name)) }
-    let response = match rest_post_value(device, "/api/compose/projects", payload.finish()) {
-        .Some(value) => value,
-        .None => return upstream_unavailable(device),
+    let response = match rest_post_value_timed(device, "/api/compose/projects", payload.finish(), STACK_REQUEST_TIMEOUT_MS) {
+        .Response(value) => value,
+        .Timeout => return upstream_timeout(device),
+        .Unavailable => return upstream_unavailable(device),
     }
     if response.status >= 300 {
         return proxy_upstream(response)
