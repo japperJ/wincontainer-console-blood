@@ -6,6 +6,8 @@
 .offline-banner-copy{display:flex;flex-direction:column;gap:.2rem}
 .offline-banner-copy strong{color:var(--text);font-size:.95rem}
 .offline-banner-copy span{color:#ffb4a8;font-size:.85rem}
+.offline-banner.snapshot-error{border-color:#6b5627;background:#2b2314;color:#ffe3a8}
+.offline-banner.snapshot-error .offline-banner-copy span{color:#f5c977}
 .fixture-banner{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin:0 0 1rem;padding:.9rem 1rem;border:1px solid #6b5627;border-radius:12px;background:#2b2314;color:#ffe3a8}
 .fixture-banner[hidden]{display:none}
 .fixture-banner-copy{display:flex;flex-direction:column;gap:.2rem}

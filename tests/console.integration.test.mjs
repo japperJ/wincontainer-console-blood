@@ -560,6 +560,33 @@ test('Local Device resolves live MCP lazily and forwards token and Host header',
   assert.doesNotMatch(diagnostics.text, /secret-token|Bearer|wincontainer\.internal|authorization|tls/i);
 });
 
+test('Remote Device recovers when Wincontainer MCP expires the cached session', async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINER_GATEWAY_URL: `http://127.0.0.1:${await getFreePort()}`,
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  const first = await apiRequest(consoleServer.baseUrl, '/api/snapshot');
+  assert.equal(first.status, 200);
+  assert.ok(first.json?.containers?.some((container) => container.Name === 'api-web'));
+  const firstInitCalls = stub.mcpCalls.filter((call) => call.method === 'initialize');
+  assert.equal(firstInitCalls.length, 1);
+  const firstSession = firstInitCalls[0].session;
+
+  stub.expireSessions();
+  const second = await apiRequest(consoleServer.baseUrl, '/api/snapshot');
+  assert.equal(second.status, 200);
+  assert.equal(second.json?.adapter, 'mcp relay');
+  assert.ok(second.json?.containers?.some((container) => container.Name === 'api-web'));
+  const initCalls = stub.mcpCalls.filter((call) => call.method === 'initialize');
+  assert.equal(initCalls.length, 2);
+  assert.notEqual(initCalls[1].session, firstSession);
+  assert.ok(stub.mcpCalls.some((call) => call.invalidSession && call.session === firstSession));
+});
+
 test('Output log is available in the Console and can be cleared on the Active Device', async (t) => {
   const stub = await startFakeWincontainer();
   const consoleServer = await startConsole({
@@ -979,6 +1006,35 @@ test('template installation requires approval, streams the MCP elicitation, and 
   assert.equal(replay.json?.reason, 'invalid_preview');
   assert.match(replay.json?.error ?? '', /already used|unknown/i);
   assert.equal(stub.templateState.approvals.length, 3, 'a consumed preview must not reach a second elicitation');
+});
+
+test('template installation recovers when Wincontainer MCP expires the cached session', async (t) => {
+  const stub = await startFakeWincontainer();
+  const consoleServer = await startConsole({
+    WINCONTAINER_API_URL: stub.baseUrl,
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'secret-token',
+  });
+  t.after(async () => { await consoleServer.stop(); await stub.stop(); });
+
+  const preview = await apiRequest(consoleServer.baseUrl, '/api/templates/preview', {
+    method: 'POST', body: { templateId: 'demo', parameters: { container_name: 'wc-reconnect' } },
+  });
+  assert.equal(preview.status, 200, preview.text);
+  const firstSession = stub.mcpCalls.find((call) => call.method === 'initialize')?.session;
+  assert.ok(firstSession);
+
+  stub.expireSessions();
+  const install = await apiRequest(consoleServer.baseUrl, '/api/templates/install', {
+    method: 'POST', body: { previewId: preview.json?.previewId, allow: true, secrets: {} },
+  });
+  assert.equal(install.status, 200, install.text);
+  assert.equal(install.json?.installed, true);
+  assert.equal(install.json?.containerName, 'wc-reconnect');
+  const initCalls = stub.mcpCalls.filter((call) => call.method === 'initialize');
+  assert.equal(initCalls.length, 2);
+  assert.notEqual(initCalls[1].session, firstSession);
+  assert.ok(stub.mcpCalls.some((call) => call.invalidSession && call.session === firstSession));
 });
 
 test('template installation surfaces conflicts, injected failures, and expired previews as structured failures', async (t) => {

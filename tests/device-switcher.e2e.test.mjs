@@ -357,6 +357,47 @@ test('an unreachable active Remote Device shows a banner naming it with Retry on
   assert.equal(await page.getByText('remote-web').count(), 0);
 });
 
+test('a failed snapshot shows a retryable error instead of remaining in Connecting', { timeout: 60000 }, async (t) => {
+  const stack = await startStack(t);
+  const launched = await launchPage(stack.consoleServer.baseUrl);
+  stack.setBrowser(launched.browser);
+  const { page } = launched;
+
+  await page.goto(stack.consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.locator('#device-switcher-button').click();
+  await page.getByRole('menuitemradio', { name: /Office PC/ }).click();
+  await page.waitForFunction(() =>
+    document.querySelector('#switcher-device-name')?.textContent === 'Office PC' &&
+    document.querySelector('#switcher-device-state')?.textContent === 'Connected');
+
+  const banner = page.locator('#offline-banner');
+  stack.gateway.setDeviceError(stack.gateway.defaultRemoteId, {
+    status: 502,
+    body: { error: 'Remote Companion Agent is not reachable.', code: 'device-offline' },
+  });
+  await page.locator('#refresh-button').click();
+  await banner.waitFor({ state: 'visible' });
+
+  stack.gateway.clearDeviceError(stack.gateway.defaultRemoteId);
+  stack.gateway.setDeviceError(stack.gateway.defaultRemoteId, {
+    status: 404,
+    body: { error: 'Snapshot endpoint is temporarily unavailable.', code: 'snapshot-unavailable' },
+  });
+  await page.locator('#offline-retry').click();
+  await banner.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelector('#switcher-device-state')?.textContent === 'Error');
+  assert.match(await page.locator('#offline-banner-title').innerText(), /Office PC runtime snapshot unavailable/);
+  assert.match(await banner.innerText(), /Snapshot endpoint is temporarily unavailable/);
+  assert.equal(await page.locator('#switcher-device-state').innerText(), 'Error');
+  assert.equal(await page.locator('#health-label').innerText(), 'Error');
+  assert.equal(await page.locator('#adapter-label').innerText(), 'Snapshot unavailable');
+
+  stack.gateway.clearDeviceError(stack.gateway.defaultRemoteId);
+  await page.locator('#offline-retry').click();
+  await banner.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('#switcher-device-state')?.textContent === 'Connected');
+});
+
 test('when the Console Gateway is unavailable Local Device stays usable and remote devices and management are explicitly unavailable', { timeout: 90000 }, async (t) => {
   const stack = await startStack(t, {
     remoteOptions: {

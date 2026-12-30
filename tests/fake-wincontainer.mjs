@@ -585,7 +585,11 @@ export async function startFakeWincontainer(options = {}) {
       }
       if (!sessionHeader || !activeSessions.has(sessionHeader)) {
         mcpCalls.push({ method: payload.method, session: sessionHeader ?? null, invalidSession: true, headers: record.headers });
-        return json(res, 404, { error: 'missing or unknown session' });
+        return json(res, 404, {
+          jsonrpc: '2.0',
+          id: payload.id ?? null,
+          error: { code: -32001, message: 'Session not found' },
+        });
       }
       if (payload.result && payload.id != null) {
         const key = `${sessionHeader}:${payload.id}`;
@@ -784,6 +788,7 @@ export async function startFakeWincontainer(options = {}) {
       };
     },
     clear() { requests.length = 0; mcpCalls.length = 0; },
+    expireSessions() { activeSessions.clear(); },
     async stop() {
       holds.forEach((hold) => { hold.remaining = 0; hold.release(); });
       server.closeAllConnections?.();
