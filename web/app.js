@@ -994,9 +994,13 @@ renderTemplateDetail=function(){
     const status=$('#template-detail-status');
     if(host&&status&&!host.hidden){
       const section=renderTplDeploySection(st,key,detail,isFixtureMode());
-      if(section)status.insertAdjacentHTML('beforebegin',section);
       const bridge=renderTplComposeBridge(st,key,detail);
-      if(bridge)status.insertAdjacentHTML('beforebegin',bridge);
+      const extra=section+bridge;
+      if(extra){
+        const anchor=Array.prototype.find.call(host.children,function(child){return child.classList&&child.classList.contains('dialog-device-target');});
+        if(anchor)anchor.insertAdjacentHTML('afterend',extra);
+        else status.insertAdjacentHTML('beforebegin',extra);
+      }
       applyFixtureModeUI();
     }
   }
