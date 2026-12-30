@@ -714,7 +714,18 @@ function tplErrorHtml(error){
     if(Array.isArray(failure.missingSecrets)&&failure.missingSecrets.length){
       html+=`<p class="tpl-failure-inline"><strong>Missing secrets</strong> ${failure.missingSecrets.map(name=>`<code>${esc(String(name))}</code>`).join(' ')}</p>`;
     }
-    html+=tplDetailBlock('Conflicts',failure.conflicts,true);
+    const conflicts=Array.isArray(failure.conflicts)?failure.conflicts:[];
+    if(conflicts.length){
+      html+='<div class="tpl-failure-inline"><strong>Conflicts</strong><ul class="tpl-conflict-list">';
+      conflicts.forEach(c=>{
+        if(!c||typeof c!=='object'){html+=`<li>${esc(String(c))}</li>`;return;}
+        const param=c.parameter?`<code>${esc(String(c.parameter))}</code> `:'';
+        const msg=c.message?String(c.message):`${c.kind||'conflict'} ${c.resource||''}`.trim();
+        html+=`<li>${param}${esc(msg)}</li>`;
+      });
+      html+='</ul></div>';
+    }
+    html+=tplDetailBlock('Conflicts',failure.conflicts,false);
     html+=tplDetailBlock('Parameter failures',failure.parameterFailures,true);
     html+=tplDetailBlock('Created resources',failure.createdResources,true);
     const readinessText=tplReadinessLabel(failure.readiness);
@@ -782,6 +793,19 @@ function tplHtmlPattern(pattern){
 }
 function tplFormHtml(install,deploy,disabled,fixture,busy){
   const params=templateArray(install.parameters);
+  const errorData=(deploy.error&&deploy.error.data&&typeof deploy.error.data==='object')?deploy.error.data:{};
+  const failure=(errorData.failure&&typeof errorData.failure==='object')?errorData.failure:null;
+  const conflicts=(failure&&Array.isArray(failure.conflicts))?failure.conflicts:[];
+  const conflictByParam={};
+  conflicts.forEach(c=>{
+    if(!c||typeof c!=='object')return;
+    const key=String(c.parameter||'');
+    if(!key)return;
+    const message=c.message?String(c.message):`${c.kind||'conflict'} ${c.resource||''}`.trim();
+    if(!message)return;
+    if(!conflictByParam[key])conflictByParam[key]=[];
+    conflictByParam[key].push(message);
+  });
   let html=`<form id="tpl-preview-form" class="tpl-deploy-form" autocomplete="off">`;
   if(params.length){
     html+='<div class="tpl-field-grid">';
@@ -803,8 +827,10 @@ function tplFormHtml(install,deploy,disabled,fixture,busy){
       if(p.required)hints.push('required');
       if(p.default!=null&&p.default!=='')hints.push(`default ${p.default}`);
       if(p.pattern)hints.push(`pattern ${p.pattern}`);
-      html+=`<div class="tpl-field"><label for="${id}">${esc(label)}</label><input id="${id}" type="text" data-tpl-param="${esc(name)}" value="${esc(value)}" autocomplete="off" spellcheck="false"${attrs}${disabled?' disabled aria-disabled="true"':''}>`;
+      const fieldErrors=conflictByParam[name]||[];
+      html+=`<div class="tpl-field"><label for="${id}">${esc(label)}</label><input id="${id}" type="text" data-tpl-param="${esc(name)}" value="${esc(value)}" autocomplete="off" spellcheck="false"${attrs}${fieldErrors.length?' aria-invalid="true"':''}${disabled?' disabled aria-disabled="true"':''}>`;
       if(hints.length||p.description)html+=`<span class="tpl-field-hint">${esc(p.description||'')}${p.description&&hints.length?' · ':''}${esc(hints.join(' · '))}</span>`;
+      fieldErrors.forEach(msg=>{html+=`<span class="tpl-field-error" role="alert">${esc(msg)}</span>`;});
       html+='</div>';
     });
     html+='</div>';
@@ -874,7 +900,7 @@ function tplPreviewHtml(preview,deploy,disabled,fixture,busy){
       html+=`<div class="tpl-field"><label for="${id}">${esc(label)}</label><input id="${id}" type="password" data-tpl-secret="${esc(name)}" value="" autocomplete="new-password" spellcheck="false" placeholder="${esc(name)}"${disabled?' disabled aria-disabled="true"':''}></div>`;
     });
     html+=`<p class="tpl-field-hint">Secrets are sent only when you approve, and are cleared after the attempt.</p></div>`;
-  }else if(deploy.error){html+=tplErrorHtml(deploy.error);}
+  }
   html+=`<div class="tpl-actions"><button type="button" class="primary-button" data-tpl-approve${disabled?' disabled aria-disabled="true"':''}${busy?' aria-busy="true"':''}>${deploy.installing?'Installing…':'Approve & install'}</button><button type="button" class="secondary-button" data-tpl-deny${disabled?' disabled aria-disabled="true"':''}>Deny</button>`;
   if(deploy.installing)html+='<span class="tpl-status-line" role="status">Installing and checking readiness. This can take a moment…</span>';
   html+='</div></div></section>';
@@ -1169,12 +1195,18 @@ document.addEventListener('input',event=>{
   const deploy=st.deploy;
   if(!deploy||deploy.templateKey!==st.selectedName)return;
   deploy.parameters[target.dataset.tplParam]=target.value;
+  if(deploy.error){
+    deploy.error=null;
+    const errorNode=document.getElementById('tpl-deploy-error');
+    if(errorNode)errorNode.remove();
+    document.querySelectorAll('#tpl-preview-form [aria-invalid]').forEach(input=>input.removeAttribute('aria-invalid'));
+    document.querySelectorAll('#tpl-preview-form .tpl-field-error').forEach(node=>node.remove());
+  }
   if(deploy.preview){
     deploy.preview=null;
     deploy.denied=null;
-    deploy.error=null;
     deploy.result=null;
-    ['tpl-preview-result','tpl-deploy-result','tpl-deploy-error'].forEach(id=>{const node=document.getElementById(id);if(node&&node.id!=='tpl-deploy-error')node.remove();else if(node&&node.id==='tpl-deploy-error'&&node.closest('#tpl-preview-result'))node.remove();});
+    ['tpl-preview-result','tpl-deploy-result'].forEach(id=>{const node=document.getElementById(id);if(node)node.remove();});
     const stale=$('#tpl-preview-stale');
     if(!stale){
       const form=$('#tpl-preview-form');
