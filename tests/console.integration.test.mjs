@@ -1160,6 +1160,32 @@ test('legacy bare template responses remain compatible with catalog and detail e
   assert.equal(detail.json?.install, undefined);
 });
 
+test('verified pinned Compose catalog index matches Nginx Proxy Manager Compose', {
+  skip: process.env.WINCONTAINER_VALIDATE_PINNED_TEMPLATES !== '1',
+}, async (t) => {
+  const catalogUrl = 'https://raw.githubusercontent.com/japperj/wincontainer-templates/67107bded020aa03c71b0cd97c68dfd965b456cd/templates.yaml';
+  const catalogSha256 = 'f321273be0817d752c1a5eb502440d2e6ab08eed7963ed4541f0c97cd3be9b81';
+  const consoleServer = await startConsole({
+    WINCONTAINER_TEMPLATES_FILE: '',
+    WINCONTAINER_TEMPLATES_URL: catalogUrl,
+    WINCONTAINER_TEMPLATES_SHA256: catalogSha256,
+  });
+  t.after(async () => { await consoleServer.stop(); });
+
+  const availability = await apiRequest(consoleServer.baseUrl, '/api/templates/compose/catalog', { device: null });
+  assert.equal(availability.status, 200, availability.text);
+  assert.equal(availability.json?.catalog?.verified, true);
+  assert.equal(availability.json?.catalog?.sha256, catalogSha256);
+  assert.ok(availability.json?.templateIds?.includes('nginx-proxy-manager'));
+
+  const compose = await apiRequest(consoleServer.baseUrl, '/api/templates/compose?id=nginx-proxy-manager', { device: null });
+  assert.equal(compose.status, 200, compose.text);
+  assert.equal(compose.json?.templateId, 'nginx-proxy-manager');
+  assert.equal(compose.json?.catalog?.verified, true);
+  assert.equal(compose.json?.catalog?.sha256, catalogSha256);
+  assert.match(compose.json?.composeYaml ?? '', /^services:/m);
+});
+
 test('template compose route serves pinned catalog YAML for not-installable templates without a device header', async (t) => {
   const consoleServer = await startConsole();
   t.after(async () => { await consoleServer.stop(); });
