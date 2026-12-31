@@ -13,7 +13,7 @@ const state={
  snapshot:null,
  activity:[],
  workspace:{type:'container',id:'',mode:'inspect',value:null},
- templates:{items:[],search:'',category:'All',selectedName:null,loading:false},
+ templates:{items:[],search:'',category:'All',selectedName:null,loading:false,composeCatalog:{status:'idle',templateIds:[],error:''}},
  startupTask:{status:null,loading:false,busy:false,error:'',token:0},
  remoteUpdates:{jobs:{},loading:false,submitting:{},errors:{},inputs:{},advanced:{},token:0,pollGeneration:0,pollTimer:null,signature:''},
  probes:{},
@@ -244,7 +244,7 @@ function closeAllDialogs(){$$('dialog[open]').forEach(dialog=>{try{dialog.close(
 function clearTransientAppData(){
  state.snapshot=null;state.offline=null;state.snapshotError=null;state.activity=[];state.probes={};
  state.workspace={type:'container',id:'',mode:'inspect',value:null};
- state.templates={items:[],search:'',category:'All',selectedName:null,loading:false,detail:null,detailFor:null,detailError:null,detailLoading:false,loadToken:0,detailToken:0};
+ state.templates={items:[],search:'',category:'All',selectedName:null,loading:false,composeCatalog:{status:'idle',templateIds:[],error:''},detail:null,detailFor:null,detailError:null,detailLoading:false,loadToken:0,detailToken:0};
  const diagnosticsStatus=$('#diagnostics-status');if(diagnosticsStatus)diagnosticsStatus.innerHTML='';
  const diagnosticsEndpoints=$('#diagnostics-endpoints');if(diagnosticsEndpoints)diagnosticsEndpoints.innerHTML='';
  resetStartupTaskState();
@@ -602,11 +602,137 @@ function esc(value){return String(value??'').replace(/[&<>'"]/g,c=>({'&':'&amp;'
 function templateKey(t){return String((t&&(t.id||t.name))||'')}
 function templateArray(value){return Array.isArray(value)?value:[]}
 function showTemplates(){const st=state.templates;if(!st.items.length&&!st.loading)loadTemplates();else{renderTemplates();if(st.selectedName&&!st.detail&&!st.detailFor&&!st.detailLoading&&!st.detailError)loadTemplateDetail(st.selectedName)}}
-async function loadTemplates(refresh=false){const st=state.templates;if(st.loading)return;st.loading=true;const token=(st.loadToken=(st.loadToken||0)+1);if(!st.items.length){$('#template-count').textContent='Loading templates…';$('#template-grid').innerHTML='<div class="tpl-error"><p>Loading template catalog…</p></div>';$('#template-grid').hidden=false;const tplBackLoad=$('#template-show-all');if(tplBackLoad)tplBackLoad.hidden=true}try{const data=await api('/api/templates'+(refresh?'?refresh=1':''));if(st.loadToken!==token)return;st.items=templateArray(data&&data.templates);st.source=data&&data.source;st.fetchedAt=data&&data.fetchedAt;if(st.selectedName&&!st.items.some(t=>templateKey(t)===st.selectedName)){st.selectedName=null;st.detail=null;st.detailFor=null;st.detailError=null}renderTemplates();if(st.selectedName&&st.detailFor!==st.selectedName&&!st.detailLoading)loadTemplateDetail(st.selectedName)}catch(error){if(st.loadToken!==token)return;st.selectedName=null;st.detail=null;st.detailFor=null;st.detailError=null;$('#template-count').textContent='Templates unavailable';$('#template-grid').innerHTML=`<div class="tpl-error"><p>${esc(error.message)}</p><button class="secondary-button" data-tpl-retry>Retry</button></div>`;$('#template-detail').hidden=true;$('#template-detail').innerHTML='';$('#template-grid').hidden=false;const tplBackErr=$('#template-show-all');if(tplBackErr)tplBackErr.hidden=true}finally{if(st.loadToken===token)st.loading=false}}
+async function loadTemplates(refresh=false){
+ const st=state.templates;
+ if(st.loading)return;
+ st.loading=true;
+ st.composeCatalog={status:'loading',templateIds:[],error:''};
+ const token=(st.loadToken=(st.loadToken||0)+1);
+ if(!st.items.length){
+  $('#template-count').textContent='Loading templates…';
+  $('#template-grid').innerHTML='<div class="tpl-error"><p>Loading template catalog…</p></div>';
+  $('#template-grid').hidden=false;
+  const tplBackLoad=$('#template-show-all');
+  if(tplBackLoad)tplBackLoad.hidden=true;
+ }else{
+  renderTemplates();
+ }
+ try{
+  const data=await api('/api/templates'+(refresh?'?refresh=1':''));
+  if(st.loadToken!==token)return;
+  st.items=templateArray(data&&data.templates);
+  st.source=data&&data.source;
+  st.fetchedAt=data&&data.fetchedAt;
+  if(st.selectedName&&!st.items.some(t=>templateKey(t)===st.selectedName)){
+   st.selectedName=null;
+   st.detail=null;
+   st.detailFor=null;
+   st.detailError=null;
+  }
+  renderTemplates();
+  if(st.selectedName&&st.detailFor!==st.selectedName&&!st.detailLoading)loadTemplateDetail(st.selectedName);
+  await loadTemplateComposeCatalog(st,token);
+ }catch(error){
+  if(st.loadToken!==token)return;
+  st.selectedName=null;
+  st.detail=null;
+  st.detailFor=null;
+  st.detailError=null;
+  st.composeCatalog={status:'unverified',templateIds:[],error:(error&&error.message)||'Unable to load templates.'};
+  $('#template-count').textContent='Templates unavailable';
+  $('#template-grid').innerHTML=`<div class="tpl-error"><p>${esc(error.message)}</p><button class="secondary-button" data-tpl-retry>Retry</button></div>`;
+  $('#template-detail').hidden=true;
+  $('#template-detail').innerHTML='';
+  $('#template-grid').hidden=false;
+  const tplBackErr=$('#template-show-all');
+  if(tplBackErr)tplBackErr.hidden=true;
+ }finally{
+  if(st.loadToken===token)st.loading=false;
+ }
+}
+async function loadTemplateComposeCatalog(st,token){
+ const needsCatalog=st.items.some(t=>installabilityStatus(t&&t.installability)!=='installable');
+ if(!needsCatalog){
+  st.composeCatalog={status:'verified',templateIds:[],error:''};
+  if(st.loadToken===token&&state.templates===st)renderTemplates();
+  return;
+ }
+ st.composeCatalog={status:'loading',templateIds:[],error:''};
+ renderTemplates();
+ try{
+  const data=await api('/api/templates/compose/catalog');
+  if(!data||!data.catalog||data.catalog.verified!==true||!Array.isArray(data.templateIds)||data.templateIds.some(id=>typeof id!=='string')){
+   throw new Error('The pinned template catalog did not return verified Compose availability.');
+  }
+  if(st.loadToken!==token||state.templates!==st)return;
+  st.composeCatalog={status:'verified',templateIds:data.templateIds,error:''};
+ }catch(error){
+  if(st.loadToken!==token||state.templates!==st)return;
+  st.composeCatalog={status:'unverified',templateIds:[],error:(error&&error.message)||'Unable to verify the pinned template catalog.'};
+ }
+ if(st.loadToken===token&&state.templates===st)renderTemplates();
+}
 function verificationBadge(verification){const status=verification&&typeof verification==='object'?verification.status:(typeof verification==='string'?verification:'');if(!status)return'';const cls=status==='verified'?'verified':status==='partially_verified'?'partial':'';const label=status==='verified'?'✓ Verified':status==='partially_verified'?'◐ Partial':'? Unknown';return `<span class="tpl-badge ${cls}">${label}</span>`}
 function installabilityStatus(installability){return installability&&typeof installability==='object'&&installability.status?String(installability.status):'unknown'}
 function installabilityBadge(installability){const status=installabilityStatus(installability);const cls=status==='installable'?'installable':status==='not_installable'?'unavailable':'';const label=status==='installable'?'Installable':status==='not_installable'?'Not installable':'Installability unknown';return `<span class="tpl-badge ${cls}">${label}</span>`}
-function renderTemplates(){const st=state.templates;const cats=[...new Set(st.items.map(t=>t&&t.category).filter(Boolean))].sort();const sel=$('#template-category');if(sel){sel.innerHTML='<option value="All">All categories</option>'+cats.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');if(st.category!=='All'&&cats.includes(st.category))sel.value=st.category;else{sel.value='All';st.category='All'}}const query=(st.search||'').toLowerCase();const filtered=st.items.filter(t=>{if(st.category!=='All'&&t.category!==st.category)return false;const inst=t.installability&&typeof t.installability==='object'?t.installability:{};const haystack=`${t.id||''} ${t.name||''} ${t.description||''} ${t.category||''} ${t.image||''} ${inst.status||''} ${inst.reason||''}`.toLowerCase();return haystack.includes(query)});const selectedTpl=st.selectedName?st.items.find(t=>templateKey(t)===st.selectedName):null;const backBtn=$('#template-show-all');if(backBtn)backBtn.hidden=!selectedTpl;const gridEl=$('#template-grid');if(selectedTpl){gridEl.hidden=true;gridEl.innerHTML='';$('#template-count').textContent=`Selected: ${selectedTpl.name||selectedTpl.id||st.selectedName}`}else{gridEl.hidden=false;$('#template-count').textContent=`${filtered.length} of ${st.items.length} templates`;gridEl.innerHTML=filtered.map(t=>{const key=templateKey(t);const services=templateArray(t.services);const inst=t.installability||{};const reason=inst.reason||'';let footer='';if(services.length){const firstImage=(services[0]&&services[0].image)||t.image||'';footer=`${services.length} service(s)${firstImage?` · ${esc(firstImage)}`:''}`}else if(reason){footer=`<span class="${installabilityStatus(inst)==='not_installable'?'meta-warn':''}">${esc(reason)}</span>`}else if(t.image){footer=esc(t.image)}else{footer=installabilityStatus(inst)==='installable'?'Install definition available on selection':'No service definition';}return `<article class="template-card${key===st.selectedName?' active':''}" data-tpl-select="${esc(key)}"><div class="template-meta"><span class="tpl-badge">${esc(t.category||'Other')}</span>${verificationBadge(t.verification||(t.metadata&&t.metadata.verification))}${installabilityBadge(inst)}</div><h3>${esc(t.name||t.id||'Unnamed template')}</h3><p>${esc(t.description||'')}</p><span class="tpl-services">${footer}</span></article>`}).join('')||'<div class="tpl-error"><p>No templates match your filters.</p></div>'}renderTemplateDetail();applyFixtureModeUI()}
+function templateDeploymentBadge(template,st){
+ const status=installabilityStatus(template&&template.installability);
+ const catalog=st&&st.composeCatalog?st.composeCatalog:{status:'idle',templateIds:[]};
+ if(status==='installable')return '<span class="tpl-badge installable">Guided setup</span>';
+ if(catalog.status==='loading'||catalog.status==='idle')return '<span class="tpl-badge pending">Checking catalog…</span>';
+ if(catalog.status==='verified'){
+  const hasCompose=Array.isArray(catalog.templateIds)&&catalog.templateIds.includes(templateKey(template));
+  if(hasCompose)return `<span class="tpl-badge compose">${status==='not_installable'?'Compose-only':'Compose available'}</span>`;
+  if(status==='not_installable')return '<span class="tpl-badge unavailable">No deployment method</span>';
+  return '<span class="tpl-badge unverified">Installability unknown</span>';
+ }
+ return '<span class="tpl-badge unverified">Catalog unverified</span>';
+}
+function renderTemplates(){
+ const st=state.templates;
+ const cats=[...new Set(st.items.map(t=>t&&t.category).filter(Boolean))].sort();
+ const sel=$('#template-category');
+ if(sel){
+  sel.innerHTML='<option value="All">All categories</option>'+cats.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  if(st.category!=='All'&&cats.includes(st.category))sel.value=st.category;
+  else{sel.value='All';st.category='All'}
+ }
+ const query=(st.search||'').toLowerCase();
+ const filtered=st.items.filter(t=>{
+  if(st.category!=='All'&&t.category!==st.category)return false;
+  const inst=t.installability&&typeof t.installability==='object'?t.installability:{};
+  const haystack=`${t.id||''} ${t.name||''} ${t.description||''} ${t.category||''} ${t.image||''} ${inst.status||''} ${inst.reason||''}`.toLowerCase();
+  return haystack.includes(query);
+ });
+ const selectedTpl=st.selectedName?st.items.find(t=>templateKey(t)===st.selectedName):null;
+ const backBtn=$('#template-show-all');
+ if(backBtn)backBtn.hidden=!selectedTpl;
+ const gridEl=$('#template-grid');
+ if(selectedTpl){
+  gridEl.hidden=true;
+  gridEl.innerHTML='';
+  $('#template-count').textContent=`Selected: ${selectedTpl.name||selectedTpl.id||st.selectedName}`;
+ }else{
+  gridEl.hidden=false;
+  $('#template-count').textContent=`${filtered.length} of ${st.items.length} templates`;
+  gridEl.innerHTML=filtered.map(t=>{
+   const key=templateKey(t);
+   const services=templateArray(t.services);
+   let footer='';
+   if(services.length){
+    const firstImage=(services[0]&&services[0].image)||t.image||'';
+    footer=`${services.length} service(s)${firstImage?` · ${esc(firstImage)}`:''}`;
+   }else if(t.image){
+    footer=esc(t.image);
+   }else{
+    footer=installabilityStatus(t.installability)==='installable'?'Guided preview available on selection':'Select for deployment details';
+   }
+   return `<article class="template-card${key===st.selectedName?' active':''}" data-tpl-select="${esc(key)}"><div class="template-meta"><span class="tpl-badge">${esc(t.category||'Other')}</span>${verificationBadge(t.verification||(t.metadata&&t.metadata.verification))}${templateDeploymentBadge(t,st)}</div><h3>${esc(t.name||t.id||'Unnamed template')}</h3><p>${esc(t.description||'')}</p><span class="tpl-services">${footer}</span></article>`;
+  }).join('')||'<div class="tpl-error"><p>No templates match your filters.</p></div>';
+ }
+ renderTemplateDetail();
+ applyFixtureModeUI();
+}
 function selectTemplate(key){const st=state.templates;if(!key)return;st.selectedName=key;st.detail=null;st.detailFor=null;st.detailError=null;st.detailLoading=false;renderTemplates();loadTemplateDetail(key);window.scrollTo(0,0)}
 async function loadTemplateDetail(key){const st=state.templates;const token=(st.detailToken=(st.detailToken||0)+1);st.detailLoading=true;st.detailError=null;st.detail=null;st.detailFor=key;renderTemplateDetail();try{const data=await api(`/api/templates/detail?id=${encodeURIComponent(key)}`);if(st.detailToken!==token||st.selectedName!==key)return;st.detail=data;st.detailFor=key}catch(error){if(st.detailToken!==token||st.selectedName!==key)return;st.detailError=(error&&error.message)||'Unable to load template details';st.detail=null;st.detailFor=key}finally{if(st.detailToken===token&&st.selectedName===key){st.detailLoading=false;renderTemplateDetail()}}}
 function templateDetailHead(t,d){const key=templateKey(t);const name=(d&&d.name)||t.name||key;const category=(d&&d.category)||t.category||'Template';const website=(d&&d.website)||t.website||'';const image=(d&&d.image)||t.image||'';const websiteLink=website?`<a class="tpl-badge" href="${esc(website)}" target="_blank" rel="noopener">↗ ${esc(String(website).replace(/^https?:\/\//,''))}</a>`:'';return `<div class="template-detail-head"><div><span class="kicker">${esc(category)}</span><h3>${esc(name)}</h3><div class="template-meta">${verificationBadge((d&&d.verification)||t.verification||(t.metadata&&t.metadata.verification))}${installabilityBadge((d&&d.installability)||t.installability)}${websiteLink}${image?`<span class="tpl-services">${esc(image)}</span>`:''}</div></div><button class="close-button" data-tpl-close aria-label="Close details">×</button></div>`}
@@ -959,14 +1085,24 @@ function renderTplDeploySection(st,key,detail,fixture){
   return html;
 }
 function renderTplComposeBridge(st,key,detail){
-  const installability=(detail&&detail.installability&&typeof detail.installability==='object')?detail.installability:{};
-  if(installabilityStatus(installability)!=='not_installable')return '';
+  const status=installabilityStatus((detail&&detail.installability&&typeof detail.installability==='object')?detail.installability:{});
+  const catalog=st&&st.composeCatalog?st.composeCatalog:{status:'idle',templateIds:[]};
+  const available=catalog.status==='verified'&&Array.isArray(catalog.templateIds)&&catalog.templateIds.includes(key);
+  if(status==='installable'||(status!=='not_installable'&&catalog.status==='verified'&&!available))return '';
   const fixture=isFixtureMode();
-  let html='<div class="meta-section tpl-compose-bridge" id="tpl-compose-bridge"><h4>Compose deployment</h4>';
-  html+='<p class="template-notes">This template ships as Compose YAML in the pinned Wincontainer template catalog (no versioned install plan). You can load it into Stacks, review compatibility, and apply it yourself. Relative file mounts or env files in the YAML may need editing before you apply.</p>';
-  if(fixture)html+='<p class="template-notes">Fixture mode is read-only: deployment is disabled.</p>';
-  html+=`<button id="tpl-compose-deploy-button" type="button" class="primary-button" data-tpl-compose-deploy="${esc(key)}"${fixture?' disabled aria-disabled="true"':''}>Deploy via Stacks…</button>`;
-  html+='<div id="tpl-compose-status" class="tpl-status-line" role="status"></div>';
+  let html=`<div class="meta-section tpl-compose-bridge" id="tpl-compose-bridge"><h4>${available?'Compose deployment':'Deployment options'}</h4>`;
+  if(catalog.status==='loading'||catalog.status==='idle'){
+    html+='<p class="template-notes">Checking the verified pinned catalog for a matching, non-empty Compose definition…</p>';
+  }else if(catalog.status!=='verified'){
+    html+='<p class="template-notes">The pinned catalog could not be verified. Compose availability is unknown, so no Stacks route is offered. Refresh the Templates catalog to try again.</p>';
+  }else if(!available){
+    html+='<p class="template-notes">The pinned catalog is verified, but it has no matching non-empty Compose definition. No Compose-to-Stacks route is available for this template.</p>';
+  }else{
+    html+='<p class="template-notes">A matching, non-empty Compose definition is present in the verified pinned catalog. Stacks still requires Compatibility Review and your explicit Apply. Relative file mounts or env files may need editing before import or apply.</p>';
+    if(fixture)html+='<p class="template-notes">Fixture mode is read-only: deployment is disabled.</p>';
+    html+=`<button id="tpl-compose-deploy-button" type="button" class="primary-button" data-tpl-compose-deploy="${esc(key)}"${fixture?' disabled aria-disabled="true"':''}>Deploy via Stacks…</button>`;
+    html+='<div id="tpl-compose-status" class="tpl-status-line" role="status"></div>';
+  }
   html+='</div>';
   return html;
 }
@@ -1006,6 +1142,10 @@ async function tplDeployViaStacks(key){
     }
     if(!data||typeof data!=='object'){
       tplComposeStatus(`Request failed (HTTP ${response.status})`,true);
+      return;
+    }
+    if(!data.catalog||data.catalog.verified!==true){
+      tplComposeStatus('The pinned template catalog could not be verified. No Stacks import was created.',true);
       return;
     }
     const yaml=typeof data.composeYaml==='string'?data.composeYaml:'';

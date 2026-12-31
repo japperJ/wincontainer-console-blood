@@ -414,6 +414,53 @@ priv fn lookup_template_compose(text: str, id: str) -> TemplateComposeLookup {
     .NotFound
 }
 
+priv fn template_catalog_compose_ids(text: str) -> Option<buf<std.json.Value>> {
+    let doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { .. } => return .None,
+    }
+    let root = match yaml.Doc.root_id(doc) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    match yaml.Doc.kind(doc, root) {
+        .Seq => (),
+        _ => return .None,
+    }
+    let count = yaml.Doc.child_count(doc, root)
+    if count == 0 {
+        return .None
+    }
+    let ids: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..count {
+        match yaml.Doc.at(doc, root, i) {
+            .Some(entry) => {
+                match yaml.Doc.get(doc, entry, "name") {
+                    .Some(name_node) => {
+                        match yaml.Doc.as_str(doc, name_node) {
+                            .Some(entry_name) => {
+                                let compose_text = match yaml.Doc.get(doc, entry, "compose") {
+                                    .Some(compose_node) => yaml.Doc.as_str(doc, compose_node) ?? "",
+                                    .None => "",
+                                }
+                                let id = template_catalog_slugify(entry_name)
+                                if !id.is_empty() && !compose_text.trim().is_empty() {
+                                    ids.push(jstr(id))
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    .Some(ids)
+}
+
 priv fn template_compose_error(status: u16, code: str, message: str) -> http.Response {
     with_cors(json_error_code(status, code, message))
 }
@@ -443,4 +490,25 @@ pub fn handle_template_compose(id: str) -> http.Response needs { std.sys.Env, st
         .NotFound => template_compose_error(404, "template-compose-not-found", "The template catalog has no Compose definition for '${id}'"),
         .Invalid => template_compose_error(502, "template-catalog-invalid", "The template catalog is not a valid template list"),
     }
+}
+
+pub fn handle_template_compose_catalog() -> http.Response needs { std.sys.Env, std.sys.Fs, http.Client } {
+    let catalog = match load_template_catalog() {
+        .Ok(loaded) => loaded,
+        .Err(.Unavailable) => return template_compose_error(502, "template-catalog-unavailable", "The template catalog could not be loaded"),
+        .Err(.ChecksumMismatch) => return template_compose_error(502, "template-catalog-checksum-mismatch", "The template catalog did not match the expected SHA-256"),
+        .Err(.Invalid) => return template_compose_error(502, "template-catalog-invalid", "The template catalog is not a valid template list"),
+    }
+    let template_ids = match template_catalog_compose_ids(catalog.text.clone()) {
+        .Some(ids) => ids,
+        .None => return template_compose_error(502, "template-catalog-invalid", "The template catalog is not a valid template list"),
+    }
+    let catalog_json: std.json.ObjectBuilder = std.json.object()
+    catalog_json.push("source", jstr(catalog.source.clone()))
+    catalog_json.push("sha256", jstr(catalog.sha256.clone()))
+    catalog_json.push("verified", jbool(true))
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("catalog", catalog_json.finish())
+    ob.push("templateIds", std.json.Value.List { items: template_ids })
+    with_cors(http.Response.json(200, ob.finish()))
 }

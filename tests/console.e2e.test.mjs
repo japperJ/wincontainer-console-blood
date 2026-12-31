@@ -363,13 +363,17 @@ test('Templates view renders live summaries, searches, and loads normalized temp
   assert.equal(await page.locator('#template-grid .template-card').count(), 3);
   assert.equal((await page.locator('#template-count').innerText()).trim(), '3 of 3 templates');
 
+  const initialGridText = await page.locator('#template-grid').innerText();
+  assert.doesNotMatch(initialGridText, /No versioned installable definition was found/);
+  const mysqlCard = page.locator('[data-tpl-select="mysql"]');
+  await mysqlCard.getByText('Compose-only', { exact: true }).waitFor({ state: 'visible' });
   const gridText = await page.locator('#template-grid').innerText();
   assert.match(gridText, /Demo/);
   assert.match(gridText, /Postgres/);
   assert.match(gridText, /MySQL/);
-  assert.match(gridText, /Installable/);
-  assert.match(gridText, /Not installable/);
-  assert.match(gridText, /No versioned installable definition was found/);
+  assert.match(gridText, /Guided setup/);
+  assert.match(gridText, /Compose-only/);
+  assert.doesNotMatch(gridText, /Not installable/);
   assert.match(gridText, /Unknown/);
 
   await page.locator('#template-search').fill('postgres');
@@ -425,6 +429,8 @@ test('Templates view renders live summaries, searches, and loads normalized temp
   assert.equal(await demoDeploy.locator('#tpl-preview-result').count(), 0);
   assert.equal(await demoDeploy.locator('[data-tpl-secret]').count(), 0);
 
+  await page.locator('#template-show-all').click();
+  await page.locator('[data-tpl-select="postgres"]').waitFor({ state: 'visible' });
   const postgresDetailResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/detail' && new URL(response.url()).searchParams.get('id') === 'postgres');
   await page.locator('[data-tpl-select="postgres"]').first().click();
   assert.equal((await postgresDetailResponse).status(), 200);
@@ -444,6 +450,8 @@ test('Templates view renders live summaries, searches, and loads normalized temp
   assert.match(await postgresDeploy.innerText(), /Nothing is installed until you explicitly approve/);
   assert.equal(await page.locator('#template-detail #tpl-compose-deploy-button, #template-detail [data-tpl-compose-deploy]').count(), 0, 'installable templates must not offer the Compose bridge');
 
+  await page.locator('#template-show-all').click();
+  await page.locator('[data-tpl-select="mysql"]').waitFor({ state: 'visible' });
   const mysqlDetailResponse = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/templates/detail' && new URL(response.url()).searchParams.get('id') === 'mysql');
   await page.locator('[data-tpl-select="mysql"]').first().click();
   assert.equal((await mysqlDetailResponse).status(), 200);
@@ -465,6 +473,62 @@ test('Templates view renders live summaries, searches, and loads normalized temp
   assert.ok(requests.some((request) => request.path === '/api/templates/detail'));
   assert.ok(requests.some((request) => request.path === '/api/templates'));
   assertDeviceHeaders(requests.filter((request) => !request.path.startsWith('/api/devices')));
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('template details distinguish verified missing Compose from an unverified catalog', { timeout: 90000 }, async (t) => {
+  const stub = await startFakeWincontainer();
+  const gateway = await startFakeGateway();
+  const consoleServer = await startConsole({
+    WINCONTAINER_MCP_URL: `${stub.baseUrl}/mcp`,
+    WINCONTAINERS_SERVICE_TOKEN: 'e2e-token',
+    WINCONTAINER_GATEWAY_URL: gateway.baseUrl,
+  });
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close();
+    await consoleServer.stop();
+    await stub.stop();
+    await gateway.stop();
+  });
+
+  let catalogMode = 'verified-empty';
+  const launched = await launchPage(consoleServer.baseUrl, []);
+  browser = launched.browser;
+  const { page } = launched;
+  const { pageErrors, consoleErrors } = trackPageErrors(page);
+  await page.route('**/api/templates/compose/catalog', async (route) => {
+    if (catalogMode === 'unverified') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ catalog: { verified: false }, templateIds: [] }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ catalog: { verified: true }, templateIds: [] }),
+    });
+  });
+
+  await page.goto(consoleServer.baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible' });
+  await openTemplatesView(page);
+  await page.locator('[data-tpl-select="mysql"]').getByText('No deployment method', { exact: true }).waitFor({ state: 'visible' });
+  await selectTemplate(page, 'mysql');
+  const detail = page.locator('#template-detail');
+  await detail.getByText('No versioned installable definition was found for this template').waitFor({ state: 'visible' });
+  assert.match(await detail.innerText(), /pinned catalog is verified/);
+  assert.equal(await page.locator('#tpl-compose-deploy-button').count(), 0);
+
+  catalogMode = 'unverified';
+  await page.locator('#templates-refresh').click();
+  await detail.getByText('Compose availability is unknown', { exact: false }).waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#tpl-compose-deploy-button').count(), 0);
+  assert.match(await detail.innerText(), /No versioned installable definition was found for this template/);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
 });

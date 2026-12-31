@@ -318,9 +318,18 @@ If the Console Gateway stops or is unreachable:
 
 Open **Output log** in the Console sidebar to view the Active Device's recent Wincontainer output. The view refreshes every two seconds while open; **Pause** stops polling, **Pop out** opens a live window pinned to the Active Device selected when opened, and **Re-attach** closes that window and returns to the inline view. The popout continues polling independently of the main Console window. **Clear log** empties the in-memory output buffer on that Device. Wincontainer retains at most 1,000 entries. Fixture Mode remains read-only and does not allow clearing.
 
-## Templates and guided installation
+## Templates and deployment options
 
-The **Templates** page lists the live catalog from the active device's Wincontainer MCP endpoint, with search and filters. Templates that are marked not installable show the reason; templates with install metadata (for example `nginx`, `postgres`, `redis`, `home-assistant`, and `n8n`) use the guided preview/approval flow below, while Compose-only templates are deployed through the Stacks bridge described in [Compose-only templates (Deploy via Stacks)](#compose-only-templates-deploy-via-stacks).
+The **Templates** page lists the live catalog from the active device's Wincontainer MCP endpoint, with search and filters. Summary cards distinguish deployment paths without exposing the validator's raw diagnostic:
+
+- **Guided setup** means Wincontainer reports `installable`; the template details provide the preview/approval flow below.
+- **Compose-only** means Wincontainer reports `not_installable` and the Console verifies a matching, non-empty Compose definition in its pinned catalog.
+- **No deployment method** means Wincontainer reports `not_installable` and the verified pinned catalog has no matching, non-empty Compose definition.
+- **Catalog unverified** means the Console could not load or validate the pinned catalog. Compose availability is unknown, so the Console does not offer a Stacks route. This is different from a verified catalog with no match.
+
+The template details retain the exact `installability.reason` diagnostic for troubleshooting. A `not_installable` result only describes the guided install validator; it does not, by itself, prove that a Compose route exists or that deployment is impossible.
+
+The live Wincontainer snapshot verified on 2026-12-31 for this guide is `wslc 3.0.5.0`, catalog revision `527cd5233c6232a59da03e09f191b97f65e7b17ba0808cfc4a4c3bee14294951`. It contains 137 templates: `nginx`, `postgres`, `redis`, `home-assistant`, and `n8n` report `installable`; `nginx-proxy-manager` reports `not_installable`. The Console's pinned Compose catalog is commit `67107bded020aa03c71b0cd97c68dfd965b456cd` with SHA-256 `f321273be0817d752c1a5eb502440d2e6ab08eed7963ed4541f0c97cd3be9b81`; it contains 137 non-empty Compose definitions, including one for Nginx Proxy Manager. All 132 live `not_installable` IDs matched a non-empty definition in that pin, so no **No deployment method** case appeared in this snapshot. The UI still checks each verified catalog result so future revisions and configured overrides cannot inherit this availability claim.
 
 To deploy a template:
 
@@ -334,25 +343,25 @@ A preview is server-pinned and single-use: after a successful install, a changed
 
 ### Compose-only templates (Deploy via Stacks)
 
-Most catalog templates (the `not_installable` ones) publish only Compose text, not install metadata. For these, the template detail view shows a **Compose deployment** section with a **Deploy via Stacks…** button that bridges them into the existing Stacks import/review/apply flow:
+The detail view offers **Deploy via Stacks…** only after the Console has verified that the pinned catalog contains a matching, non-empty Compose definition for that template. The summary lookup uses `GET /api/templates/compose/catalog`; the action itself fetches and re-verifies that template's YAML through `GET /api/templates/compose?id=<templateId>`. The default catalog is pinned to `https://raw.githubusercontent.com/japperj/wincontainer-templates/67107bded020aa03c71b0cd97c68dfd965b456cd/templates.yaml`, and its SHA-256 digest is checked after normalizing CRLF line endings to LF.
 
-1. Selecting **Deploy via Stacks…** calls `GET /api/templates/compose?id=<templateId>`. The Console backend fetches the template's Compose YAML from the SHA-256-pinned public catalog (`https://raw.githubusercontent.com/japperj/wincontainer-templates/67107bded020aa03c71b0cd97c68dfd965b456cd/templates.yaml`).
-2. The catalog's SHA-256 digest is verified after normalizing CRLF line endings to LF.
-3. The Console switches to the **Stacks** view, prefills the project name and Compose YAML, imports the project, and opens the **Compatibility Review** panel. Nothing is applied automatically: review the compatibility report and explicitly select **Apply**.
+1. Select **Deploy via Stacks…** to load the verified Compose YAML into the existing Stacks import flow.
+2. The Console switches to **Stacks**, prefills the project name and YAML, imports the project, and opens **Compatibility Review**.
+3. Review the compatibility report and explicitly select **Apply**. The bridge never applies a stack automatically or bypasses review. Images are pulled by Wincontainer as part of the Compose apply flow.
 4. If a Compose project with the suggested name already exists, the existing project is kept and the import uses a suffixed name (`<name>-2`, `<name>-3`, …).
 
-The bridge never bypasses the runtime's Compatibility Review or the explicit Apply step. Images are pulled by the runtime as part of the Compose apply flow. Templates whose Compose YAML references host files or env files (for example Caddy's `./Caddyfile:/etc/caddy/Caddyfile`) require editing the YAML in the Stacks import box before importing or applying.
-
-The installable templates (for example `nginx`, `postgres`, `redis`, `home-assistant`, and `n8n`) keep the guided preview/approval flow above.
+Templates whose Compose YAML references host files or env files (for example Caddy's `./Caddyfile:/etc/caddy/Caddyfile`) may require editing in the Stacks import box before importing or applying. If catalog loading or checksum validation fails, Compose availability is marked unverified and no Stacks action is shown; refresh the Templates catalog to retry.
 
 #### API and operator overrides
 
-`GET /api/templates/compose?id=<templateId>` is device-independent. Its success response includes `templateId`, `name`, `suggestedStackName`, `composeYaml`, and `catalog` (`source`, `sha256`, `verified`). Structured errors:
+`GET /api/templates/compose/catalog` is device-independent and returns `templateIds` only after the configured catalog has passed its checksum and YAML validation. Its `catalog` object includes `source`, `sha256`, and `verified`. A missing ID in this verified list means no matching, non-empty Compose definition was found.
+
+`GET /api/templates/compose?id=<templateId>` is device-independent. Its success response includes `templateId`, `name`, `suggestedStackName`, `composeYaml`, and `catalog` (`source`, `sha256`, `verified`). The lookup route and the availability index return these structured errors when applicable:
 
 | Code | HTTP | Meaning |
 | --- | --- | --- |
-| `invalid-request` | `400` | The `id` query parameter is missing. |
-| `template-compose-not-found` | `404` | Unknown template, or the template publishes no Compose text. |
+| `invalid-request` | `400` | The `id` query parameter is missing from `/api/templates/compose`. |
+| `template-compose-not-found` | `404` | The verified catalog has no matching, non-empty Compose definition for this template. |
 | `template-catalog-unavailable` | `502` | The catalog could not be reached or read. |
 | `template-catalog-checksum-mismatch` | `502` | The LF-normalized catalog did not match the expected SHA-256. |
 | `template-catalog-invalid` | `502` | The catalog YAML could not be parsed. |
