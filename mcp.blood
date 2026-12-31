@@ -194,9 +194,104 @@ priv fn mcp_tools_call(endpoint: str, token: str, host_header: Option<str>, sess
     .Ok(decode_tool_text(text))
 }
 
+priv struct McpFailureClassification {
+    priv failure: McpFailure,
+    priv stale_session: bool,
+}
+
+priv struct McpCallStateResult {
+    priv state: McpState,
+    priv result: Result<std.json.Value, McpFailure>,
+}
+
+priv fn mcp_is_stale_session_text(text: str) -> bool {
+    let lower = std.text.lower(text)
+    lower.contains("-32001") || lower.contains("session not found") || lower.contains("missing or unknown session")
+}
+
+priv fn mcp_classify_failure(failure: McpFailure) -> McpFailureClassification {
+    match failure {
+        .Http { status, body } => {
+            let stale_session = status == 404 && mcp_is_stale_session_text(body.clone())
+            McpFailureClassification { failure: .Http { status, body: body.clone() }, stale_session }
+        },
+        .Protocol { message } => {
+            let stale_session = mcp_is_stale_session_text(message.clone())
+            McpFailureClassification { failure: .Protocol { message: message.clone() }, stale_session }
+        },
+        .Transport => McpFailureClassification { failure: .Transport, stale_session: false },
+    }
+}
+
+priv fn mcp_create_session_state(endpoint: str, token: str, host_header: Option<str>) -> Result<McpState, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    match mcp_initialize(endpoint.clone(), token.clone(), host_header.clone()) {
+        .Ok(resp) => {
+            if resp.session.is_empty() {
+                .Err(.Protocol { message: "Wincontainer MCP did not establish a session" })
+            } else {
+                .Ok(McpState { session: resp.session, next_id: 1 })
+            }
+        },
+        .Err(failure) => .Err(failure),
+    }
+}
+
+priv fn mcp_call_with_session_recovery(endpoint: str, token: str, host_header: Option<str>, state: McpState, tool: str, args: std.json.Value) -> McpCallStateResult needs { std.sys.Net, std.sys.Dns,  http.Client } {
+    let state = if state.session.is_empty() {
+        match mcp_create_session_state(endpoint.clone(), token.clone(), host_header.clone()) {
+            .Ok(value) => value,
+            .Err(failure) => return McpCallStateResult { state: McpState { session: "", next_id: 0 }, result: .Err(failure) },
+        }
+    } else {
+        state
+    }
+    state.next_id += 1
+    let result = mcp_tools_call(endpoint.clone(), token.clone(), host_header.clone(), state.session.clone(), state.next_id, tool.clone(), args.clone())
+    match result {
+        .Ok(value) => McpCallStateResult { state, result: .Ok(value) },
+        .Err(failure) => {
+            let classified = mcp_classify_failure(failure)
+            if !classified.stale_session {
+                return McpCallStateResult { state, result: .Err(classified.failure) }
+            }
+            let fresh_state = match mcp_create_session_state(endpoint.clone(), token.clone(), host_header.clone()) {
+                .Ok(value) => value,
+                .Err(retry_failure) => return McpCallStateResult { state: McpState { session: "", next_id: 0 }, result: .Err(retry_failure) },
+            }
+            fresh_state.next_id += 1
+            match mcp_tools_call(endpoint, token, host_header, fresh_state.session.clone(), fresh_state.next_id, tool, args) {
+                .Ok(value) => McpCallStateResult { state: fresh_state, result: .Ok(value) },
+                .Err(retry_failure) => {
+                    let retry_classified = mcp_classify_failure(retry_failure)
+                    let state = if retry_classified.stale_session {
+                        McpState { session: "", next_id: 0 }
+                    } else {
+                        fresh_state
+                    }
+                    McpCallStateResult { state, result: .Err(retry_classified.failure) }
+                },
+            }
+        },
+    }
+}
+
 priv struct McpInstallApproval {
     priv allow: bool,
     priv secrets: std.json.Value,
+}
+
+priv fn mcp_classify_stream_failure(failure: McpFailure) -> McpFailureClassification {
+    match failure {
+        .Http { status, body } => {
+            let stale_session = status == 404 && (body.is_empty() || mcp_is_stale_session_text(body.clone()))
+            McpFailureClassification { failure: .Http { status, body: body.clone() }, stale_session }
+        },
+        .Protocol { message } => {
+            let stale_session = mcp_is_stale_session_text(message.clone())
+            McpFailureClassification { failure: .Protocol { message: message.clone() }, stale_session }
+        },
+        .Transport => McpFailureClassification { failure: .Transport, stale_session: false },
+    }
 }
 
 priv fn mcp_endpoint_host(endpoint: str) -> Option<str> {
@@ -478,6 +573,45 @@ priv fn mcp_stream_install_request(endpoint: str, token: str, host_header: Optio
     outcome
 }
 
+priv fn mcp_stream_install_with_session_recovery(endpoint: str, token: str, host_header: Option<str>, state: McpState, preview_id: str, approval: McpInstallApproval) -> McpCallStateResult needs { std.sys.Net, std.sys.Dns, http.Client } {
+    let state = if state.session.is_empty() {
+        match mcp_create_session_state(endpoint.clone(), token.clone(), host_header.clone()) {
+            .Ok(value) => value,
+            .Err(failure) => return McpCallStateResult { state: McpState { session: "", next_id: 0 }, result: .Err(failure) },
+        }
+    } else {
+        state
+    }
+    state.next_id += 1
+    let first_approval = McpInstallApproval { allow: approval.allow, secrets: approval.secrets.clone() }
+    match mcp_stream_install_request(endpoint.clone(), token.clone(), host_header.clone(), state.session.clone(), state.next_id, preview_id.clone(), first_approval) {
+        .Ok(text) => McpCallStateResult { state, result: .Ok(decode_tool_text(text)) },
+        .Err(failure) => {
+            let classified = mcp_classify_stream_failure(failure)
+            if !classified.stale_session {
+                return McpCallStateResult { state, result: .Err(classified.failure) }
+            }
+            let fresh_state = match mcp_create_session_state(endpoint.clone(), token.clone(), host_header.clone()) {
+                .Ok(value) => value,
+                .Err(retry_failure) => return McpCallStateResult { state: McpState { session: "", next_id: 0 }, result: .Err(retry_failure) },
+            }
+            fresh_state.next_id += 1
+            match mcp_stream_install_request(endpoint, token, host_header, fresh_state.session.clone(), fresh_state.next_id, preview_id, approval) {
+                .Ok(text) => McpCallStateResult { state: fresh_state, result: .Ok(decode_tool_text(text)) },
+                .Err(retry_failure) => {
+                    let retry_classified = mcp_classify_stream_failure(retry_failure)
+                    let state = if retry_classified.stale_session {
+                        McpState { session: "", next_id: 0 }
+                    } else {
+                        fresh_state
+                    }
+                    McpCallStateResult { state, result: .Err(retry_classified.failure) }
+                },
+            }
+        },
+    }
+}
+
 // Calls one Wincontainer MCP tool, lazily initializing and reusing the session for that device.
 priv fn mcp_call(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, device: DeviceContext, tool: str, args: std.json.Value) -> Result<std.json.Value, McpFailure> needs { std.sys.Net, std.sys.Dns,  http.Client } {
     let endpoint = match device.mcp_endpoint {
@@ -488,36 +622,15 @@ priv fn mcp_call(states: std.sync.Shared<std.sync.Mutex<Map<str, McpState>>>, de
     let host_header = device.host_header
     let device_id = device.id.clone()
     std.sync.Shared.with_mutex<Map<str, McpState>, Result<std.json.Value, McpFailure>>(states, |mut map: Map<str, McpState>| -> Result<std.json.Value, McpFailure> {
-        let st = match map.remove(device_id.clone()) {
+        let state = match map.remove(device_id.clone()) {
             .Some(existing) => existing,
             .None => McpState { session: "", next_id: 0 },
         }
-        let init_failure: Option<McpFailure> = if st.session.is_empty() {
-            match mcp_initialize(endpoint, token, host_header) {
-                .Ok(resp) => {
-                    if resp.session.is_empty() {
-                        .Some(.Protocol { message: "Wincontainer MCP did not establish a session" })
-                    } else {
-                        st.session = resp.session
-                        st.next_id = 1
-                        .None
-                    }
-                },
-                .Err(failure) => .Some(failure),
-            }
-        } else {
-            .None
+        let outcome = mcp_call_with_session_recovery(endpoint, token, host_header, state, tool, args)
+        if !outcome.state.session.is_empty() {
+            map.insert(device_id, outcome.state)
         }
-        match init_failure {
-            .Some(failure) => .Err(failure),
-            .None => {
-                st.next_id += 1
-                let call_id = st.next_id
-                let result = mcp_tools_call(endpoint, token, host_header, st.session, call_id, tool, args)
-                map.insert(device_id, st)
-                result
-            },
-        }
+        outcome.result
     })
 }
 
@@ -530,42 +643,15 @@ priv fn mcp_stream_install(states: std.sync.Shared<std.sync.Mutex<Map<str, McpSt
     let device_id = device.id.clone()
     let host_header = device.host_header
     std.sync.Shared.with_mutex<Map<str, McpState>, Result<std.json.Value, McpFailure>>(states, |mut map: Map<str, McpState>| -> Result<std.json.Value, McpFailure> {
-        let st = match map.remove(device_id.clone()) {
+        let state = match map.remove(device_id.clone()) {
             .Some(existing) => existing,
             .None => McpState { session: "", next_id: 0 },
         }
-        let init_failure: Option<McpFailure> = if st.session.is_empty() {
-            match mcp_initialize(endpoint.clone(), token.clone(), host_header.clone()) {
-                .Ok(resp) => {
-                    if resp.session.is_empty() {
-                        .Some(.Protocol { message: "Wincontainer MCP did not establish a session" })
-                    } else {
-                        st.session = resp.session
-                        st.next_id = 1
-                        .None
-                    }
-                },
-                .Err(failure) => .Some(failure),
-            }
-        } else {
-            .None
+        let outcome = mcp_stream_install_with_session_recovery(endpoint, token, host_header, state, preview_id, approval)
+        if !outcome.state.session.is_empty() {
+            map.insert(device_id, outcome.state)
         }
-        match init_failure {
-            .Some(failure) => {
-                map.insert(device_id, st)
-                .Err(failure)
-            },
-            .None => {
-                st.next_id += 1
-                let call_id = st.next_id
-                let outcome = mcp_stream_install_request(endpoint, token, host_header, st.session.clone(), call_id, preview_id, approval)
-                map.insert(device_id, st)
-                match outcome {
-                    .Ok(text) => .Ok(decode_tool_text(text)),
-                    .Err(failure) => .Err(failure),
-                }
-            },
-        }
+        outcome.result
     })
 }
 

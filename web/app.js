@@ -9,6 +9,7 @@ const state={
  gatewayUnavailable:false,
  gatewayMessage:'',
  offline:null,
+ snapshotError:null,
  snapshot:null,
  activity:[],
  workspace:{type:'container',id:'',mode:'inspect',value:null},
@@ -60,7 +61,7 @@ function deviceKindLabel(device){if(!device)return 'Device';if(isFixtureDevice(d
 function humanizeState(value){const text=String(value||'').replace(/[-_]+/g,' ').trim();return text?text.charAt(0).toUpperCase()+text.slice(1):''}
 function probeLabel(entry){if(!entry)return 'Not checked';if(PROBE_STATE_LABELS[entry.state])return PROBE_STATE_LABELS[entry.state];return humanizeState(entry.state)||'Unavailable'}
 function probeErrorState(error){if(!error)return 'device-offline';if(error.code==='probe-timeout'||error.code==='request-timeout')return 'probe-timeout';if(error.code==='console-gateway-unavailable')return 'console-gateway-unavailable';if(error.data&&error.data.state)return error.data.state;const known=['device-offline','identity-changed','pairing-revoked','wincontainer-not-running','incompatible-companion'];if(known.includes(error.code))return error.code;if(Number(error.status)===503)return 'console-gateway-unavailable';return 'device-offline'}
-function activeDeviceState(){if(state.switching)return {label:'Switching…',cls:'busy'};if(isFixtureMode())return {label:'Read-only demo',cls:'connected'};if(state.offline)return {label:'Offline',cls:'offline'};if(!state.snapshot)return {label:'Connecting…',cls:'busy'};if(state.snapshot.healthy===false)return {label:'Degraded',cls:'degraded'};return {label:'Connected',cls:'connected'}}
+function activeDeviceState(){if(state.switching)return {label:'Switching…',cls:'busy'};if(isFixtureMode())return {label:'Read-only demo',cls:'connected'};if(state.offline)return {label:'Offline',cls:'offline'};if(state.snapshotError)return {label:'Error',cls:'degraded'};if(!state.snapshot)return {label:'Connecting…',cls:'busy'};if(state.snapshot.healthy===false)return {label:'Degraded',cls:'degraded'};return {label:'Connected',cls:'connected'}}
 function deviceItemState(device){const active=device.id===activeDeviceId();if(active){const status=activeDeviceState();return {label:status.label,cls:status.cls}}if(isFixtureDevice(device))return {label:'Read-only demo',cls:'connected'};if(device.kind==='local')return {label:'Available locally',cls:'connected'};const probe=state.probes[device.id];if(!probe)return {label:'Not checked',cls:'degraded'};const label=probeLabel(probe);const cls=probe.state==='ready'?'connected':probe.state==='checking'?'busy':'offline';return {label,cls}}
 function containerCountLabel(count){return `${count} container${count===1?'':'s'}`}
 function usefulVersion(value){if(value==null)return '';const text=String(value).trim();if(!text)return '';const lower=text.toLowerCase();if(lower==='unavailable'||lower==='not available'||lower==='unknown')return '';return text}
@@ -69,7 +70,7 @@ function probeVersions(probe){const source=probe||{};const legacy=!(Object.proto
 function versionSummary(versions){return `Wincontainer version ${versions.wincontainer||'Unknown'} · WSLC version ${versions.wslc||'Unknown'}`}
 function appendProbeDetails(parts,probe){if(probe.state==='ready'){const versions=probeVersions(probe);parts.push(`Gateway version ${versions.gateway||'Unknown'}`);parts.push(`Wincontainer version ${versions.wincontainer||'Unknown'}`);parts.push(`WSLC version ${versions.wslc||'Unknown'}`)}if(typeof probe.containerCount==='number')parts.push(containerCountLabel(probe.containerCount));const explanation=probeExplanation(probe);if(explanation)parts.push(explanation)}
 function probeMeta(probe){if(!probe)return '';if(probe.state==='checking')return 'Checking device status…';const parts=[];appendProbeDetails(parts,probe);return parts.join(' · ')}
-function deviceItemMeta(device,isActive){const parts=[];if(isActive){if(state.offline){parts.push(state.offline.message||'Device is offline')}else if(state.switching){parts.push('Clearing previous device data…')}else if(state.snapshot){parts.push(versionSummary(snapshotVersions(state.snapshot)));if(Array.isArray(state.snapshot.containers))parts.push(containerCountLabel(state.snapshot.containers.length))}}else if(device.kind==='remote'){const probe=state.probes[device.id];if(probe){if(probe.state==='checking')return 'Checking device status…';appendProbeDetails(parts,probe)}}return parts.join(' · ')}
+function deviceItemMeta(device,isActive){const parts=[];if(isActive){if(state.offline){parts.push(state.offline.message||'Device is offline')}else if(state.snapshotError){parts.push(state.snapshotError.message||'Runtime snapshot unavailable')}else if(state.switching){parts.push('Clearing previous device data…')}else if(state.snapshot){parts.push(versionSummary(snapshotVersions(state.snapshot)));if(Array.isArray(state.snapshot.containers))parts.push(containerCountLabel(state.snapshot.containers.length))}}else if(device.kind==='remote'){const probe=state.probes[device.id];if(probe){if(probe.state==='checking')return 'Checking device status…';appendProbeDetails(parts,probe)}}return parts.join(' · ')}
 function switchBlocked(){return state.pendingMutations>0}
 const FIXTURE_DISABLED_SELECTORS=['[data-action]','[data-im-delete]','[data-im-update]','[data-ct-row-action]','[data-ct-group-action]','[data-stack-action]','[data-stack-apply]','[data-stack-profiles]','[data-tpl-pull]','[data-tpl-create]','[data-tpl-create-all]','[data-tpl-param]','[data-tpl-secret]','[data-tpl-preview-submit]','[data-tpl-approve]','[data-tpl-deny]','[data-tpl-compose-deploy]','#ct-detail-start','#ct-detail-stop','#ct-detail-delete','#ct-access-toggle','#ct-shell-selector','#ct-shell-command','#ct-shell-run','#ct-files-import','#ct-files-import-input','#ct-files-refresh','#ct-file-edit','#ct-file-save','#ct-file-delete','#ct-file-export','#im-build-open','#im-detail-delete','#im-detail-update','#im-build-context','#im-build-browse','#im-build-dockerfile','#im-build-tag','#im-build-args','#im-build-target','#im-build-labels','#im-build-nocache','#im-build-pull','#im-build-cancel','#im-build-submit','#im-folder-up','#im-folder-select','#stack-import-name','#stack-import-yaml','#stack-import-button','#dialog-submit','#dialog-fields input','#dialog-fields textarea','#dialog-fields select','#exec-command','#exec-form button[type="submit"]','#startup-task-install','#remote-update-devices button','#remote-update-devices input'];
 function applyFixtureModeUI(){const on=isFixtureMode();const banner=$('#fixture-banner');if(banner)banner.hidden=!on;document.body.classList.toggle('fixture-mode',on);if(on){FIXTURE_DISABLED_SELECTORS.forEach(selector=>{$$(selector).forEach(element=>{if(element.matches('button,input,textarea,select'))element.disabled=true;element.setAttribute('aria-disabled','true')})})}applyDeviceLocalUI()}
@@ -82,7 +83,7 @@ function renderSwitcher(){
  const nameNode=$('#switcher-device-name');if(nameNode)nameNode.textContent=activeDeviceName();
  const hostNode=$('#switcher-device-host');const hostText=deviceHostLabel(activeEntry);if(hostNode){hostNode.textContent=hostText;hostNode.hidden=!hostText}
  const stateNode=$('#switcher-device-state');if(stateNode)stateNode.textContent=status.label;
- const versionNode=$('#switcher-device-version');const versionText=!state.offline&&state.snapshot?versionSummary(snapshotVersions(state.snapshot)):'';if(versionNode){versionNode.textContent=versionText;versionNode.hidden=!versionText}
+ const versionNode=$('#switcher-device-version');const versionText=!state.offline&&!state.snapshotError&&state.snapshot?versionSummary(snapshotVersions(state.snapshot)):'';if(versionNode){versionNode.textContent=versionText;versionNode.hidden=!versionText}
  const dot=$('#switcher-device-dot');if(dot)dot.className=`switcher-state-dot ${status.cls}`;
  button.setAttribute('aria-expanded',String(!!state.menuOpen));
  const busyNode=$('#switcher-busy');if(busyNode){busyNode.hidden=!switchBlocked();busyNode.textContent=SWITCH_BLOCKED_MESSAGE}
@@ -177,8 +178,8 @@ function apiRequestError(message,status,code,data){const error=new Error(message
 function isCancelledError(error){return !!error&&(error.cancelled===true||error.code==='request-cancelled')}
 function isOfflineError(error){if(!error||isCancelledError(error))return false;if(!error.status)return true;if([502,503,504].includes(Number(error.status)))return true;return ['wincontainer-not-running','device-offline','console-gateway-unavailable','console-unreachable','pairing-revoked','identity-changed','incompatible-companion'].includes(error.code)}
 function requestPath(url){let path=String(url||'');if(API_BASE&&path.startsWith(API_BASE))path=path.slice(API_BASE.length);if(!path.startsWith('/'))path=`/${path}`;return path}
-function renderOfflineState(){const banner=$('#offline-banner');if(!banner)return;const offline=state.offline;banner.hidden=!offline;if(!offline)return;const title=$('#offline-banner-title');const message=$('#offline-banner-message');if(title)title.textContent=`${activeDeviceName()} is offline`;if(message)message.textContent=offline.message||'Wincontainer is not running or could not be reached.'}
-function handleConnectionFailure(error){if(!isOfflineError(error))return false;state.offline={message:(error&&error.message)||'Wincontainer is not running or could not be reached.',code:(error&&error.code)||'wincontainer-not-running'};state.snapshot=null;renderOfflineState();render();return true}
+function renderOfflineState(){const banner=$('#offline-banner');if(!banner)return;const failure=state.offline||state.snapshotError;banner.hidden=!failure;banner.classList.toggle('snapshot-error',!!state.snapshotError&&!state.offline);if(!failure)return;const title=$('#offline-banner-title');const message=$('#offline-banner-message');if(title)title.textContent=state.offline?`${activeDeviceName()} is offline`:`${activeDeviceName()} runtime snapshot unavailable`;if(message)message.textContent=failure.message||(state.offline?'Wincontainer is not running or could not be reached.':'The runtime snapshot could not be loaded.')}
+function handleConnectionFailure(error){if(!isOfflineError(error))return false;state.offline={message:(error&&error.message)||'Wincontainer is not running or could not be reached.',code:(error&&error.code)||'wincontainer-not-running'};state.snapshotError=null;state.snapshot=null;renderOfflineState();render();return true}
 async function fetchJson(url,options={}){
  const opts={...(options||{})};
  const method=String(opts.method||'GET').toUpperCase();
@@ -236,12 +237,12 @@ async function api(url,options={}){return fetchJson(API_BASE+url,options)}
 function toast(message,type='success'){const node=document.createElement('div');node.className=`toast ${type}`;node.textContent=message;$('#alert-region').append(node);setTimeout(()=>node.remove(),4500)}
 function addActivity(text,type='action'){state.activity.unshift({text,type,time:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})});state.activity=state.activity.slice(0,5);renderActivity()}
 function normalizeSnapshot(snapshot){return{...snapshot,containers:(snapshot.containers||[]).map(item=>({...item,ID:item.ID||item.Id})),images:(snapshot.images||[]).map(item=>({...item,ID:item.ID||item.Id})),networks:(snapshot.networks||[]).map(item=>({...item,ID:item.ID||item.Id})),volumes:snapshot.volumes||[]}}
-async function refresh(){const button=$('#refresh-button');const generation=state.generation;const token=(state.refreshToken=(state.refreshToken||0)+1);if(button)button.classList.add('spin');try{const snapshot=normalizeSnapshot(await api('/api/snapshot'));if(generation!==state.generation)return;state.snapshot=snapshot;state.offline=null;renderOfflineState();render();addActivity('Runtime snapshot synchronized','sync')}catch(error){if(isCancelledError(error)||generation!==state.generation)return;if(isOfflineError(error)){if(!state.offline)state.offline={message:error.message||'Wincontainer is not running or could not be reached.',code:error.code||'wincontainer-not-running'};state.snapshot=null;renderOfflineState();render();addActivity('Runtime offline','error')}else{toast(error.message,'error')}}finally{if(button&&token===state.refreshToken)button.classList.remove('spin')}}
-async function retryActiveDevice(){await refresh();if(state.offline)return;const active=document.querySelector('.view.active');const view=active?active.id.replace('view-',''):'';if(view==='containers'&&typeof refreshContainers==='function')refreshContainers(false);else if(view==='images'&&typeof loadImages==='function')loadImages(false);else if(view==='stacks'&&typeof loadStacks==='function')loadStacks();else if(view==='diagnostics')loadDiagnostics();else if(view==='templates'&&typeof showTemplates==='function')showTemplates()}
+async function refresh(){const button=$('#refresh-button');const generation=state.generation;const token=(state.refreshToken=(state.refreshToken||0)+1);if(button)button.classList.add('spin');try{const snapshot=normalizeSnapshot(await api('/api/snapshot'));if(generation!==state.generation)return;state.snapshot=snapshot;state.offline=null;state.snapshotError=null;renderOfflineState();render();addActivity('Runtime snapshot synchronized','sync')}catch(error){if(isCancelledError(error)||generation!==state.generation)return;if(isOfflineError(error)){if(!state.offline)state.offline={message:error.message||'Wincontainer is not running or could not be reached.',code:error.code||'wincontainer-not-running'};state.snapshotError=null;state.snapshot=null;renderOfflineState();render();addActivity('Runtime offline','error')}else{state.offline=null;state.snapshotError={message:error.message||'The runtime snapshot could not be loaded.',status:error.status||0,code:error.code||''};renderOfflineState();render();addActivity('Runtime snapshot unavailable','error')}}finally{if(button&&token===state.refreshToken)button.classList.remove('spin')}}
+async function retryActiveDevice(){await refresh();if(state.offline||state.snapshotError)return;const active=document.querySelector('.view.active');const view=active?active.id.replace('view-',''):'';if(view==='containers'&&typeof refreshContainers==='function')refreshContainers(false);else if(view==='images'&&typeof loadImages==='function')loadImages(false);else if(view==='stacks'&&typeof loadStacks==='function')loadStacks();else if(view==='diagnostics')loadDiagnostics();else if(view==='templates'&&typeof showTemplates==='function')showTemplates()}
 function currentViewName(){const active=document.querySelector('.view.active');return active?active.id.replace(/^view-/,''):'overview'}
 function closeAllDialogs(){$$('dialog[open]').forEach(dialog=>{try{dialog.close()}catch(error){/* ignore */}})}
 function clearTransientAppData(){
- state.snapshot=null;state.offline=null;state.activity=[];state.probes={};
+ state.snapshot=null;state.offline=null;state.snapshotError=null;state.activity=[];state.probes={};
  state.workspace={type:'container',id:'',mode:'inspect',value:null};
  state.templates={items:[],search:'',category:'All',selectedName:null,loading:false,detail:null,detailFor:null,detailError:null,detailLoading:false,loadToken:0,detailToken:0};
  const diagnosticsStatus=$('#diagnostics-status');if(diagnosticsStatus)diagnosticsStatus.innerHTML='';
@@ -313,6 +314,7 @@ async function switchActiveDevice(targetId){
  }
  state.switching=null;
  state.offline=null;
+ state.snapshotError=null;
  state.probes={};
  renderOfflineState();
  renderSwitcher();
@@ -321,8 +323,40 @@ async function switchActiveDevice(targetId){
  renderSwitcher();
  probeInactiveRemoteDevices();
 }
-function emptyStateText(fallback){if(state.offline)return `${activeDeviceName()} is offline. ${state.offline.message||'Wincontainer is not running or could not be reached.'}`;return fallback||'Nothing to display.'}
-function render(){renderSwitcher();const s=state.snapshot;const health=$('#health-label');const dot=$('#health-dot');const runtime=$('#runtime-version');const adapter=$('#adapter-label');const lastSync=$('#last-sync');const deviceLabel=$('#active-device-label');if(deviceLabel)deviceLabel.textContent=activeDeviceName();if(!s){if(health)health.textContent=state.offline?'Offline':'Connecting';if(dot)dot.classList.remove('ok');if(runtime){runtime.textContent='--';runtime.title=''}if(adapter)adapter.textContent=state.offline?'Not connected':'Connecting';if(lastSync)lastSync.textContent=state.offline?'Not connected':'Connecting';[['containers',0],['images',0],['networks',0],['volumes',0]].forEach(([key,value])=>{const metric=$(`#metric-${key}`);if(metric)metric.textContent=value;const nav=$(`#nav-${key}`);if(nav)nav.textContent=value});if($('#running-count'))$('#running-count').textContent='0 running';if($('#image-size'))$('#image-size').textContent='0 B';renderPulse();renderContainers();renderImages();renderNetworks();renderVolumes();renderActivity();applyFixtureModeUI();return}if(health)health.textContent=s.healthy?'Healthy':'Degraded';if(dot)dot.classList.toggle('ok',!!s.healthy);if(runtime){const runtimeVersions=snapshotVersions(s);runtime.textContent=versionSummary(runtimeVersions);runtime.title=versionSummary(runtimeVersions)}if(adapter)adapter.textContent=isFixtureMode()?'Fixture Mode (read-only)':s.adapter==='rest'?'Direct REST':s.adapter?'Live MCP relay':'Connected';if(lastSync)lastSync.textContent=`Synced ${new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}`;const counts=[['containers',s.containers.length],['images',s.images.length],['networks',s.networks.length],['volumes',s.volumes.length]];counts.forEach(([key,value])=>{$(`#metric-${key}`).textContent=value;$(`#nav-${key}`).textContent=value});const running=s.containers.filter(c=>c.State===2).length;$('#running-count').textContent=`${running} running`;$('#image-size').textContent=formatBytes(s.images.reduce((a,i)=>a+(i.Size||0),0));renderPulse();renderContainers();renderImages();renderNetworks();renderVolumes();renderActivity();applyFixtureModeUI()}
+function emptyStateText(fallback){if(state.offline)return `${activeDeviceName()} is offline. ${state.offline.message||'Wincontainer is not running or could not be reached.'}`;if(state.snapshotError)return `${activeDeviceName()} runtime snapshot unavailable. ${state.snapshotError.message||'The runtime snapshot could not be loaded.'}`;return fallback||'Nothing to display.'}
+function render(){
+ renderSwitcher();
+ const s=state.snapshot;
+ const health=$('#health-label');
+ const dot=$('#health-dot');
+ const runtime=$('#runtime-version');
+ const adapter=$('#adapter-label');
+ const lastSync=$('#last-sync');
+ const deviceLabel=$('#active-device-label');
+ if(deviceLabel)deviceLabel.textContent=activeDeviceName();
+ if(!s){
+  if(health)health.textContent=state.offline?'Offline':state.snapshotError?'Error':'Connecting';
+  if(dot)dot.classList.remove('ok');
+  if(runtime){runtime.textContent='--';runtime.title=''}
+  if(adapter)adapter.textContent=state.offline?'Not connected':state.snapshotError?'Snapshot unavailable':'Connecting';
+  if(lastSync)lastSync.textContent=state.offline?'Not connected':state.snapshotError?'Refresh failed':'Connecting';
+  [['containers',0],['images',0],['networks',0],['volumes',0]].forEach(([key,value])=>{const metric=$(`#metric-${key}`);if(metric)metric.textContent=value;const nav=$(`#nav-${key}`);if(nav)nav.textContent=value});
+  if($('#running-count'))$('#running-count').textContent='0 running';
+  if($('#image-size'))$('#image-size').textContent='0 B';
+  renderPulse();renderContainers();renderImages();renderNetworks();renderVolumes();renderActivity();applyFixtureModeUI();return
+ }
+ if(health)health.textContent=state.snapshotError?'Error':s.healthy?'Healthy':'Degraded';
+ if(dot)dot.classList.toggle('ok',!!s.healthy&&!state.snapshotError);
+ if(runtime){const runtimeVersions=snapshotVersions(s);runtime.textContent=versionSummary(runtimeVersions);runtime.title=versionSummary(runtimeVersions)}
+ if(adapter)adapter.textContent=state.snapshotError?'Snapshot unavailable':isFixtureMode()?'Fixture Mode (read-only)':s.adapter==='rest'?'Direct REST':s.adapter?'Live MCP relay':'Connected';
+ if(lastSync)lastSync.textContent=state.snapshotError?'Refresh failed':`Synced ${new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}`;
+ const counts=[['containers',s.containers.length],['images',s.images.length],['networks',s.networks.length],['volumes',s.volumes.length]];
+ counts.forEach(([key,value])=>{$(`#metric-${key}`).textContent=value;$(`#nav-${key}`).textContent=value});
+ const running=s.containers.filter(c=>c.State===2).length;
+ $('#running-count').textContent=`${running} running`;
+ $('#image-size').textContent=formatBytes(s.images.reduce((a,i)=>a+(i.Size||0),0));
+ renderPulse();renderContainers();renderImages();renderNetworks();renderVolumes();renderActivity();applyFixtureModeUI()
+}
 function renderManageDevices(){
  const list=$('#manage-device-list');if(!list)return;
  const gatewayNote=$('#manage-gateway-note');if(gatewayNote)gatewayNote.hidden=!state.gatewayUnavailable;
@@ -410,7 +444,7 @@ async function confirmRemoveDevice(){
    state.menuOpen=false;
    resetForActiveDeviceChange(resolvedActive);
    await loadDevices();
-   state.offline=null;state.probes={};state.deviceTests={};
+   state.offline=null;state.snapshotError=null;state.probes={};state.deviceTests={};
    renderOfflineState();render();
    state.switching=null;
    await reloadActiveDeviceViews();
