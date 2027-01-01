@@ -262,8 +262,8 @@ priv fn handle_stack_import(device: DeviceContext, req: http.Request) -> http.Re
     }
 }
 
-priv const TEMPLATE_CATALOG_URL: str = "https://raw.githubusercontent.com/japperj/wincontainer-templates/67107bded020aa03c71b0cd97c68dfd965b456cd/templates.yaml"
-priv const TEMPLATE_CATALOG_SHA256: str = "f321273be0817d752c1a5eb502440d2e6ab08eed7963ed4541f0c97cd3be9b81"
+priv const TEMPLATE_CATALOG_URL: str = "https://raw.githubusercontent.com/japperj/wincontainer-templates/920c3a60610d9e7998bd37d81e3f60d7720604fd/templates.yaml"
+priv const TEMPLATE_CATALOG_SHA256: str = "55b3b17c5bcaaf187ce329868d29b5feb04ba10d80f59f31c81693f6c3d0d8ab"
 
 priv enum TemplateCatalogFailure {
     Unavailable,
@@ -414,7 +414,12 @@ priv fn lookup_template_compose(text: str, id: str) -> TemplateComposeLookup {
     .NotFound
 }
 
-priv fn template_catalog_compose_ids(text: str) -> Option<buf<std.json.Value>> {
+priv struct TemplateComposeCatalog {
+    priv template_ids: buf<std.json.Value>,
+    priv templates: buf<std.json.Value>,
+}
+
+priv fn template_catalog_compose_index(text: str) -> Option<TemplateComposeCatalog> {
     let doc = try {
         yaml.parse(text)?
     } catch {
@@ -433,6 +438,7 @@ priv fn template_catalog_compose_ids(text: str) -> Option<buf<std.json.Value>> {
         return .None
     }
     let ids: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let templates: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..count {
         match yaml.Doc.at(doc, root, i) {
             .Some(entry) => {
@@ -444,9 +450,33 @@ priv fn template_catalog_compose_ids(text: str) -> Option<buf<std.json.Value>> {
                                     .Some(compose_node) => yaml.Doc.as_str(doc, compose_node) ?? "",
                                     .None => "",
                                 }
-                                let id = template_catalog_slugify(entry_name)
+                                let id = template_catalog_slugify(entry_name.clone())
                                 if !id.is_empty() && !compose_text.trim().is_empty() {
-                                    ids.push(jstr(id))
+                                    ids.push(jstr(id.clone()))
+                                    let description = match yaml.Doc.get(doc, entry, "description") {
+                                        .Some(node) => yaml.Doc.as_str(doc, node) ?? "",
+                                        .None => "",
+                                    }
+                                    let category = match yaml.Doc.get(doc, entry, "category") {
+                                        .Some(node) => yaml.Doc.as_str(doc, node) ?? "",
+                                        .None => "",
+                                    }
+                                    let image = match yaml.Doc.get(doc, entry, "image") {
+                                        .Some(node) => yaml.Doc.as_str(doc, node) ?? "",
+                                        .None => "",
+                                    }
+                                    let website = match yaml.Doc.get(doc, entry, "website") {
+                                        .Some(node) => yaml.Doc.as_str(doc, node) ?? "",
+                                        .None => "",
+                                    }
+                                    let template: std.json.ObjectBuilder = std.json.object()
+                                    template.push("id", jstr(id.clone()))
+                                    template.push("name", jstr(entry_name.clone()))
+                                    template.push("description", jstr(description))
+                                    template.push("category", jstr(category))
+                                    template.push("image", jstr(image))
+                                    template.push("website", jstr(website))
+                                    templates.push(template.finish())
                                 }
                             },
                             .None => (),
@@ -458,7 +488,7 @@ priv fn template_catalog_compose_ids(text: str) -> Option<buf<std.json.Value>> {
             .None => (),
         }
     }
-    .Some(ids)
+    .Some(TemplateComposeCatalog { template_ids: ids, templates: templates })
 }
 
 priv fn template_compose_error(status: u16, code: str, message: str) -> http.Response {
@@ -499,8 +529,8 @@ pub fn handle_template_compose_catalog() -> http.Response needs { std.sys.Env, s
         .Err(.ChecksumMismatch) => return template_compose_error(502, "template-catalog-checksum-mismatch", "The template catalog did not match the expected SHA-256"),
         .Err(.Invalid) => return template_compose_error(502, "template-catalog-invalid", "The template catalog is not a valid template list"),
     }
-    let template_ids = match template_catalog_compose_ids(catalog.text.clone()) {
-        .Some(ids) => ids,
+    let compose_catalog = match template_catalog_compose_index(catalog.text.clone()) {
+        .Some(index) => index,
         .None => return template_compose_error(502, "template-catalog-invalid", "The template catalog is not a valid template list"),
     }
     let catalog_json: std.json.ObjectBuilder = std.json.object()
@@ -509,6 +539,7 @@ pub fn handle_template_compose_catalog() -> http.Response needs { std.sys.Env, s
     catalog_json.push("verified", jbool(true))
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("catalog", catalog_json.finish())
-    ob.push("templateIds", std.json.Value.List { items: template_ids })
+    ob.push("templateIds", std.json.Value.List { items: compose_catalog.template_ids })
+    ob.push("composeTemplates", std.json.Value.List { items: compose_catalog.templates })
     with_cors(http.Response.json(200, ob.finish()))
 }

@@ -329,7 +329,7 @@ The **Templates** page lists the live catalog from the active device's Wincontai
 
 The template details retain the exact `installability.reason` diagnostic for troubleshooting. A `not_installable` result only describes the guided install validator; it does not, by itself, prove that a Compose route exists or that deployment is impossible.
 
-The live Wincontainer snapshot verified on 2026-12-31 for this guide is `wslc 3.0.5.0`, catalog revision `527cd5233c6232a59da03e09f191b97f65e7b17ba0808cfc4a4c3bee14294951`. It contains 137 templates: `nginx`, `postgres`, `redis`, `home-assistant`, and `n8n` report `installable`; `nginx-proxy-manager` reports `not_installable`. The Console's pinned Compose catalog is commit `67107bded020aa03c71b0cd97c68dfd965b456cd` with SHA-256 `f321273be0817d752c1a5eb502440d2e6ab08eed7963ed4541f0c97cd3be9b81`; it contains 137 non-empty Compose definitions, including one for Nginx Proxy Manager. All 132 live `not_installable` IDs matched a non-empty definition in that pin, so no **No deployment method** case appeared in this snapshot. The UI still checks each verified catalog result so future revisions and configured overrides cannot inherit this availability claim.
+The live Wincontainer snapshot verified on 2026-12-31 for this guide is `wslc 3.0.5.0`, catalog revision `527cd5233c6232a59da03e09f191b97f65e7b17ba0808cfc4a4c3bee14294951`. It contains 137 templates: `nginx`, `postgres`, `redis`, `home-assistant`, and `n8n` report `installable`; `nginx-proxy-manager` reports `not_installable`. The Console's current Compose catalog is pinned to commit `920c3a60610d9e7998bd37d81e3f60d7720604fd` with SHA-256 `55b3b17c5bcaaf187ce329868d29b5feb04ba10d80f59f31c81693f6c3d0d8ab`; it includes Compose definitions for Nginx Proxy Manager and n8n with PostgreSQL. The UI still checks each verified catalog result so future revisions and configured overrides cannot inherit this availability claim.
 
 To deploy a template:
 
@@ -341,11 +341,11 @@ To deploy a template:
 
 A preview is server-pinned and single-use: after a successful install, a changed template, or expiry, create a new preview. Secrets are never stored in the Console or included in logs. In Fixture Mode the Templates page stays read-only and install controls are disabled.
 
-### Compose-only templates (Deploy via Stacks)
+### Compose-only templates (Import into Stacks for review)
 
-The detail view offers **Deploy via Stacks…** only after the Console has verified that the pinned catalog contains a matching, non-empty Compose definition for that template. The summary lookup uses `GET /api/templates/compose/catalog`; the action itself fetches and re-verifies that template's YAML through `GET /api/templates/compose?id=<templateId>`. The default catalog is pinned to `https://raw.githubusercontent.com/japperj/wincontainer-templates/67107bded020aa03c71b0cd97c68dfd965b456cd/templates.yaml`, and its SHA-256 digest is checked after normalizing CRLF line endings to LF.
+The detail view offers **Import into Stacks for review…** only after the Console has verified that the pinned catalog contains a matching, non-empty Compose definition for that template. The summary lookup uses `GET /api/templates/compose/catalog`; the action itself fetches and re-verifies that template's YAML through `GET /api/templates/compose?id=<templateId>`. The default catalog is pinned to `https://raw.githubusercontent.com/japperj/wincontainer-templates/920c3a60610d9e7998bd37d81e3f60d7720604fd/templates.yaml`, and its SHA-256 digest is checked after normalizing CRLF line endings to LF.
 
-1. Select **Deploy via Stacks…** to load the verified Compose YAML into the existing Stacks import flow.
+1. Select **Import into Stacks for review…** to load the verified Compose YAML into the existing Stacks import flow.
 2. The Console switches to **Stacks**, prefills the project name and YAML, imports the project, and opens **Compatibility Review**.
 3. Review the compatibility report and explicitly select **Apply**. The bridge never applies a stack automatically or bypasses review. Images are pulled by Wincontainer as part of the Compose apply flow.
 4. If a Compose project with the suggested name already exists, the existing project is kept and the import uses a suffixed name (`<name>-2`, `<name>-3`, …).

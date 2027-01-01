@@ -1160,15 +1160,13 @@ test('legacy bare template responses remain compatible with catalog and detail e
   assert.equal(detail.json?.install, undefined);
 });
 
-test('verified pinned Compose catalog index matches Nginx Proxy Manager Compose', {
+test('verified pinned Compose catalog includes Nginx Proxy Manager and n8n PostgreSQL', {
   skip: process.env.WINCONTAINER_VALIDATE_PINNED_TEMPLATES !== '1',
 }, async (t) => {
-  const catalogUrl = 'https://raw.githubusercontent.com/japperj/wincontainer-templates/67107bded020aa03c71b0cd97c68dfd965b456cd/templates.yaml';
-  const catalogSha256 = 'f321273be0817d752c1a5eb502440d2e6ab08eed7963ed4541f0c97cd3be9b81';
+  const catalogSha256 = '55b3b17c5bcaaf187ce329868d29b5feb04ba10d80f59f31c81693f6c3d0d8ab';
   const consoleServer = await startConsole({
     WINCONTAINER_TEMPLATES_FILE: '',
-    WINCONTAINER_TEMPLATES_URL: catalogUrl,
-    WINCONTAINER_TEMPLATES_SHA256: catalogSha256,
+    WINCONTAINER_TEMPLATES_SHA256: '',
   });
   t.after(async () => { await consoleServer.stop(); });
 
@@ -1177,6 +1175,20 @@ test('verified pinned Compose catalog index matches Nginx Proxy Manager Compose'
   assert.equal(availability.json?.catalog?.verified, true);
   assert.equal(availability.json?.catalog?.sha256, catalogSha256);
   assert.ok(availability.json?.templateIds?.includes('nginx-proxy-manager'));
+  assert.ok(availability.json?.templateIds?.includes('n8n-with-postgresql'));
+  assert.ok(availability.json.templateIds.includes('n8n'));
+  assert.equal(new Set(availability.json.templateIds).size, availability.json.templateIds.length);
+  assert.deepEqual(
+    availability.json?.composeTemplates?.find((template) => template.id === 'n8n-with-postgresql'),
+    {
+      id: 'n8n-with-postgresql',
+      name: 'n8n with PostgreSQL',
+      description: 'Workflow automation with PostgreSQL 18 storage',
+      category: 'AI & Automation',
+      image: 'n8nio/n8n:latest',
+      website: 'https://docs.n8n.io/deploy/host-n8n/install-options/install-using-docker-compose/',
+    },
+  );
 
   const compose = await apiRequest(consoleServer.baseUrl, '/api/templates/compose?id=nginx-proxy-manager', { device: null });
   assert.equal(compose.status, 200, compose.text);
@@ -1184,6 +1196,15 @@ test('verified pinned Compose catalog index matches Nginx Proxy Manager Compose'
   assert.equal(compose.json?.catalog?.verified, true);
   assert.equal(compose.json?.catalog?.sha256, catalogSha256);
   assert.match(compose.json?.composeYaml ?? '', /^services:/m);
+
+  const n8nPostgres = await apiRequest(consoleServer.baseUrl, '/api/templates/compose?id=n8n-with-postgresql', { device: null });
+  assert.equal(n8nPostgres.status, 200, n8nPostgres.text);
+  assert.equal(n8nPostgres.json?.name, 'n8n with PostgreSQL');
+  assert.equal(n8nPostgres.json?.catalog?.sha256, catalogSha256);
+  assert.match(n8nPostgres.json?.composeYaml ?? '', /postgres:18/);
+  assert.match(n8nPostgres.json?.composeYaml ?? '', /DB_TYPE:\s*postgresdb/);
+  assert.equal(n8nPostgres.json.composeYaml.match(/restart:\s*always\b/g)?.length, 2);
+  assert.doesNotMatch(n8nPostgres.json.composeYaml, /unless-stopped/);
 });
 
 test('template compose route serves pinned catalog YAML for not-installable templates without a device header', async (t) => {

@@ -13,7 +13,7 @@ const state={
  snapshot:null,
  activity:[],
  workspace:{type:'container',id:'',mode:'inspect',value:null},
- templates:{items:[],search:'',category:'All',selectedName:null,loading:false,composeCatalog:{status:'idle',templateIds:[],error:''}},
+ templates:{items:[],search:'',category:'All',selectedName:null,loading:false,composeOnlyIds:[],composeCatalog:{status:'idle',templateIds:[],templates:[],error:''}},
  startupTask:{status:null,loading:false,busy:false,error:'',token:0},
  remoteUpdates:{jobs:{},loading:false,submitting:{},errors:{},inputs:{},advanced:{},token:0,pollGeneration:0,pollTimer:null,signature:''},
  probes:{},
@@ -244,7 +244,7 @@ function closeAllDialogs(){$$('dialog[open]').forEach(dialog=>{try{dialog.close(
 function clearTransientAppData(){
  state.snapshot=null;state.offline=null;state.snapshotError=null;state.activity=[];state.probes={};
  state.workspace={type:'container',id:'',mode:'inspect',value:null};
- state.templates={items:[],search:'',category:'All',selectedName:null,loading:false,composeCatalog:{status:'idle',templateIds:[],error:''},detail:null,detailFor:null,detailError:null,detailLoading:false,loadToken:0,detailToken:0};
+ state.templates={items:[],search:'',category:'All',selectedName:null,loading:false,composeOnlyIds:[],composeCatalog:{status:'idle',templateIds:[],templates:[],error:''},detail:null,detailFor:null,detailError:null,detailLoading:false,loadToken:0,detailToken:0};
  const diagnosticsStatus=$('#diagnostics-status');if(diagnosticsStatus)diagnosticsStatus.innerHTML='';
  const diagnosticsEndpoints=$('#diagnostics-endpoints');if(diagnosticsEndpoints)diagnosticsEndpoints.innerHTML='';
  resetStartupTaskState();
@@ -606,7 +606,8 @@ async function loadTemplates(refresh=false){
  const st=state.templates;
  if(st.loading)return;
  st.loading=true;
- st.composeCatalog={status:'loading',templateIds:[],error:''};
+ st.composeOnlyIds=[];
+ st.composeCatalog={status:'loading',templateIds:[],templates:[],error:''};
  const token=(st.loadToken=(st.loadToken||0)+1);
  if(!st.items.length){
   $('#template-count').textContent='Loading templates…';
@@ -638,7 +639,7 @@ async function loadTemplates(refresh=false){
   st.detail=null;
   st.detailFor=null;
   st.detailError=null;
-  st.composeCatalog={status:'unverified',templateIds:[],error:(error&&error.message)||'Unable to load templates.'};
+  st.composeCatalog={status:'unverified',templateIds:[],templates:[],error:(error&&error.message)||'Unable to load templates.'};
   $('#template-count').textContent='Templates unavailable';
   $('#template-grid').innerHTML=`<div class="tpl-error"><p>${esc(error.message)}</p><button class="secondary-button" data-tpl-retry>Retry</button></div>`;
   $('#template-detail').hidden=true;
@@ -651,24 +652,30 @@ async function loadTemplates(refresh=false){
  }
 }
 async function loadTemplateComposeCatalog(st,token){
- const needsCatalog=st.items.some(t=>installabilityStatus(t&&t.installability)!=='installable');
- if(!needsCatalog){
-  st.composeCatalog={status:'verified',templateIds:[],error:''};
-  if(st.loadToken===token&&state.templates===st)renderTemplates();
-  return;
- }
- st.composeCatalog={status:'loading',templateIds:[],error:''};
+ st.composeCatalog={status:'loading',templateIds:[],templates:[],error:''};
  renderTemplates();
  try{
   const data=await api('/api/templates/compose/catalog');
   if(!data||!data.catalog||data.catalog.verified!==true||!Array.isArray(data.templateIds)||data.templateIds.some(id=>typeof id!=='string')){
    throw new Error('The pinned template catalog did not return verified Compose availability.');
   }
+  const composeTemplates=Array.isArray(data.composeTemplates)?data.composeTemplates:[];
+  if((data.templateIds.length>0&&!Array.isArray(data.composeTemplates))||composeTemplates.some(template=>!template||typeof template!=='object'||typeof template.id!=='string'||typeof template.name!=='string'||typeof template.description!=='string'||typeof template.category!=='string'||typeof template.image!=='string'||typeof template.website!=='string'||!data.templateIds.includes(template.id))||composeTemplates.length!==data.templateIds.length||data.templateIds.some(id=>!composeTemplates.some(template=>template&&template.id===id))){
+   throw new Error('The verified Compose catalog did not return complete template metadata.');
+  }
   if(st.loadToken!==token||state.templates!==st)return;
-  st.composeCatalog={status:'verified',templateIds:data.templateIds,error:''};
+  const existingKeys=new Set(st.items.map(templateKey));
+  const composeOnly=composeTemplates.filter(template=>!existingKeys.has(template.id));
+  st.composeOnlyIds=composeOnly.map(template=>template.id);
+  st.items.push(...composeOnly.map(template=>({
+   ...template,
+   installability:{status:'not_installable',reason:'No MCP install definition is published; use the verified Compose template.'}
+  })));
+  st.composeCatalog={status:'verified',templateIds:data.templateIds,templates:composeTemplates,error:''};
  }catch(error){
   if(st.loadToken!==token||state.templates!==st)return;
-  st.composeCatalog={status:'unverified',templateIds:[],error:(error&&error.message)||'Unable to verify the pinned template catalog.'};
+  st.composeOnlyIds=[];
+  st.composeCatalog={status:'unverified',templateIds:[],templates:[],error:(error&&error.message)||'Unable to verify the pinned template catalog.'};
  }
  if(st.loadToken===token&&state.templates===st)renderTemplates();
 }
@@ -734,7 +741,55 @@ function renderTemplates(){
  applyFixtureModeUI();
 }
 function selectTemplate(key){const st=state.templates;if(!key)return;st.selectedName=key;st.detail=null;st.detailFor=null;st.detailError=null;st.detailLoading=false;renderTemplates();loadTemplateDetail(key);window.scrollTo(0,0)}
-async function loadTemplateDetail(key){const st=state.templates;const token=(st.detailToken=(st.detailToken||0)+1);st.detailLoading=true;st.detailError=null;st.detail=null;st.detailFor=key;renderTemplateDetail();try{const data=await api(`/api/templates/detail?id=${encodeURIComponent(key)}`);if(st.detailToken!==token||st.selectedName!==key)return;st.detail=data;st.detailFor=key}catch(error){if(st.detailToken!==token||st.selectedName!==key)return;st.detailError=(error&&error.message)||'Unable to load template details';st.detail=null;st.detailFor=key}finally{if(st.detailToken===token&&st.selectedName===key){st.detailLoading=false;renderTemplateDetail()}}}
+async function loadTemplateDetail(key){
+ const st=state.templates;
+ const token=(st.detailToken=(st.detailToken||0)+1);
+ st.detailLoading=true;
+ st.detailError=null;
+ st.detail=null;
+ st.detailFor=key;
+ renderTemplateDetail();
+ if(st.composeOnlyIds.includes(key)){
+  const template=st.composeCatalog.templates.find(item=>item.id===key);
+  if(!template){
+   st.detailError='Verified Compose template metadata is unavailable. Refresh the Templates catalog to try again.';
+   st.detailLoading=false;
+   renderTemplateDetail();
+   return;
+  }
+  if(st.detailToken!==token||st.selectedName!==key)return;
+  st.detail={
+   id:template.id,
+   name:template.name,
+   description:template.description,
+   category:template.category,
+   image:template.image,
+   website:template.website,
+   installability:{status:'not_installable',reason:'No MCP install definition is published; use the verified Compose template.'},
+   services:[]
+  };
+  st.detailFor=key;
+  st.detailLoading=false;
+  renderTemplateDetail();
+  return;
+ }
+ try{
+  const data=await api(`/api/templates/detail?id=${encodeURIComponent(key)}`);
+  if(st.detailToken!==token||st.selectedName!==key)return;
+  st.detail=data;
+  st.detailFor=key;
+ }catch(error){
+  if(st.detailToken!==token||st.selectedName!==key)return;
+  st.detailError=(error&&error.message)||'Unable to load template details';
+  st.detail=null;
+  st.detailFor=key;
+ }finally{
+  if(st.detailToken===token&&st.selectedName===key){
+   st.detailLoading=false;
+   renderTemplateDetail();
+  }
+ }
+}
 function templateDetailHead(t,d){const key=templateKey(t);const name=(d&&d.name)||t.name||key;const category=(d&&d.category)||t.category||'Template';const website=(d&&d.website)||t.website||'';const image=(d&&d.image)||t.image||'';const websiteLink=website?`<a class="tpl-badge" href="${esc(website)}" target="_blank" rel="noopener">↗ ${esc(String(website).replace(/^https?:\/\//,''))}</a>`:'';return `<div class="template-detail-head"><div><span class="kicker">${esc(category)}</span><h3>${esc(name)}</h3><div class="template-meta">${verificationBadge((d&&d.verification)||t.verification||(t.metadata&&t.metadata.verification))}${installabilityBadge((d&&d.installability)||t.installability)}${websiteLink}${image?`<span class="tpl-services">${esc(image)}</span>`:''}</div></div><button class="close-button" data-tpl-close aria-label="Close details">×</button></div>`}
 function renderTemplateInstall(install){if(!install||typeof install!=='object')return'';const svc=install.service&&typeof install.service==='object'?install.service:{};const ports=templateArray(svc.ports);const volumes=templateArray(svc.volumes);const params=templateArray(install.parameters);const secrets=templateArray(install.requiredSecrets);const readiness=install.readiness&&typeof install.readiness==='object'?install.readiness:{};let html='<div class="meta-section install-details"><h4>Install definition</h4>';if(install.image)html+=`<p><strong>Pinned image</strong> <code>${esc(install.image)}</code></p>`;if(svc.name||svc.containerName)html+=`<p><strong>Service</strong> <code>${esc(svc.name||'service')}</code>${svc.containerName?` · container <code>${esc(svc.containerName)}</code>`:''}</p>`;if(ports.length){html+='<p><strong>Ports</strong></p><ul>'+ports.map(p=>{if(p&&typeof p==='object'){return `<li><code>${p.host!=null?`${esc(p.host)}:`:''}${esc(p.container??'')}/${esc(p.protocol||'tcp')}</code></li>`}return `<li><code>${esc(p)}</code></li>`}).join('')+'</ul>'}if(volumes.length){html+='<p><strong>Volumes</strong></p><ul>'+volumes.map(v=>`<li><code>${esc((v&&v.name)||'')} → ${esc((v&&(v.containerPath||v.target))||'')}</code></li>`).join('')+'</ul>'}if(params.length){html+='<p><strong>Install parameters</strong></p><ul>'+params.map(p=>{if(!p||typeof p!=='object')return `<li><code>${esc(p)}</code></li>`;const def=p.default;const hasDefault=def!==undefined&&def!==null&&def!=='';const metaBits=[p.type,p.target].filter(Boolean).map(esc).join(' · ');return `<li><code>${esc(p.name||'')}</code>${p.required?' <span class="meta-warn">required</span>':''}${p.label?` — ${esc(p.label)}`:''}${hasDefault?` · default <code>${esc(typeof def==='object'?JSON.stringify(def):String(def))}</code>`:''}${metaBits?` <span class="template-notes">(${metaBits})</span>`:''}${p.description?`<div class="template-notes">${esc(p.description)}</div>`:''}</li>`}).join('')+'</ul>'}if(secrets.length){html+='<p><strong>Required secrets</strong> <span class="template-notes">(names only)</span></p><ul>'+secrets.map(s=>`<li><code>${esc(s)}</code></li>`).join('')+'</ul>'}if(readiness.kind){const bits=[];if(readiness.port!=null)bits.push(`port ${esc(readiness.port)}`);if(readiness.path)bits.push(`path ${esc(readiness.path)}`);if(readiness.expectedStatus!=null)bits.push(`expected ${esc(readiness.expectedStatus)}`);html+=`<p><strong>Readiness</strong> <code>${esc(readiness.kind)}</code>${bits.length?` · ${bits.join(' · ')}`:''}</p>`}html+='</div>';return html}
 function renderTemplateDetail(){const st=state.templates;const t=st.items.find(x=>templateKey(x)===st.selectedName);const el=$('#template-detail');if(!t){el.hidden=true;el.innerHTML='';return}el.hidden=false;if(st.detailFor===st.selectedName&&st.detailLoading&&!st.detail){el.innerHTML=templateDetailHead(t,null)+`<div class="tpl-loading" id="template-detail-status"><p class="template-notes">Loading template details…</p></div>`;applyFixtureModeUI();return}if(st.detailFor===st.selectedName&&st.detailError){el.innerHTML=templateDetailHead(t,null)+`<div class="tpl-error" role="alert"><p>${esc(st.detailError)}</p><button class="secondary-button" data-tpl-detail-retry="${esc(templateKey(t))}">Retry details</button></div><div id="template-detail-status" class="tpl-status-line"></div>`;applyFixtureModeUI();return}const d=st.detail&&st.detailFor===st.selectedName?st.detail:t;const meta=d.metadata&&typeof d.metadata==='object'?d.metadata:null;const services=templateArray(d.services);const inst=d.installability&&typeof d.installability==='object'?d.installability:{status:'unknown'};const instStatus=installabilityStatus(inst);const install=d.install&&typeof d.install==='object'?d.install:null;let html=templateDetailHead(t,d)+`<p class="template-notes">${esc(d.description||t.description||'')}</p><div class="dialog-device-target" role="note">${esc(activeDeviceTarget())}</div>`;if(instStatus==='not_installable'){html+=`<div class="meta-section"><h4>Installability</h4><p>${installabilityBadge(inst)}</p><p class="template-notes">${esc(inst.reason||'This template does not publish an installable definition.')}</p></div>`}else if(instStatus==='installable'){html+=renderTemplateInstall(install)||`<div class="meta-section"><h4>Install definition</h4><p class="template-notes">This template is marked installable, but no install definition was returned.</p></div>`;}else if(inst.reason){html+=`<div class="meta-section"><h4>Installability</h4><p>${installabilityBadge(inst)}</p><p class="template-notes">${esc(inst.reason)}</p></div>`}if(install&&instStatus!=='installable')html+=renderTemplateInstall(install);if(services.length){const svcRows=services.map((s,i)=>{if(!s||typeof s!=='object')return'';const image=s.image||'';const containerName=s.containerName||s.name||'';const canCreate=!!image&&!!containerName;const canPull=!!image&&!imageIsLocal(image);const ports=templateArray(s.ports);const volumes=templateArray(s.volumes);const env=templateArray(s.env);return `<div class="service-row"><div class="svc-detail"><strong>${esc(containerName||image||'Service')}</strong> <code>${esc(image)}</code><div class="svc-meta">${ports.length} port(s) · ${volumes.length} volume(s) · ${env.length} env var(s)</div></div><div class="svc-actions">${canPull?`<button class="mini-button" data-tpl-pull="${i}">Pull image</button>`:''}${canCreate?`<button class="mini-button" data-tpl-create="${i}">Create container</button>`:''}</div></div>`}).join('');html+=svcRows||'<p class="template-notes">No runnable services found in this template.</p>';const canCreateAll=services.length>1&&services.every(s=>s&&s.image&&(s.containerName||s.name));if(canCreateAll)html+=`<div class="dialog-actions" style="margin-top:14px"><button class="primary-button" data-tpl-create-all>Create all (${services.length} services)</button></div>`}else if(instStatus!=='not_installable'&&!(install&&instStatus==='installable')){html+='<p class="template-notes">No runnable service definition is published in this template.</p>'}const access=(d.access&&typeof d.access==='object')?d.access:((meta&&meta.access)||{});const accessUrls=templateArray(access.urls);const accessPorts=templateArray(access.ports);const setupNotes=templateArray(d.setupNotes).length?templateArray(d.setupNotes):templateArray(meta&&meta.setup_notes);const documentation=templateArray(d.documentationUrls).length?templateArray(d.documentationUrls):templateArray(meta&&meta.documentation_urls);if(accessUrls.length||accessPorts.length){html+='<div class="meta-section"><h4>Access</h4>';accessUrls.forEach(u=>{html+=`<p><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a></p>`});accessPorts.forEach(p=>{if(p&&typeof p==='object')html+=`<p><code>${esc(p.service||'')}: ${p.host!=null?esc(p.host):''}:${p.container!=null?esc(p.container):''}/${esc(p.protocol||'tcp')}</code></p>`;else html+=`<p><code>${esc(p)}</code></p>`});html+='</div>'}if(meta)html+=renderMetadata({...meta,access:null,setup_notes:null,documentation_urls:null});if(setupNotes.length){html+='<div class="meta-section"><h4>Setup notes</h4><ol>';setupNotes.forEach(n=>{html+=`<li>${esc(n)}</li>`});html+='</ol></div>'}if(documentation.length){html+='<div class="meta-section"><h4>Documentation</h4><ul>';documentation.forEach(u=>{html+=`<li><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a></li>`});html+='</ul></div>'}html+='<div id="template-detail-status" class="tpl-status-line"></div>';el.innerHTML=html;applyFixtureModeUI()}
@@ -1100,7 +1155,7 @@ function renderTplComposeBridge(st,key,detail){
   }else{
     html+='<p class="template-notes">A matching, non-empty Compose definition is present in the verified pinned catalog. Stacks still requires Compatibility Review and your explicit Apply. Relative file mounts or env files may need editing before import or apply.</p>';
     if(fixture)html+='<p class="template-notes">Fixture mode is read-only: deployment is disabled.</p>';
-    html+=`<button id="tpl-compose-deploy-button" type="button" class="primary-button" data-tpl-compose-deploy="${esc(key)}"${fixture?' disabled aria-disabled="true"':''}>Deploy via Stacks…</button>`;
+    html+=`<button id="tpl-compose-deploy-button" type="button" class="primary-button" data-tpl-compose-deploy="${esc(key)}"${fixture?' disabled aria-disabled="true"':''}>Import into Stacks for review…</button>`;
     html+='<div id="tpl-compose-status" class="tpl-status-line" role="status"></div>';
   }
   html+='</div>';
